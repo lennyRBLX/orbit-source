@@ -232,7 +232,14 @@ export function CinemaRows({
       next = lines[at][lines[at].indexOf(frame) + ((e.key === "ArrowRight") !== rightToLeft() ? 1 : -1)];
     } else {
       const to = at + (e.key === "ArrowDown" ? 1 : -1);
-      if (to < 0) return;
+      if (to < 0) {
+        const previous = box.closest(".browse")?.querySelector<HTMLElement>(".browse-pagination button:not([disabled])");
+        if (previous) {
+          e.preventDefault();
+          previous.focus();
+        }
+        return;
+      }
       const x = frame.getBoundingClientRect().left;
       next = lines[to]?.reduce((a, b) =>
         Math.abs(b.getBoundingClientRect().left - x) < Math.abs(a.getBoundingClientRect().left - x) ? b : a,
@@ -274,7 +281,7 @@ export function CinemaRows({
                     onClick={() => open(s.key, f.key)}
                   >
                     {f.art || f.game ? (
-                      <Artwork game={f.game} kind="thumbnail" src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
+                      <Artwork game={f.game} src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
                     ) : (
                       <span className="cn-frame-text">{f.text || f.label}</span>
                     )}
@@ -389,7 +396,7 @@ export function CinemaStrip({
             onClick={() => (open ? open(f.key) : choose(f.key))}
           >
             {f.art || f.game ? (
-              <Artwork game={f.game} kind="thumbnail" src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
+              <Artwork game={f.game} src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
             ) : (
               <span className="cn-frame-text">{f.text || f.label}</span>
             )}

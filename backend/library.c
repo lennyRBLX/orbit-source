@@ -1,4 +1,5 @@
 #include "orbit.h"
+#include "catalog_archive.h"
 #include "packages.h"
 #include "remote_sources.h"
 #include "library_verify.h"
@@ -289,10 +290,16 @@ static void add_artwork(cJSON *item, const char *id, char *title, size_t cap) {
     cJSON *release;
     cJSON_ArrayForEach(release, orbit.catalog)
         if (!strcmp(json_text(release, "titleId"), id)) break;
-    const cJSON *game = padrino_game(id);
-    const char *cover = padrino_artwork(release, game, "cover");
-    const char *fallback = padrino_artwork(release, game, "coverFallback");
-    if (release && title && !*title) copy_text(title, cap, json_text(release, "title"));
+    const cJSON *game = catalog_archive_game_for_title_locked(id);
+    const char *cover = json_text(release, "cover"), *fallback = json_text(release, "coverFallback");
+    char route[sizeof ((Release *)0)->game_id + 32];
+    const char *game_id = json_text(game, "id");
+    if (*game_id && (*json_text(game, "iconUrl") || *json_text(game, "iconFallbackUrl"))) {
+        snprintf(route, sizeof route, "/api/v1/art/%s/cover", game_id);
+        cover = route;
+        fallback = icon;
+    }
+    if (title && !*title) copy_text(title, cap, json_text(game ? game : release, "title"));
     if (!*cover) { cover = fallback; fallback = ""; }
     if (!*cover) cover = *icon ? icon : "/orbit.svg";
     else if (!*fallback) fallback = icon;
@@ -332,7 +339,7 @@ bool library_icon_url(const char *id, char *out, size_t cap) {
     const char *revision = strchr(icon, '=');
     int port = revision ? shadowmount_port() : 0;
     if (!port) return false;
-    /* The fragment versions Orbit's cache key without changing the provider request. */
+    /* A different icon revision uses a different transfer without changing the provider request. */
     int n = snprintf(out, cap, "http://127.0.0.1:%d/api/v1/games/icon?title_id=%s&size=cover#%s",
                      port, id, revision + 1);
     return n > 0 && (size_t)n < cap;
@@ -1062,14 +1069,8 @@ static int replace_version(int port, const cJSON *caps, const cJSON *rows, const
     const char *path = plan.path;
 
     pthread_mutex_lock(&orbit.mutex);
-    const Release *live = release_find(rid);
-    if (!live) {
-        size_t count;
-        remote_library_options_locked(json_text(row, "titleId"), &count);
-        live = release_find(rid);
-    }
-    Release public_build;
-    if (!live && library_pspkg_find_locked(row, rid, &public_build)) live = &public_build;
+    Release selected;
+    const Release *live = release_find_into_locked(rid, &selected);
     bool match = live && source_enabled_locked(live) && !remote_link_missing_locked(live) &&
         library_catalog_version_locked(row, live, false, plan.target) &&
         !strcmp(plan.target, json_text(input, "target"));
@@ -1692,7 +1693,6 @@ void library_stop(void) {
     pthread_cond_signal(&changed);
     pthread_mutex_unlock(&lock);
     if (started) pthread_join(worker, NULL);
-    library_version_cache_clear();
     /* A status request admitted just before shutdown can still be finishing. */
     pthread_mutex_lock(&lock);
     started = false;

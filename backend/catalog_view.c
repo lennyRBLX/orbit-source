@@ -1,3 +1,4 @@
+#include "catalog_archive.h"
 #include "remote_sources.h"
 /* Catalogue and add-on lists for the browser and TV app. Building one means
  * copying every visible entry and printing about 10 MB of JSON; doing that for
@@ -185,11 +186,11 @@ cJSON *catalog_remote_choice_locked(const Release *r, const Release *const *grou
     return entry;
 }
 
-static bool add_game_artwork(cJSON *entry, const cJSON *game, const Release *r) {
+static bool add_game_artwork(cJSON *entry, const Release *r) {
     const char *fields[] = {"cover", "hero", "coverFallback", "heroFallback", "thumbnail"};
     for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
         if (*json_text(entry, fields[i])) continue;
-        const char *url = padrino_artwork(entry, game, fields[i]);
+        const char *url = "";
         char route[128];
         if (!*url && (!strcmp(fields[i], "cover") || !strcmp(fields[i], "thumbnail")) && *remote_patch_artwork_term(r)) {
             snprintf(route, sizeof route, "/api/v1/art/%s/%s", r->game_id, fields[i]);
@@ -243,8 +244,7 @@ static bool append_remote_locked(cJSON *out) {
         cJSON *entry = catalog_remote_choice_locked(r, mirrors + begin, end - begin);
         if (!entry) { ok = false; break; }
         const cJSON *match = match_title(titles, count, r->title_id);
-        const cJSON *game = padrino_game(r->title_id);
-        if (match) {
+            if (match) {
             const char *const keys[] = {"gameId", "title", "genre", "tagline", "description", "cover", "hero",
                 "coverFallback", "heroFallback", "thumbnail", "artworkLayout", "publisher", "releaseDate", "addedAt",
                 "newOnOrbitRank", "insights", "tags"};
@@ -259,20 +259,13 @@ static bool append_remote_locked(cJSON *out) {
                     break;
                 }
             }
-        } else if (game) {
-            ok = cJSON_AddStringToObject(entry, "cover", json_text(game, "cover")) &&
-                 cJSON_AddStringToObject(entry, "hero", json_text(game, "hero")) &&
-                 cJSON_AddStringToObject(entry, "description", json_text(game, "description")) &&
-                 cJSON_AddStringToObject(entry, "genre", json_text(game, "genre")) &&
-                 cJSON_AddStringToObject(entry, "publisher", json_text(game, "publisher")) &&
-                 cJSON_AddStringToObject(entry, "artworkLayout", *json_text(game, "hero") ? "wide" : "ambient");
         } else {
             ok = cJSON_AddBoolToObject(entry, "homebrew", true) &&
                  cJSON_AddStringToObject(entry, "cover", "") &&
                  cJSON_AddStringToObject(entry, "hero", "") &&
                  cJSON_AddStringToObject(entry, "artworkLayout", "ambient");
         }
-        if (ok) ok = catalog_apply_release_day(entry, r->title_id) && add_game_artwork(entry, game, r) &&
+        if (ok) ok = add_game_artwork(entry, r) &&
                      cJSON_AddItemToArray(out, entry);
         if (!ok) cJSON_Delete(entry);
     }
@@ -298,8 +291,7 @@ static cJSON *snapshot_locked(bool addons) {
         slot++;
         if (!source_enabled_locked(r) || !remote_link_listed_locked(r)) continue;
         cJSON *entry = cJSON_Duplicate(x, true);
-        if (!entry || (!addons && (!catalog_apply_release_day(entry, r->title_id) ||
-                                   !add_game_artwork(entry, padrino_game(r->title_id), r)))) {
+        if (!entry || (!addons && !add_game_artwork(entry, r))) {
             cJSON_Delete(entry);
             cJSON_Delete(a);
             return NULL;
@@ -368,6 +360,8 @@ CatalogBody *catalog_view_get(bool addons, bool *gzip) {
     ViewKey key;
     CatalogBody *found = NULL, *plain = NULL;
     cJSON *snapshot = NULL;
+    char *rows = NULL;
+    size_t length = 0;
     pthread_mutex_lock(&orbit.mutex);
     key_locked(&key);
     pthread_mutex_lock(&view_mutex);
@@ -376,13 +370,45 @@ CatalogBody *catalog_view_get(bool addons, bool *gzip) {
         if (!found) plain = retain(view->plain);
     }
     pthread_mutex_unlock(&view_mutex);
-    if (!found && !plain) snapshot = snapshot_locked(addons);
+    if (!found && !plain) {
+        snapshot = snapshot_locked(addons);
+        const char *published = catalog_archive_rows_locked(addons, &length);
+        if (length) {
+            rows = malloc(length + 3);
+            if (rows) {
+                rows[0] = '[';
+                memcpy(rows + 1, published, length);
+                rows[length + 1] = ']';
+                rows[length + 2] = 0;
+            }
+        }
+    }
     pthread_mutex_unlock(&orbit.mutex);
     if (found) return found;
     if (!plain) {
         /* Printing and compressing happen without orbit.mutex: downloads and
          * other requests carry on while the snapshot is serialised. */
-        char *text = snapshot ? cJSON_PrintUnformatted(snapshot) : NULL;
+        char *text = NULL;
+        if (snapshot && (!length || rows)) {
+            if (!length) text = cJSON_PrintUnformatted(snapshot);
+            else if (!cJSON_GetArraySize(snapshot)) {
+                text = rows;
+                rows = NULL;
+            } else {
+                char *other = cJSON_PrintUnformatted(snapshot);
+                if (other) {
+                    size_t extra = strlen(other);
+                    text = realloc(rows, length + extra + 2);
+                    if (text) {
+                        rows = NULL;
+                        text[length + 1] = ',';
+                        memcpy(text + length + 2, other + 1, extra);
+                    }
+                    free(other);
+                }
+            }
+        }
+        free(rows);
         cJSON_Delete(snapshot);
         plain = text ? body_new((unsigned char *)text, strlen(text)) : NULL;
         if (!plain) return NULL;

@@ -17,12 +17,14 @@ export function pickOption<T extends Release>(releases: T[], last?: Choice): T {
 
 // The add-ons for a game option: those with options for the same title ID
 // (PPSA or CUSA) on the same platform.
-export function addonOptions(addons: Game[], release: Release) {
+export function addonOptions(addons: Game[], release: Pick<Release, "titleId" | "platform">, catalogue = false) {
   const platform = gamePlatform(release);
   return addons
     .map((addon) => ({
       addon,
-      releases: addon.releases.filter((r) => sameTitle(r.titleId, release.titleId) && gamePlatform(r) === platform),
+      releases: addon.releases.filter((r) => gamePlatform(r) === platform && (catalogue
+        ? r.catalogueOnly && !!r.downloadCount && (r.titleIds ?? [r.titleId]).some(id => sameTitle(id, release.titleId))
+        : !r.catalogueOnly && sameTitle(r.titleId, release.titleId))),
     }))
     .filter((entry) => entry.releases.length > 0);
 }

@@ -294,8 +294,6 @@ int main(int argc, char **argv) {
     diagnostics_stage("https", startup_result ? "error" : "ok", startup_result);
     if (!startup_result) {
         diagnostics_stage("saved-state", "started", 0);
-        int remote_result = remote_sources_load();
-        diagnostics_stage("remote-sources", remote_result ? "error" : "ok", remote_result);
         startup_result = state_load();
         diagnostics_stage("saved-state", startup_result ? "error" : "ok", startup_result);
     }
@@ -453,7 +451,6 @@ int main(int argc, char **argv) {
     while (!stopping) {
         sleep(1);
         power_tick();
-        remote_sources_tick();
         if (atomic_load(&stop_requested)) {
             sleep(1); /* Let the stop acknowledgement reach the browser. */
             stopping = 1;

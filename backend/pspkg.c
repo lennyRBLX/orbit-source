@@ -86,7 +86,26 @@ bool pspkg_page_redirect(const char *page, const char *redirect) {
     /* The general page can make a same-game round trip through the locale route. */
     if (!strncmp(next, "/ar/", 4)) next += 3;
     size_t length = strcspn(path, "?");
-    return length == strcspn(next, "?") && !memcmp(path, next, length);
+    if (length != strcspn(next, "?") || memcmp(path, next, length)) return false;
+    const char *query = next + length;
+    if (!*query) return true;
+    char platform[4], id[13];
+    if (!pspkg_page_identity(page, platform, sizeof platform, id, sizeof id)) return false;
+    for (const char *part = query + 1; *part;) {
+        size_t count = strcspn(part, "&");
+        const char *equal = memchr(part, '=', count);
+        if (!equal || equal == part || memchr(part, '#', count)) return false;
+        size_t key = (size_t)(equal - part), value = count - key - 1;
+        if ((key == 2 && !strncasecmp(part, "id", key)) ||
+            (key == 7 && !strncasecmp(part, "game_id", key))) {
+            if (value != strlen(id) || memcmp(equal + 1, id, value)) return false;
+        } else if (!(key == 4 && (!strncmp(part, "slug", key) || !strncmp(part, "lang", key)))) {
+            return false;
+        }
+        part += count;
+        if (*part) part++;
+    }
+    return true;
 }
 
 bool pspkg_link_ids(const char *url, const char *page, const char *platform, const char *game_id,

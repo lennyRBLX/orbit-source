@@ -47,6 +47,15 @@ export interface Release extends AddonIdentity, ReleaseDay {
   mirrorCount?: number;
   providerMetadata?: boolean;
   providerMissing?: boolean;
+  catalogueOnly?: boolean;
+  downloadCount?: number;
+  pspkgIndexCount?: number;
+  titleIds?: string[];
+  downloadFormats?: string[];
+  downloadSources?: string[];
+  downloadHosts?: string[];
+  downloadFacets?: [format: string, compression: string, sourceId: string, torboxHost: string, sizeBuckets: number][];
+  collections?: string[];
   // An unresolved provider page can omit the file type.
   format: "FFPFSC" | "FFPFS" | "FFPKG" | "exFAT" | "FPKG" | "PKG" | "Game folder" | "Unknown";
   contentFormat?: "LZ4";
@@ -58,6 +67,7 @@ export interface Release extends AddonIdentity, ReleaseDay {
   notes?: string;
   region?: "EUR" | "USA" | "JPN" | "ASIA" | "WORLD" | null;
   version: string | null;
+  gameVersion?: string;
   resolvedVersion?: string;
   filename: string;
   cover: string;
@@ -112,6 +122,9 @@ export interface Game extends AddonIdentity, ReleaseDay {
   cover: string;
   hero: string;
   thumbnail?: string;
+  thumbnailUrls?: string[];
+  deferCover?: boolean;
+  collections?: string[];
   coverFallback?: string | null;
   heroFallback?: string | null;
   artworkLayout: "wide" | "ambient";
@@ -132,7 +145,7 @@ export const releaseProvider = (release: Release) => {
 export const formatVersion = (version?: string | null) =>
   (version || "").trim().replace(/^(?:v+\s*)?(?=\d)/i, "v");
 export const releaseVersion = (release: Release) =>
-  formatVersion(release.version) || formatVersion(release.resolvedVersion);
+  formatVersion(release.gameVersion) || formatVersion(release.version) || formatVersion(release.resolvedVersion);
 export const torboxSizeAllowed = (size?: number) => !size || size >= 500_000_000;
 export function releaseSize(release: Release, useTorbox = false) {
   if (useTorbox && release.torboxSizeBytes && torboxSizeAllowed(release.torboxSizeBytes))

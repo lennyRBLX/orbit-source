@@ -123,7 +123,8 @@ static void follow_page_locked(void) {
 static void next_item_locked(void) {
     Item *it = &b.items[b.next];
     char error[256] = "";
-    Release *r = release_find(it->release_id);
+    Release storage;
+    const Release *r = release_find_into_locked(it->release_id, &storage);
     if (!r) {
         item_failed(it, "This item isn't in the PS5's catalogue yet. Refresh the catalogue on the PS5, then try again.");
         return;
@@ -253,7 +254,8 @@ static int start_locked(const cJSON *input, char *error, size_t cap) {
         }
         for (size_t i = 0; i < n; i++)
             if (!strcmp(list[i].release_id, id)) { copy_text(error, cap, "Choose each item once."); return 400; }
-        const Release *r = release_find(id);
+        Release storage;
+        const Release *r = release_find_into_locked(id, &storage);
         if (!r || !strcmp(r->id, "orbit-network-check")) {
             copy_text(error, cap, "This item isn't in the PS5's catalogue yet. Refresh the catalogue on the PS5, then try again.");
             return 404;

@@ -1,4 +1,10 @@
 {
+  "Browse pages": "目錄分頁",
+  "Page {page} of {count}": "第 {page} 頁，共 {count} 頁",
+  "Current game version {version}": "目前遊戲版本 {version}",
+  "Download version": "下載版本",
+  "Fetch PSPKG": "取得 PSPKG 連結",
+  "Refresh PSPKG links": "重新整理 PSPKG 連結",
   "(version unknown)": "（版本不明）",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. 選擇「仍要下載」。你選擇的遊戲和磁碟會保留。",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. 選擇「在 PS5 上開啟 {provider}」。你選擇的遊戲和磁碟會保留。",

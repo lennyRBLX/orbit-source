@@ -43,7 +43,7 @@ type Entry = string | Partial<Record<Intl.LDMLPluralRule, string>>;
 export type Catalogue = Record<string, Entry>;
 type Vars = Record<string, string | number>;
 
-// Vite splits each catalogue into its own file, so only one is downloaded.
+// Each language is a separate bundle so the browser loads only the selected one.
 const catalogues: Record<
   Exclude<Language, "en">,
   () => Promise<{ default: Catalogue }>

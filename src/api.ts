@@ -16,11 +16,16 @@ export function setToken(value: string) {
     /* Session-only pairing remains usable. */
   }
 }
+const requestSession = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+let requestNumber = 0;
+export const freshRequestId = () => `${requestSession}-${++requestNumber}`;
 // Artwork uses the same pairing authority as every other API call. Keep tokens
 // in headers, never in image URLs or persistent artwork files.
 export function fetchArtwork(path: string, signal: AbortSignal) {
   return fetch(path, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {}, signal,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    cache: "no-store",
+    signal,
   });
 }
 export function libraryAction<T>(action: string, fields: Record<string, unknown>, requestId: string) {
@@ -38,8 +43,14 @@ export class ApiError extends Error {
   }
 }
 // A slow Wi-Fi phone needs longer than 12 s for the whole game list.
-export async function api<T>(path: string, body?: unknown, { timeoutMs = 12000 } = {}): Promise<T> {
+export async function api<T>(path: string, body?: unknown, {
+  timeoutMs = 12000,
+  signal,
+}: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
   const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`/api/v1${path}`, {
@@ -62,5 +73,6 @@ export async function api<T>(path: string, body?: unknown, { timeoutMs = 12000 }
     return data as T;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", abort);
   }
 }

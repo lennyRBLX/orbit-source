@@ -1,5 +1,5 @@
 # Included after the upstream Format7zF makefile. Build only the ZIP and 7z
-# readers Orbit uses (RAR goes through UnRAR; build-7zip.sh sets DISABLE_RAR).
+# readers Orbit uses (RAR goes through UnRAR).
 # No executable or dynamic loading. The C bridge exposes only IInArchive and
 # writes through Orbit's validated callbacks.
 LOCAL_FLAGS = -DZ7_ST
@@ -20,4 +20,5 @@ COMPRESS_OBJS_2 =
 OBJS = $(ARC_OBJS) $(AR_OBJS_2) $(SYS_OBJS)
 .PHONY: orbit-static
 orbit-static: $(OBJS)
-	$(AR) rcs $(O)/liborbit7zip.a $(OBJS)
+	$(RM) $(O)/orbit-objects.a
+	$(AR) rcs $(O)/orbit-objects.a $(OBJS)

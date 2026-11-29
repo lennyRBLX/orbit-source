@@ -1,4 +1,10 @@
 {
+  "Browse pages": "Halaman katalog",
+  "Page {page} of {count}": "Halaman {page} dari {count}",
+  "Current game version {version}": "Versi game saat ini {version}",
+  "Download version": "Versi unduhan",
+  "Fetch PSPKG": "Ambil tautan PSPKG",
+  "Refresh PSPKG links": "Perbarui tautan PSPKG",
   "(version unknown)": "(versi tidak diketahui)",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. Pilih Tetap unduh. Pilihan game dan drive Anda tetap dipertahankan.",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. Pilih Buka {provider} di PS5. Pilihan game dan drive Anda tetap dipertahankan.",

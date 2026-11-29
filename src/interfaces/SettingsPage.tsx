@@ -4,7 +4,6 @@ import { VikingAccount } from "../VikingAccount";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { System } from "../types";
 import { languages, savedLanguage, t, tn } from "../i18n";
-import { interfaces, useInterfacePrefs } from "./choice";
 import { Appearance } from "./Appearance";
 import { LanguageSetting } from "../LanguageSetting";
 import { CatalogueUpdates } from "../CatalogueUpdates";
@@ -76,11 +75,10 @@ export function SettingsPage({
   updateAvailable: boolean;
 }) {
   const auto = useAutoStart();
-  const { prefs } = useInterfacePrefs();
   // Each section's current value, where the page already knows it.
   const language = savedLanguage();
   const values: Partial<Record<SettingsSection, string>> = {
-    appearance: t(interfaces.find((i) => i.name === prefs.name)?.title || ""),
+    appearance: t("Store"),
     language: language ? languages.find((l) => l.code === language)?.name || "" : t("Automatic"),
     ...(system?.paired && system.concurrentDownloads
       ? { downloads: tn(system.concurrentDownloads, "{count} at a time", "{count} at a time") }

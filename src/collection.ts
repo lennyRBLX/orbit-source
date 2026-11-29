@@ -138,7 +138,7 @@ export function installedGameIds(catalogue: Game[], library: LibraryGame[]): Set
   const installed = new Set<string>();
   if (!titles.ps4.size && !titles.ps5.size) return installed;
   for (const game of catalogue) {
-    if (game.releases.some((r) => !r.addonId && titles[gamePlatform(r)].has(r.titleId)))
+    if (game.releases.some((r) => !r.addonId && (r.titleIds ?? [r.titleId]).some(id => titles[gamePlatform(r)].has(id))))
       installed.add(game.id);
   }
   return installed;

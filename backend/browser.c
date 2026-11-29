@@ -14,11 +14,6 @@
 #include <string.h>
 #include <time.h>
 
-typedef struct {
-    size_t index;
-    char url[sizeof ((PspkgLink *)0)->provider];
-} PspkgPage;
-
 /* One user-requested session, held only in memory. The queue receives a validated
  * selected file route, never arbitrary browser bytes or account credentials. */
 static struct {
@@ -32,12 +27,11 @@ static struct {
     char mirror_page[sizeof ((Release *)0)->browser_url];
     char native_failure[256];
     char pspkg_release_id[sizeof ((Release *)0)->id];
-    char pspkg_game[64], pspkg_status[32];
+    char pspkg_game[sizeof ((Release *)0)->game_id], pspkg_status[32];
     bool pspkg_torbox;
     PspkgLink pspkg_links[PSPKG_CHOICE_LIMIT], pspkg_selected;
-    PspkgPage pspkg_pages[PSPKG_LINK_LIMIT];
     size_t pspkg_selected_index;
-    size_t pspkg_count, pspkg_page_count;
+    size_t pspkg_count;
     time_t pspkg_expires;
     Release release;
     Storage storage;
@@ -113,7 +107,12 @@ static bool selected_locked(void) {
             !strcmp(j->release.url, p->release.url) && !strcmp(j->etag, p->etag) &&
             !strcmp(j->modified, p->modified) && j->device == p->device && j->inode == p->inode;
     }
-    const Release *r = release_find(session.release.id), *p = &session.release;
+    const Release *p = &session.release;
+    Release listing;
+    if (session.pspkg_fetch || session.pspkg_download)
+        return remote_pspkg_discovery_locked(session.pspkg_game, p->id, &listing) &&
+            source_enabled_locked(&listing) && !strcmp(listing.browser_url, p->browser_url);
+    const Release *r = release_find_into_locked(p->id, &listing);
     return r && source_enabled_locked(r) && r->size == p->size &&
         !strcmp(r->source, p->source) && !strcmp(r->game_id, p->game_id) &&
         !strcmp(r->title_id, p->title_id) && !strcmp(r->filename, p->filename) &&
@@ -354,7 +353,8 @@ static CommunityResult resolve_community(Release *selected, char *etag, char *mo
     bool queued = j != NULL;
     bool found = !j || !j->mirror_id[0] || remote_mirror_locked(selected, j->mirror_id, &candidate, false);
     if (j && !j->mirror_id[0]) {
-        const Release *original = release_find(selected->id);
+        Release storage;
+        const Release *original = release_find_into_locked(selected->id, &storage);
         if (original) candidate = *original;
         else if (candidate.remote_page) candidate.url[0] = 0;
     } else if (!j && remote_direct_route_locked(selected, &candidate) && strcmp(candidate.id, selected->id)) {
@@ -925,58 +925,6 @@ static void pspkg_choices_ready_locked(void) {
         : "PSPKG links need verification or were rejected by download policy.");
 }
 
-/* A paired client can report public provider pages seen in its own browser.
- * This worker reads HTML and updates link choices without creating jobs. */
-static void read_pspkg_pages_locked(void) {
-    for (size_t i = 0; i < session.pspkg_page_count; i++) {
-        if (session.stop || atomic_load(&session.cancel) || !selected_locked() ||
-            time(NULL) >= session.pspkg_expires) break;
-        PspkgPage page = session.pspkg_pages[i];
-        PspkgLink link = session.pspkg_links[page.index];
-        pthread_mutex_unlock(&orbit.mutex);
-        RemoteFileMetadata metadata = {0};
-        bool read = remote_pspkg_provider_metadata(page.url, &session.cancel, &metadata);
-        bool missing = metadata.status == REMOTE_METADATA_MISSING;
-        bool requires_login = metadata.status == REMOTE_METADATA_ARCHIVE_LOGIN;
-        if (missing) copy_text(link.reason, sizeof link.reason, "missing-page");
-        else if (requires_login) copy_text(link.reason, sizeof link.reason, "archive-login-required");
-        else if (read && active()) {
-            char before[sizeof link.version], after[sizeof link.version], previous_id[10] = "";
-            const char *filename_id = pspkg_title_id(link.filename);
-            if (filename_id) snprintf(previous_id, sizeof previous_id, "%.9s", filename_id);
-            pspkg_display_version(link.edition, link.filename, before, sizeof before);
-            update_pspkg_metadata(&link, &metadata);
-            pspkg_display_version(link.edition, link.filename, after, sizeof after);
-            filename_id = pspkg_title_id(link.filename);
-            if (strcmp(before, after) || strncmp(previous_id, filename_id ? filename_id : "", 9)) {
-                char platform[4], game_id[13];
-                if (pspkg_page_identity(session.release.browser_url, platform, sizeof platform, game_id, sizeof game_id))
-                    remote_pspkg_patch_metadata(&link, 1, !strcmp(platform, "ps5"), &session.cancel);
-            }
-            update_pspkg_provider(&link, page.url);
-            link.reason[0] = 0;
-            identify_pspkg_option(&session.release, &link, page.index);
-        }
-        pthread_mutex_lock(&orbit.mutex);
-        if ((read || missing || requires_login) && page.index < session.pspkg_count && !session.stop &&
-            !atomic_load(&session.cancel) && selected_locked() && time(NULL) < session.pspkg_expires)
-            session.pspkg_links[page.index] = link;
-    }
-    if (atomic_load(&session.cancel)) {
-        copy_text(session.pspkg_status, sizeof session.pspkg_status, "cancelled");
-    } else if (selected_locked()) {
-        pspkg_choices_ready_locked();
-    } else {
-        copy_text(session.pspkg_status, sizeof session.pspkg_status, "expired");
-        state_locked("failed", "The source or catalogue option changed. Fetch PSPKG links again.");
-    }
-    memset(session.pspkg_pages, 0, sizeof session.pspkg_pages);
-    memset(&session.release, 0, sizeof session.release);
-    session.pspkg_page_count = 0;
-    session.finished_ms = milliseconds() - session.started_ms;
-    session.resolving = session.busy = false;
-}
-
 static void *worker(void *unused) {
     (void)unused;
     pthread_mutex_lock(&orbit.mutex);
@@ -985,10 +933,6 @@ static void *worker(void *unused) {
             pthread_cond_wait(&session.changed, &orbit.mutex);
         if (session.stop) break;
         session.pending = false;
-        if (session.pspkg_page_count) {
-            read_pspkg_pages_locked();
-            continue;
-        }
         /* Account pages use the provider's own cookie jar. Do not scan their
          * memory, read credentials, validate a file, or create a queue entry. */
         if (session.account) {
@@ -1074,7 +1018,7 @@ static void *worker(void *unused) {
                     state_locked("validating", "Checking the PSPKG provider links.");
 #ifndef ORBIT_DESKTOP
                     if (session.return_to_browser && !session.stop) {
-                        char home[144];
+                        char home[sizeof session.pspkg_game + 80];
                         snprintf(home, sizeof home, "http://127.0.0.1:%d/?game=%s#pspkg", ORBIT_HTTP_PORT, session.pspkg_game);
                         pthread_mutex_unlock(&orbit.mutex);
                         probe_browser_open(home);
@@ -1325,66 +1269,6 @@ static void begin_download_locked(const Release *r, const Storage *storage, cons
     pthread_cond_signal(&session.changed);
 }
 
-int browser_pspkg_pages(const cJSON *input, char *error, size_t cap) {
-    const cJSON *items = cJSON_GetObjectItemCaseSensitive(input, "pages");
-    int length = cJSON_GetArraySize(items);
-    if (!cJSON_IsArray(items) || length < 1 || length > PSPKG_LINK_LIMIT) {
-        copy_text(error, cap, "Select valid PSPKG links and provider pages.");
-        return 400;
-    }
-    pthread_mutex_lock(&orbit.mutex);
-    int code = 409;
-    const Release *r = release_find(session.pspkg_release_id);
-    if (!session.ready || session.stop || session.busy || !available() || !r ||
-        strcmp(session.pspkg_release_id, json_text(input, "releaseId")) ||
-        strcmp(session.id, json_text(input, "id")) ||
-        time(NULL) >= session.pspkg_expires || !source_enabled_locked(r)) {
-        copy_text(error, cap, "Fetch this game's PSPKG links again.");
-        goto done;
-    }
-    PspkgPage pages[PSPKG_LINK_LIMIT];
-    bool included[PSPKG_CHOICE_LIMIT] = {0};
-    size_t count = 0;
-    const cJSON *item;
-    cJSON_ArrayForEach(item, items) {
-        const char *id = json_text(item, "handoffId");
-        const char *url = json_text(item, "providerUrl");
-        const char *provider = remote_browser_provider(url);
-        size_t index = session.pspkg_count;
-        for (size_t i = 0; *id && i < session.pspkg_count; i++) {
-            const PspkgLink *link = &session.pspkg_links[i];
-            if (link->intermediate && !strcmp(link->link_id, id) && !strcmp(link->reason, "verify-required")) {
-                if (index != session.pspkg_count) { index = session.pspkg_count; break; }
-                index = i;
-            }
-        }
-        if (!*provider || !strcmp(provider, "pspkg") || index == session.pspkg_count ||
-            included[index] || strlen(url) >= sizeof pages[0].url || !remote_https_url(url)) {
-            code = 400;
-            copy_text(error, cap, "Select valid PSPKG links and provider pages.");
-            goto done;
-        }
-        included[index] = true;
-        pages[count].index = index;
-        copy_text(pages[count].url, sizeof pages[count].url, url);
-        count++;
-    }
-    if (start_worker_locked()) {
-        code = 503;
-        copy_text(error, cap, "PSPKG verification could not start. Try again.");
-        goto done;
-    }
-    begin_download_locked(r, NULL, NULL, false, "", false);
-    memcpy(session.pspkg_pages, pages, count * sizeof pages[0]);
-    session.pspkg_page_count = count;
-    session.pspkg_expires = time(NULL) + 300;
-    copy_text(session.pspkg_status, sizeof session.pspkg_status, "resolving");
-    state_locked("validating", "Checking the PSPKG provider links.");
-    code = 202;
-done:
-    pthread_mutex_unlock(&orbit.mutex);
-    return code;
-}
 int browser_start_queued_locked(Job *j, char *error, size_t cap) {
     if (session.busy) return 0;
     if (!session.ready || session.stop || !available() || start_worker_locked()) {
@@ -1663,14 +1547,10 @@ static int perform_action(const cJSON *input, const char *action, char *error, s
         }
         if (!strcmp(action, "pspkg-links") || !strcmp(action, "pspkg-download")) {
             bool download = !strcmp(action, "pspkg-download");
-            Release *r = release_find(json_text(input, "releaseId"));
-            char platform[4], game_id[13];
-            if (!r || strcmp(r->source, "remote") ||
-                (strcmp(r->remote_catalog_id, PSPKG_PS5_SOURCE) &&
-                 strcmp(r->remote_catalog_id, PSPKG_PS4_SOURCE)) ||
-                !pspkg_page_identity(r->browser_url, platform, sizeof platform,
-                                     game_id, sizeof game_id)) {
-                copy_text(error, cap, "Select a general PSPKG PS4 or PS5 game."); code = 400;
+            const char *game = download ? session.pspkg_game : json_text(input, "gameId");
+            Release listing, *r = &listing;
+            if (!remote_pspkg_discovery_locked(game, json_text(input, "releaseId"), r)) {
+                copy_text(error, cap, "Select a PSPKG listing for this game."); code = 400;
                 goto done;
             }
             if (!source_enabled_locked(r)) {
@@ -1714,15 +1594,9 @@ static int perform_action(const cJSON *input, const char *action, char *error, s
             session.pspkg_selected_index = choice ? (size_t)(choice - session.pspkg_links) : 0;
             session.pspkg_torbox = !selected.archive_requires_login && !strcmp(json_text(input, "delivery"), "torbox");
             if (!download) {
-                const char *game = json_text(input, "gameId");
-                if (!*game || strlen(game) >= sizeof session.pspkg_game ||
-                    strspn(game, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != strlen(game))
-                    game = r->game_id;
-                if (strcmp(session.pspkg_release_id, r->id)) {
-                    memset(session.pspkg_links, 0, sizeof session.pspkg_links);
-                    session.pspkg_count = 0;
-                    session.pspkg_expires = 0;
-                }
+                memset(session.pspkg_links, 0, sizeof session.pspkg_links);
+                session.pspkg_count = 0;
+                session.pspkg_expires = 0;
                 copy_text(session.pspkg_status, sizeof session.pspkg_status, "verify-required");
                 copy_text(session.pspkg_release_id, sizeof session.pspkg_release_id, r->id);
                 copy_text(session.pspkg_game, sizeof session.pspkg_game, game);
@@ -1733,7 +1607,9 @@ static int perform_action(const cJSON *input, const char *action, char *error, s
         }
         bool refreshing = !strcmp(action, "refresh");
         Job *job = refreshing ? job_find(json_text(input, "jobId")) : NULL;
-        Release *r = refreshing ? (job ? &job->release : NULL) : release_find(json_text(input, "releaseId"));
+        Release storage;
+        const Release *r = refreshing ? (job ? &job->release : NULL) :
+            release_find_into_locked(json_text(input, "releaseId"), &storage);
         Storage drives[ORBIT_MAX_STORAGE], *s = NULL;
         if (refreshing && job) (void)storage_rebind_locked(job);
         size_t count = storage_list(drives);

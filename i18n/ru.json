@@ -1,4 +1,10 @@
 {
+  "Browse pages": "Страницы каталога",
+  "Page {page} of {count}": "Страница {page} из {count}",
+  "Current game version {version}": "Текущая версия игры {version}",
+  "Download version": "Версия для скачивания",
+  "Fetch PSPKG": "Получить ссылки PSPKG",
+  "Refresh PSPKG links": "Обновить ссылки PSPKG",
   "(version unknown)": "(версия неизвестна)",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. Выберите «Всё равно скачать». Выбранные игра и накопитель сохранятся.",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. Выберите «Открыть {provider} на PS5». Выбранные игра и накопитель сохранятся.",

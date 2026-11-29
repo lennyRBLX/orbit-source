@@ -5,7 +5,7 @@ import { isGameArtwork, isLibraryIcon } from "./artworkRoute";
 import type { Game, LibraryGame } from "./types";
 
 export const LibraryIcons = createContext<ReadonlyMap<string, string>>(new Map());
-export type ArtworkGame = (Pick<Game, "releases"> | Pick<LibraryGame, "titleId">) &
+export type ArtworkGame = (Pick<Game, "releases" | "deferCover"> | Pick<LibraryGame, "titleId">) &
   Pick<LibraryGame, "cover" | "coverFallback">;
 
 type Props = Omit<
@@ -23,7 +23,11 @@ export function Artwork({ game, src, fallbackSrc, ...props }: Props) {
   const icons = useContext(LibraryIcons);
   const titleId = game && ("titleId" in game ? game.titleId : game.releases.find(r => icons.has(r.titleId))?.titleId);
   const icon = titleId ? icons.get(titleId) : undefined;
-  const candidates = [...new Set([src, fallbackSrc, game?.cover, game?.coverFallback].filter(
+  const anchor = game && "releases" in game && !game.deferCover
+    ? game.releases.find(r => r.catalogueOnly) : undefined;
+  const archiveId = anchor?.baseGameId || anchor?.gameId;
+  const catalogueCover = archiveId ? `/api/v1/art/${archiveId}/cover` : undefined;
+  const candidates = [...new Set([src, fallbackSrc, game?.cover, game?.coverFallback, catalogueCover].filter(
     (url): url is string => !!url && url !== "/orbit.svg" && !isLibraryIcon(url),
   ))];
   if (icon) candidates.push(icon);

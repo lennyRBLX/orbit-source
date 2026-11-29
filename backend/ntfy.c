@@ -1,7 +1,7 @@
 /* ntfy push notifications (see ntfy.h). One sender thread, started by the first
  * notification, posts them in order so a slow server never holds up a download. */
 #include "ntfy.h"
-#include "ca.h"
+#include "trust_store.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -208,9 +208,8 @@ static long post(const Settings *s, const char *message, NtfyKind kind, bool abo
     struct curl_slist *h = curl_slist_append(NULL, "Title: Orbit Store");
     h = curl_slist_append(h, kind == NTFY_FAILED ? "Tags: warning" : kind == NTFY_UPDATE ? "Tags: arrow_up" : "Tags: white_check_mark");
     if (kind == NTFY_FAILED) h = curl_slist_append(h, "Priority: high");
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     /* A self-hosted server is often on the local network, without TLS. */

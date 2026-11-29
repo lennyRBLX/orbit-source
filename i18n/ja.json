@@ -1,4 +1,10 @@
 {
+  "Browse pages": "カタログのページ",
+  "Page {page} of {count}": "{count} ページ中 {page} ページ目",
+  "Current game version {version}": "現在のゲームバージョン {version}",
+  "Download version": "ダウンロード版のバージョン",
+  "Fetch PSPKG": "PSPKG リンクを取得",
+  "Refresh PSPKG links": "PSPKG リンクを更新",
   "(version unknown)": "（バージョン不明）",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. 「このままダウンロード」を選択します。選択したゲームとドライブはそのまま保持されます。",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. 「PS5で{provider}を開く」を選択します。選択したゲームとドライブはそのまま保持されます。",

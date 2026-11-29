@@ -1,4 +1,10 @@
 {
+  "Browse pages": "Katalógusoldalak",
+  "Page {page} of {count}": "{page}. oldal / {count}",
+  "Current game version {version}": "Jelenlegi játékverzió: {version}",
+  "Download version": "Letölthető verzió",
+  "Fetch PSPKG": "PSPKG-hivatkozások lekérése",
+  "Refresh PSPKG links": "PSPKG-hivatkozások frissítése",
   "(version unknown)": "(ismeretlen verzió)",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. Válaszd a Letöltés mégis lehetőséget. A kiválasztott játék és meghajtó megmarad.",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. Válaszd a {provider} megnyitása PS5-ön lehetőséget. A kiválasztott játék és meghajtó megmarad.",

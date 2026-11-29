@@ -1,6 +1,6 @@
 /* Archive.org sign-in for login-only files (see archive_account.h). */
 #include "archive_account.h"
-#include "ca.h"
+#include "trust_store.h"
 #include "provider_network.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -57,9 +57,8 @@ static cJSON *call(const char *path, const char *form, long *status) {
     if (!curl) return NULL;
     Reply reply = {0};
     struct curl_slist *h = curl_slist_append(NULL, "Accept: application/json");
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 #ifdef ORBIT_TEST

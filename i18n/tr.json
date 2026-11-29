@@ -1,4 +1,10 @@
 {
+  "Browse pages": "Katalog sayfaları",
+  "Page {page} of {count}": "Sayfa {page}/{count}",
+  "Current game version {version}": "Geçerli oyun sürümü {version}",
+  "Download version": "İndirme sürümü",
+  "Fetch PSPKG": "PSPKG bağlantılarını getir",
+  "Refresh PSPKG links": "PSPKG bağlantılarını yenile",
   "(version unknown)": "(sürüm bilinmiyor)",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. Yine de indir seçeneğini seçin. Seçtiğiniz oyun ve sürücü korunur.",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. PS5’te {provider}’ı aç seçeneğini seçin. Seçtiğiniz oyun ve sürücü korunur.",

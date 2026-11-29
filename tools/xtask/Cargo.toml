@@ -1,0 +1,45 @@
+[package]
+name = "orbit-xtask"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+anyhow = "1"
+icu_collator = "2.4"
+icu_locale = "2.4"
+icu_plurals = "2.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+swc_common = "28"
+swc_ecma_ast = "31"
+swc_ecma_parser = { version = "48", default-features = false, features = ["typescript"] }
+swc_ecma_visit = "31"
+tempfile = "3"
+walkdir = "2"
+sha3 = "0.10"
+flate2 = "1"
+mime_guess = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4.5", features = ["derive"] }
+tiny_http = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["blocking","json","rustls-tls"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+base64 = "0.22"
+fancy-regex = "0.16"
+aes = "0.8"
+crc32fast = "1"
+lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std"] }
+pbkdf2 = "0.12"
+percent-encoding = "2"
+sha1 = "0.10"
+unicode-casefold = "0.2"
+unicode-normalization = "0.1"
+encoding_rs = "0.8"
+html5ever = "0.35"
+
+[dev-dependencies]
+tungstenite = "0.28"

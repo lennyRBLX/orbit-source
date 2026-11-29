@@ -5,7 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "orbit.h"
 #include "announcements.h"
-#include "ca.h"
+#include "trust_store.h"
 #include <curl/curl.h>
 #include <ctype.h>
 #include <fcntl.h>
@@ -166,8 +166,7 @@ static void *refresh(void *unused) {
     static Buffer b; b.size = 0; b.data[0] = 0; CURL *c = curl_easy_init(); long status = 0;
         if (c) {
             const char *url = feed_url();
-            struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
-            curl_easy_setopt(c, CURLOPT_URL, url); curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &ca);
+            curl_easy_setopt(c, CURLOPT_URL, url); curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
             curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, strncmp(url, "https://", 8) ? "http" : "https");
             curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
             curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 3L); curl_easy_setopt(c, CURLOPT_TIMEOUT, 6L);

@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode, type UIEvent
 import type { useOrbit } from "../useOrbit";
 import { bytes, type Game } from "../types";
 import type { BrowseFilters } from "../browse";
-import { CATALOG_STEP } from "../browse";
+import { browseSize, CATALOG_STEP } from "../browse";
 import type { CollectionState } from "../collection";
 import { Backdrop, GameTile } from "../components";
 import { Artwork } from "../Artwork";
@@ -24,8 +24,8 @@ export type Tab = "Discover" | "Browse" | "Add-ons" | "Library" | "Downloads";
 function previewArtwork(game: Game) {
   return {
     game,
-    art: game.thumbnail || game.hero || game.cover,
-    fallback: (game.thumbnail && game.hero) || game.heroFallback || game.cover || game.coverFallback || undefined,
+    art: game.cover,
+    fallback: game.coverFallback || undefined,
   };
 }
 
@@ -44,6 +44,7 @@ export interface ShellProps {
   discoverGames: Game[];
   allGames: Game[];
   filtered: Game[];
+  browseGames: Game[];
   filters: BrowseFilters;
   filter: <K extends Exclude<keyof BrowseFilters, "query">>(key: K, value: BrowseFilters[K]) => void;
   favorites: Set<string>;
@@ -69,6 +70,7 @@ export interface ShellProps {
     details: ReactNode;
     browseSearch: ReactNode;
     browseControls: ReactNode;
+    browsePagination: ReactNode;
     browseEmpty: ReactNode;
     library: ReactNode;
     downloads: ReactNode;
@@ -88,7 +90,6 @@ export function InterfaceShell(props: ShellProps) {
 const sections: { tab: Tab | "Settings"; label: string; glyph: GlyphName }[] = [
   { tab: "Discover", label: /* i18n */ "Discover", glyph: "spark" },
   { tab: "Browse", label: /* i18n */ "Browse", glyph: "grid" },
-  { tab: "Add-ons", label: /* i18n */ "Add-ons", glyph: "layers" },
   { tab: "Library", label: /* i18n */ "Library", glyph: "books" },
   { tab: "Downloads", label: /* i18n */ "Downloads", glyph: "down" },
   { tab: "Settings", label: /* i18n */ "Settings", glyph: "gear" },
@@ -186,7 +187,7 @@ function GameButtons({
   className: string;
   view?: boolean;
 }) {
-  const size = game.releases[0]?.sizeBytes;
+  const size = game.releases[0] && browseSize(game.releases[0]);
   const state = props.collectionStates.get(game.id);
   const library = state?.kind === "library" ? state.libraryGame : undefined;
   // The first button follows the game's state, as its page does: its
@@ -386,7 +387,6 @@ function sectionTitle(props: ShellProps) {
 
 function PanoramaShell(props: ShellProps) {
   const dl = useDownloadSummary(props.orbit);
-  const browseList = useGrowing(props.filtered, props.filters);
   const allList = useGrowing(props.discoverGames, "all");
   // The group whose tile has the focus: the one last focused, else the first
   // holding the game (a game can be in New on Orbit and Latest releases).
@@ -440,9 +440,10 @@ function PanoramaShell(props: ShellProps) {
       <div className="pn-browse-bar">
         <div className="page-heading">{props.nodes.browseSearch}</div>
         {props.nodes.browseControls}
+        {props.nodes.browsePagination}
       </div>
       {props.filtered.length ? (
-        <div className="pn-page" data-scroll="x" onScroll={growSideways(browseList.more)}>
+        <div className="pn-page" data-scroll="x">
           <section className="pn-group pn-all" aria-label={t(props.tab)}>
             <h2>
               {props.filters.collection === "favorites" ? t("Favourites") : collectionLabel(props)}{" "}
@@ -450,13 +451,10 @@ function PanoramaShell(props: ShellProps) {
             </h2>
             <Tiles
               props={props}
-              games={browseList.visible}
+              games={props.browseGames}
               row="browse"
               id="browse-results"
-              onFocus={(id) => {
-                props.setFocusedId(id);
-                browseList.reach(id);
-              }}
+              onFocus={props.setFocusedId}
             />
           </section>
         </div>
@@ -467,7 +465,7 @@ function PanoramaShell(props: ShellProps) {
   );
   return (
     <div className={`iface-shell pn-shell pn-tab-${props.settings ? "settings" : props.game ? "game" : (props.tab === "Add-ons" ? "browse" : props.tab.toLowerCase())}`}>
-      <Backdrop games={props.allGames} active={props.game?.id || (props.tab === "Discover" && props.focused?.id) || ""} settle={props.tab === "Discover"} preferPublisherHero={!!props.game} />
+      <Backdrop games={props.allGames} active={(props.tab === "Discover" && props.focused?.id) || ""} settle={props.tab === "Discover"} detailGame={props.game} />
       <header className="pn-head">
         {/* A game page has Back in place of the sections, as designed. */}
         {props.game && (
@@ -539,7 +537,6 @@ function CinemaShell(props: ShellProps) {
   // Discover's rows, one below the other as the default has them: New on
   // Orbit and Latest releases, then All games.
   const allList = useGrowing(props.discoverGames, "all");
-  const browseList = useGrowing(props.filtered, props.filters);
   const homeLists: { key: string; label: string; games: Game[]; grid?: boolean }[] = [
     { key: "new", label: /* i18n */ "New on Orbit", games: props.newlyAdded },
     { key: "latest", label: /* i18n */ "Latest releases", games: props.latestGames },
@@ -563,7 +560,7 @@ function CinemaShell(props: ShellProps) {
       : homeLists[0] && { section: homeLists[0].key, key: homeLists[0].games[0].id };
   const homeGame = homeCurrent && homeLists.find((l) => l.key === homeCurrent.section)?.games.find((g) => g.id === homeCurrent.key);
   // The stage shows the focused result, else the first.
-  const browseGame = browseList.visible.find((g) => g.id === props.focused?.id) || browseList.visible[0];
+  const browseGame = props.browseGames.find((g) => g.id === props.focused?.id) || props.browseGames[0];
   const favourites = props.filters.collection === "favorites";
   const { platform, source, format, tags, hideInstalled, region, size, addonType } = props.filters;
   const narrowed = !!(platform || source.length || format.length || tags.length || hideInstalled || region || size || addonType);
@@ -608,7 +605,7 @@ function CinemaShell(props: ShellProps) {
           step={stepBrowse}
         />
         {/* One row of filters; the count lives in the collection line above. */}
-        <div className="cn-filterline">{props.nodes.browseControls}</div>
+        <div className="cn-filterline">{props.nodes.browseControls}{props.nodes.browsePagination}</div>
       </div>
       {props.filtered.length && browseGame ? (
         <>
@@ -629,17 +626,14 @@ function CinemaShell(props: ShellProps) {
                 {
                   key: "results",
                   label: browseLabel,
-                  frames: cinemaFrames(props, browseList.visible),
+                  frames: cinemaFrames(props, props.browseGames),
                   grid: true,
-                  total: browseList.total,
-                  reach: browseList.reach,
-                  more: browseList.more,
                 },
               ]}
               current={{ section: "results", key: browseGame.id }}
               choose={(_, key) => props.setFocusedId(key)}
               open={(_, key) => {
-                const game = props.filtered.find((g) => g.id === key);
+                const game = props.browseGames.find((g) => g.id === key);
                 if (game) props.open(game);
               }}
             />
@@ -658,7 +652,7 @@ function CinemaShell(props: ShellProps) {
     "";
   return (
     <div className={`iface-shell cn-shell cn-tab-${props.settings ? "settings" : props.game ? "game" : (props.tab === "Add-ons" ? "browse" : props.tab.toLowerCase())}`}>
-      <Backdrop games={props.allGames} active={backdropGame} settle={!props.game} preferPublisherHero />
+      <Backdrop games={isBrowse(props) ? props.browseGames : props.allGames} active={backdropGame} settle={!props.game} detailGame={props.game} />
       <div className="cn-veil" aria-hidden="true" />
       <header className="cn-head">
         <span className="cn-wordmark" aria-hidden="true">
@@ -723,12 +717,12 @@ function Ribbons() {
 }
 
 function CrossbarPreview({ props, game }: { props: ShellProps; game: Game }) {
-  const size = game.releases[0]?.sizeBytes;
+  const size = game.releases[0] && browseSize(game.releases[0]);
   const { art, fallback } = previewArtwork(game);
   return (
     <aside className="xb-preview" aria-live="polite">
       <span className="xb-preview-art">
-        <Artwork game={game} kind="thumbnail" src={art} fallbackSrc={fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
+        <Artwork game={game} src={art} fallbackSrc={fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
       </span>
       {game.tagline && <h2><bdi>{game.tagline}</bdi></h2>}
       {game.description && <p className="xb-preview-text"><bdi>{game.description}</bdi></p>}
@@ -780,7 +774,6 @@ function CrossbarShell(props: ShellProps) {
   const [current, setCurrent] = useState<string | undefined>();
   const folderGames = folder === "latest" ? props.latestGames : folder === "all" ? props.discoverGames : [];
   const folderList = useGrowing(folderGames, folder || "");
-  const browseList = useGrowing(props.filtered, props.filters);
   const folderRow = (id: "latest" | "all", label: string, sub: string): XbRow => ({
     key: `folder-${id}`,
     activate: () => {
@@ -802,7 +795,7 @@ function CrossbarShell(props: ShellProps) {
   });
   let rows: XbRow[];
   if (isBrowse(props)) {
-    rows = browseList.visible.map((g) => crossbarGameRow(props, g, "b:"));
+    rows = props.browseGames.map((g) => crossbarGameRow(props, g, "b:"));
   } else if (folder) {
     rows = folderList.visible.map((g) => crossbarGameRow(props, g, `${folder}:`, folder === "latest"));
   } else {
@@ -820,22 +813,24 @@ function CrossbarShell(props: ShellProps) {
   // On a folder row the preview keeps the last game looked at, as on the PS5 app.
   const [lastPreview, setLastPreview] = useState<string>();
   const previewGame =
-    props.allGames.find((g) => g.id === (previewId ?? lastPreview)) ||
-    (isBrowse(props) ? browseList.visible[0] : folder ? folderList.visible[0] : props.newlyAdded[0] || props.latestGames[0]);
+    isBrowse(props)
+      ? props.browseGames.find((g) => g.id === previewId) ?? props.browseGames[0]
+      : props.allGames.find((g) => g.id === (previewId ?? lastPreview)) ??
+        (folder ? folderList.visible[0] : props.newlyAdded[0] || props.latestGames[0]);
   const { setFocusedId } = props;
   useEffect(() => {
     if (previewGame) setFocusedId(previewGame.id);
   }, [previewGame, setFocusedId]);
   // Moving down near the end of the list mounts the next batch.
-  const reachList = isBrowse(props) ? browseList.reach : folderList.reach;
+  const reachList = folderList.reach;
   useEffect(() => {
-    reachList(previewId);
-  }, [previewId, reachList]);
+    if (!isBrowse(props)) reachList(previewId);
+  }, [previewId, reachList, props.tab]);
   useEffect(() => {
     if (previewId) setLastPreview(previewId);
   }, [previewId]);
   const list = (
-    <div className="xb-split">
+    <div className="xb-split" id={isBrowse(props) ? "browse-results" : undefined}>
       <div className="xb-column">
         {folder && props.tab === "Discover" && (
           <p className="xb-breadcrumb">
@@ -872,6 +867,7 @@ function CrossbarShell(props: ShellProps) {
           </p>
         )}
       </div>
+      {props.nodes.browsePagination}
       {props.filtered.length ? list : props.nodes.browseEmpty}
     </section>
   );
@@ -881,9 +877,10 @@ function CrossbarShell(props: ShellProps) {
           ribbons: the background takes its colours. */}
       <div className="xb-art" aria-hidden="true">
         <Backdrop
-          games={props.allGames}
+          games={isBrowse(props) ? props.browseGames : props.allGames}
           active={props.game?.id || (!props.settings && (props.tab === "Discover" || isBrowse(props)) ? previewGame?.id || "" : "")}
           settle={!props.game}
+          detailGame={props.game}
         />
       </div>
       <Ribbons />

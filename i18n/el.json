@@ -1,4 +1,10 @@
 {
+  "Browse pages": "Σελίδες καταλόγου",
+  "Page {page} of {count}": "Σελίδα {page} από {count}",
+  "Current game version {version}": "Τρέχουσα έκδοση παιχνιδιού {version}",
+  "Download version": "Έκδοση λήψης",
+  "Fetch PSPKG": "Λήψη συνδέσμων PSPKG",
+  "Refresh PSPKG links": "Ανανέωση συνδέσμων PSPKG",
   "(version unknown)": "(άγνωστη έκδοση)",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. Επιλέξτε «Λήψη ούτως ή άλλως». Το παιχνίδι και η μονάδα δίσκου που επιλέξατε διατηρούνται.",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. Επιλέξτε «Άνοιγμα {provider} στο PS5». Το παιχνίδι και η μονάδα δίσκου που επιλέξατε διατηρούνται.",

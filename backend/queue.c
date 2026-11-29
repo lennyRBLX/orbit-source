@@ -587,7 +587,8 @@ int job_create_delivery_locked(const char *rid, const char *sid, const char *del
     if (delivery && *delivery && strcmp(delivery, "direct") && strcmp(delivery, "torbox")) {
         copy_text(err, cap, "Choose direct or torbox delivery."); return 400;
     }
-    const Release *r = release_find(rid);
+    Release storage;
+    const Release *r = release_find_into_locked(rid, &storage);
     const char *method = delivery && *delivery ? delivery :
                          debrid_default_locked(r) ? "torbox" : "direct";
     return create_locked(r, sid, NULL, NULL, NULL, false, method, NULL, NULL, err, cap, result);

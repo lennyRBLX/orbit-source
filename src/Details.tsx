@@ -1,4 +1,5 @@
 import { Artwork } from "./Artwork";
+import { catalogueAnchor, useCurrentGameVersion, type TitleDetails } from "./catalog";
 import { GameInsights } from "./GameInsights";
 import { AddonInfo } from "./AddonInfo";
 import { api } from "./api";
@@ -9,6 +10,7 @@ import { GameSheet, PadSymbol, type SheetView } from "./GameSheet";
 import { useDebrid, torboxAvailable } from "./Debrid";
 import {
   bytes,
+  formatVersion,
   type Release,
   releaseProvider,
   releaseSize,
@@ -22,7 +24,7 @@ import {
   type LibraryTarget,
 } from "./types";
 import { defaultDrive, downloadSpacePlan, releaseState } from "./collection";
-import { gamePlatformLabel } from "./platform";
+import { gamePlatform, gamePlatformLabel } from "./platform";
 import type { BrowserSelection } from "./browserHandoff";
 import { formatDate, genreName, placeName, t } from "./i18n";
 import { firmwareLabel, firmwareWarning } from "./firmware";
@@ -58,6 +60,7 @@ export function Details({
   browseTorbox,
   back,
   game,
+  titleDetails,
   drives,
   system,
   jobs,
@@ -87,6 +90,7 @@ export function Details({
   browseTorbox?: ReadonlySet<string>;
   back: () => void;
   game: Game;
+  titleDetails: { data?: TitleDetails; loading: boolean; error?: string };
   drives: Storage[];
   system: System | null;
   jobs: Job[];
@@ -123,6 +127,7 @@ export function Details({
   const [sheet, setSheet] = useState<SheetView | null>(
     initialSelection ? "downloads" : null,
   );
+  const [panoramaEverything, setPanoramaEverything] = useState(false);
   const page = useRef<HTMLElement>(null);
   const tagline = game.tagline?.trim();
   const description = game.description?.trim();
@@ -181,32 +186,14 @@ export function Details({
     if (xbMenu === null && (document.activeElement === document.body || !document.activeElement))
       document.querySelector<HTMLElement>(".xb-game .xb-row.on .xb-row-main")?.focus({ preventScroll: true });
   }, [xbMenu]);
-  type PspkgListing = { id: string; title: string; titleIdMatch: boolean };
-  type CommunityTitle = { releases: Release[]; pspkg: PspkgListing[]; pspkgIndexed: boolean; pspkgPending: boolean };
-  const [community, setCommunity] = useState<CommunityTitle>();
+  const community = titleDetails.data;
   const [pspkgListing, setPspkgListing] = useState("");
-  const anchorId = game.releases[0]?.id;
-  useEffect(() => {
-    if (!system?.paired || !anchorId || game.addonId) return;
-    let current = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    async function fetchCommunityTitle() {
-      try {
-        const result = await api<CommunityTitle>(`/community-title?release=${encodeURIComponent(anchorId!)}`);
-        if (!current) return;
-        setCommunity(result);
-        if (result.pspkgPending) timer = setTimeout(fetchCommunityTitle, 1500);
-      } catch {
-        // Keep the catalogue options already available for this title.
-      }
-    }
-    void fetchCommunityTitle();
-    return () => { current = false; clearTimeout(timer); };
-  }, [anchorId, game.addonId, system?.paired, system?.remoteGeneration]);
+  const packagedAnchor = catalogueAnchor(game, browseFilters?.platform);
+  const isPspkgListing = (r: Release) => r.sourceId === "remote" && r.provider === "PSPKG";
   const communityOptions = [
     ...game.releases.map((r) => community?.releases.find((extra) => extra.id === r.id) ?? r),
     ...(community?.releases.filter((r) => !game.releases.some((existing) => existing.id === r.id)) ?? []),
-  ];
+  ].filter(r => !r.catalogueOnly && !isPspkgListing(r));
   type ProviderFile = {
     id: string;
     status: string;
@@ -228,15 +215,17 @@ export function Details({
     setProviderFiles({});
     if (!system?.paired || !metadataIds) return;
     const ids = metadataIds.split(",");
-    let cancelled = false, timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let offset = 0;
     async function poll() {
       const batch = ids.slice(offset, offset + 32).join(",");
       try {
         const info = await api<{ pending: boolean; files: ProviderFile[] }>(
           `/community-metadata?ids=${encodeURIComponent(batch)}`,
+          undefined, { signal: controller.signal },
         );
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setProviderFiles((current) => ({
           ...current,
           ...Object.fromEntries(info.files.map((file) => [file.id, file])),
@@ -245,10 +234,10 @@ export function Details({
       } catch {
         // Retry the current batch while this title remains open.
       }
-      if (!cancelled && offset < ids.length) timer = setTimeout(poll, 1200);
+      if (!controller.signal.aborted && offset < ids.length) timer = setTimeout(poll, 1200);
     }
     void poll();
-    return () => { cancelled = true; clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [metadataIds, system?.paired, torboxRevision]);
   const catalogueOptions = communityOptions.map((r) => {
     const file = providerFiles[r.id];
@@ -278,13 +267,15 @@ export function Details({
       metadataSizeOnly: file.sizeOnly,
     };
   });
-  const catalogueListings = communityOptions.filter((r) => r.sourceId === "remote" && r.provider === "PSPKG");
+  const catalogueListings = game.releases.filter(isPspkgListing);
   const listings = community?.pspkg.length ? community.pspkg :
     catalogueListings.map(({ id, title }) => ({ id, title, titleIdMatch: false }));
-  const pspkgHere = browser?.pspkgGameId === game.id ||
+  const lookupGameId = packagedAnchor?.gameId ?? game.id;
+  const pspkgHere = browser?.pspkgGameId === lookupGameId ||
     (!browser?.pspkgGameId && listings.some((listing) => listing.id === browser?.pspkgReleaseId)) ? browser : null;
   const listingId = listings.find((listing) => listing.id === pspkgListing)?.id ||
-    pspkgHere?.pspkgReleaseId || listings.find((listing) => listing.titleIdMatch)?.id || listings[0]?.id;
+    listings.find(listing => listing.id === pspkgHere?.pspkgReleaseId)?.id ||
+    listings.find((listing) => listing.titleIdMatch)?.id || listings[0]?.id;
   const fetched = listingId && pspkgHere?.pspkgReleaseId === listingId
     ? pspkgDownloadOptions(game, listingId, pspkgHere.pspkgLinks ?? []) : [];
   const options = [
@@ -297,7 +288,7 @@ export function Details({
   const sections = downloadSections(releases);
   const sectionTitle = (kind: typeof sections[number]["kind"]) =>
     kind === "addon" ? t("Add-ons") : kind === "unknown" ? t("Unknown") : sections.length > 1 ? t("Game") : "";
-  const optionFile = (option: Release) => option.pspkgListingId &&
+  const optionFile = (option: Release) => !option.pspkgListingId ? option.filename :
     [...new Set([option.pspkgGroup, option.filename || option.pspkgLabel, !option.filename && option.edition])]
       .filter(Boolean).join(" · ");
   const cacheLabel = (option: Release, prefix = "") =>
@@ -306,10 +297,17 @@ export function Details({
   const gameOptions = availableReleases.filter(r => !r.pspkgContentKind || r.pspkgContentKind === "game");
   const release = availableReleases.find((r) => r.id === releaseId) ||
     (gameOptions.length ? preferredRelease(gameOptions, browseFilters, undefined, browseTorbox) : undefined) ||
-    catalogueOptions.find((r) => r.id === releaseId) || catalogueOptions.find((r) => r.id === listingId) || catalogueOptions[0];
-  const selectedOptionAvailable = release.id === releaseId;
-  const isPspkg = !release.pspkgListingId && release.sourceId === "remote" && release.provider === "PSPKG";
+    availableReleases[0] || catalogueOptions.find((r) => r.id === releaseId) ||
+    catalogueOptions[0] || packagedAnchor || game.releases[0];
+  const selectedOptionAvailable = availableReleases.some(r =>
+    r.id === release.id && (!initialSelection || r.id === releaseId) &&
+    (r.id !== initialSelection?.releaseId || r.browserAvailable));
+  const isPspkg = !selectedOptionAvailable && !!listingId;
+  const noDownloadOptions = !selectedOptionAvailable && (release.catalogueOnly || isPspkgListing(release));
   const version = releaseVersion(release);
+  const currentVersion = useCurrentGameVersion(game.addonId || release.homebrew ||
+    (packagedAnchor && !community && titleDetails.loading) ? "" : lookupGameId,
+    gamePlatform(release), release.id, system);
   const archiveLabel = downloadArchiveLabel(release);
   const canTorbox = torboxAvailable(debrid.status, release) && (!release.providerMissing || !!release.torboxCached);
   const delivery = canTorbox && (release.providerMissing || deliveryChoice !== "direct") ? "torbox" : "direct";
@@ -332,9 +330,12 @@ export function Details({
   const useBrowser = isPspkg || (!!release.browserAvailable && !release.providerMissing && !torbox && !externalPage);
   const resolveCommunityOption = useBrowser && release.sourceId === "remote";
   // Get everything: this option with its DLC, on the drive Download uses.
-  const everything = useEverything({ game, release, delivery, drive, jobs, library, system, catalog });
+  const everything = useEverything({
+    game, release, delivery, drive, jobs, library, system, catalog,
+    open: sheet === "everything" || xbMenu === "everything" || panoramaEverything,
+  });
   // Bundles accept catalogue release IDs; a fetched provider uses the PSPKG download action.
-  const offerEverything = everything.available && !release.pspkgListingId;
+  const offerEverything = everything.available && !release.pspkgListingId && !noDownloadOptions;
   const closeEverything = () => {
     everything.dismiss();
     setSheet(null);
@@ -366,9 +367,9 @@ export function Details({
   // Download doesn't fit on this drive: it opens Not enough space instead.
   const short = !!drive && !enough;
   useEffect(() => {
-    if (releases.length && release.id !== releaseId)
+    if (!initialSelection && releases.length && release.id !== releaseId)
       setReleaseId(release.id);
-  }, [releases.length, release.id, releaseId]);
+  }, [initialSelection, releases.length, release.id, releaseId]);
   useEffect(() => {
     setError("");
     setDownloadAgain(false);
@@ -398,6 +399,7 @@ export function Details({
     else void start();
   }
   async function start(driveId = drive?.id) {
+    if (!selectedOptionAvailable) return;
     if (externalPage) {
       window.location.assign(externalPage);
       return;
@@ -444,8 +446,7 @@ export function Details({
     setPending(true);
     setError("");
     try {
-      await fetchPspkgLinks(id, game.id);
-      openDownloadLinks();
+      await fetchPspkgLinks(id, lookupGameId);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -484,8 +485,7 @@ export function Details({
     else if (!downloadAgain && collection?.job) openQueue(collection.job.id);
     else if (!downloadAgain && collection?.kind === "library" && libraryGame)
       viewLibrary();
-    else if (isPspkg) void fetchLinks();
-    else if (!release.providerMissing || canTorbox) {
+    else if (selectedOptionAvailable && (!release.providerMissing || canTorbox)) {
       rememberChoice(release);
       const run = (id?: string) => void (useBrowser && delivery === "direct" && !release.pspkgListingId ? verifyProvider(id) : start(id));
       if (short && !externalPage) freeSpace(run);
@@ -502,8 +502,8 @@ export function Details({
           ? release.torboxPending ? t("Please wait…") : t("Unavailable")
           : pending
           ? t("Please wait…")
-          : isPspkg
-            ? t("Fetch PSPKG links")
+          : noDownloadOptions
+            ? titleDetails.loading ? t("Please wait…") : t("Unavailable")
           : externalPage
             ? `${t("Open")} · ${releaseProvider(release)}`
           : related && !downloadAgain
@@ -515,9 +515,8 @@ export function Details({
               : existing || downloadAgain
                 ? t("Download again")
                 : t("Download to PS5");
-  const browsePspkg = isPspkg && showDownload && system?.paired;
-  const mainLabel = browsePspkg ? t("Download") : actionLabel;
-  const mainAction = () => browsePspkg ? openDownloadLinks() : primaryAction();
+  const mainLabel = actionLabel;
+  const mainAction = () => primaryAction();
   const methodLabel = isPspkg
     ? t("Automatic: TorBox or direct")
     : torbox
@@ -555,13 +554,16 @@ export function Details({
   const fetchStatus = pspkgHere?.pspkgReleaseId === listingId && pspkgStatus(pspkgHere?.pspkgStatus);
   const pspkgContext = !game.addonId && (
     <>
+      {currentVersion && <p className="game-current-version">
+        {t("Current game version {version}", { version: formatVersion(currentVersion.version) })}
+        {currentVersion.titleId && ` · ${currentVersion.titleId}`}
+      </p>}
       {listings.length > 1 && (
         <select className="pspkg-listing" aria-label={t("PSPKG listing")} value={listingId}
           disabled={pending || !!browser?.active} onChange={(event) => setPspkgListing(event.target.value)}>
           {listings.map((listing) => <option key={listing.id} value={listing.id}>{listing.title}{listing.titleIdMatch ? ` · ${t("Matching title ID")}` : ""}</option>)}
         </select>
       )}
-      {!listings.length && community?.pspkgIndexed && <p>{t("No matching PSPKG listing found.")}</p>}
       {fetchStatus && <p role="status">{fetchStatus}</p>}
     </>
   );
@@ -770,7 +772,7 @@ export function Details({
         </div>
         {version && (
           <div>
-            <dt>{t("Version")}</dt>
+            <dt>{t("Download version")}</dt>
             <dd>{version}</dd>
           </div>
         )}
@@ -802,8 +804,11 @@ export function Details({
     ...(initialSelection
       ? [{ key: "handoff", text: t("Your game and source are selected from the app. Check the save location, then open the download page below.") }]
       : []),
-    ...(!selectedOptionAvailable
+    ...(initialSelection && !selectedOptionAvailable && !titleDetails.loading
       ? [{ key: "gone", warn: true, text: t("The selected source is no longer available. Choose another download option to continue.") }]
+      : []),
+    ...(noDownloadOptions && titleDetails.error
+      ? [{ key: "title-options", warn: true, text: titleDetails.error }]
       : []),
     ...(firmwareWarning(release, system) ? [{ key: "firmware", warn: true, text: firmwareWarning(release, system) }] : []),
     ...(system?.paired && related ? [{ key: "related", warn: true, text: relatedNote }] : []),
@@ -1169,13 +1174,14 @@ export function Details({
                 glyph="layers"
                 title={t("Get everything")}
                 sub={everything.offer}
-                onClick={() =>
+              onClick={() => {
+                setPanoramaEverything(true);
                   requestAnimationFrame(() => {
                     const group = page.current?.querySelector<HTMLElement>(".pn-everything");
                     group?.scrollIntoView({ block: "nearest", inline: "start", behavior: "smooth" });
                     group?.querySelector<HTMLElement>(".pn-tile-hit:not([disabled])")?.focus({ preventScroll: true });
-                  })
-                }
+                });
+              }}
               />
             )}
             {collection?.kind === "related" && libraryGame && (
@@ -1194,7 +1200,7 @@ export function Details({
               <PnTile size="wide" tone="dark" glyph="down" title={t("Download directly")} disabled={downloadUnavailable} onClick={startDirect} />
             )}
           </PnGroup>
-          {offerEverything && <PanoramaEverything m={everything} />}
+          {offerEverything && panoramaEverything && <PanoramaEverything m={everything} />}
           {showDownload && !isPspkg && (
             <PnGroup title={t("Download using")}>
               <PnTile
@@ -1339,7 +1345,7 @@ export function Details({
                 )}
               </p>
             )}
-            {!selectedOptionAvailable && (
+            {initialSelection && !selectedOptionAvailable && !titleDetails.loading && (
               <p className="cn-note warn" role="alert">
                 {t("The selected source is no longer available. Choose another download option to continue.")}
               </p>
@@ -1370,7 +1376,7 @@ export function Details({
             <div className="cn-actions">
               <button
                 className="cn-button primary hub-primary"
-                disabled={pending}
+                disabled={pending || !!(system?.paired && showDownload && noDownloadOptions)}
                 onClick={() => (system?.paired && showDownload ? setSheet("downloads") : primaryAction())}
                 aria-haspopup={system?.paired && showDownload ? "dialog" : undefined}
               >
@@ -1488,7 +1494,7 @@ export function Details({
                             >
                               <small>{releaseProvider(option)}</small>
                               <strong>{downloadFormatLabel(option)}</strong>
-                              {option.pspkgListingId && <small>{optionFile(option)}</small>}
+                              {optionFile(option) && <small>{optionFile(option)}</small>}
                               <small>
                                 {displaySize(option)}
                                 {cacheLabel(option, " · ")}
@@ -1654,7 +1660,7 @@ export function Details({
             <button
               className="primary hub-primary"
               data-long-label={actionLabel.length > 34 || undefined}
-              disabled={pending}
+              disabled={pending || !!(system?.paired && showDownload && noDownloadOptions)}
               onClick={() => primaryAction(true)}
               aria-haspopup={
                 showDownload && system?.paired ? "dialog" : undefined
@@ -1793,7 +1799,7 @@ export function Details({
                             <strong>
                               {releaseProvider(option)} · {downloadFormatLabel(option)}
                             </strong>
-                            {option.pspkgListingId && <small>{optionFile(option)}</small>}
+                            {optionFile(option) && <small>{optionFile(option)}</small>}
                             <small>
                               {option.titleId}
                               {releaseVersion(option) &&
@@ -1935,7 +1941,7 @@ export function Details({
                     )}
                   </p>
                 )}
-                {!selectedOptionAvailable && (
+                {initialSelection && !selectedOptionAvailable && !titleDetails.loading && (
                   <p className="form-error" role="alert">
                     {t(
                       "The selected source is no longer available. Choose another download option to continue.",

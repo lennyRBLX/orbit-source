@@ -1,6 +1,6 @@
 /* TorBox web downloads. Credentials and signed CDN URLs stay in the backend. */
 #include "debrid.h"
-#include "ca.h"
+#include "trust_store.h"
 #include "provider_network.h"
 #include "remote_sources.h"
 #include <curl/curl.h>
@@ -222,9 +222,8 @@ static cJSON *call(const char *key, const char *path, const char *link, bool bea
         OPENSSL_cleanse(authorization, sizeof authorization);
     }
     h = curl_slist_append(h, "Accept: application/json");
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 #ifdef ORBIT_TEST

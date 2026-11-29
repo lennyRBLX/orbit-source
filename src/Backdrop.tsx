@@ -2,30 +2,33 @@ import { memo, useEffect, useRef, useState } from "react";
 import { Artwork } from "./Artwork";
 import type { Game } from "./types";
 
-// A working cover is not a substitute for a banner. Load them independently so
-// DNS-blocked publisher art can never hold up the usable CDN colour backdrop.
 type Props = {
   games: Game[];
   active: string;
   settle?: boolean;
-  preferPublisherHero?: boolean;
+  detailGame?: Game;
 };
 
 export const Backdrop = memo(function Backdrop({
   games,
   active,
   settle = false,
-  preferPublisherHero = false,
+  detailGame,
 }: Props) {
-  if (settle) return <SettledBackdrop games={games} active={active} />;
-  const game = active ? games.find((g) => g.id === active) : undefined;
+  if (settle && !detailGame) return <SettledBackdrop games={games} active={active} />;
+  const game = detailGame ?? (active ? games.find((g) => g.id === active) : undefined);
+  const thumbnails = detailGame ? [...(detailGame.thumbnailUrls ?? []), detailGame.thumbnail] : [];
+  const banners = detailGame
+    ? [...thumbnails, game?.heroFallback, game?.artworkLayout === "wide" ? game.hero : undefined]
+    : [];
   return (
     <div className="backdrop" aria-hidden="true">
       {game && (
         <GameBackdrop
-          key={`${game.id}\n${game.cover}\n${game.coverFallback}\n${game.hero}\n${game.heroFallback}\n${game.artworkLayout}\n${preferPublisherHero}`}
+          key={JSON.stringify([game.id, game.cover, game.coverFallback, banners])}
           game={game}
-          preferPublisherHero={preferPublisherHero}
+          banners={banners}
+          thumbnails={thumbnails}
         />
       )}
     </div>
@@ -50,33 +53,22 @@ function SettledBackdrop({ games, active }: Props) {
 
 function GameBackdrop({
   game,
-  preferPublisherHero = false,
+  banners,
+  thumbnails,
 }: {
   game: Game;
-  preferPublisherHero?: boolean;
+  banners: (string | null | undefined)[];
+  thumbnails: (string | undefined)[];
 }) {
   const [{ wide, attempt }, setImage] = useState({ wide: false, attempt: 0 });
   const bannerImage = useRef<HTMLImageElement>(null);
-  // Some publisher pages only provided another square cover. Don't fetch that
-  // twice, and don't stretch it into a banner if its dimensions aren't wide.
-  const catalogBanners = [
-    ...(game.artworkLayout === "wide" ? [game.hero] : []),
-    game.heroFallback,
-  ];
-  // Details use the publisher's full scene when available: some console pic0
-  // images are only a splash logo. Keep the CDN banner as a working fallback.
-  const banners = (
-    preferPublisherHero
-      ? [game.heroFallback, ...catalogBanners]
-      : catalogBanners
-  ).filter(
+  const banner = banners.filter(
     (url, index, urls) =>
       !!url &&
       url !== game.cover &&
       url !== game.coverFallback &&
       urls.indexOf(url) === index,
-  );
-  const banner = banners[attempt];
+  )[attempt];
   const retry = () => {
     // A late event from the previous image must not skip the next candidate.
     setImage((current) =>
@@ -127,7 +119,7 @@ function GameBackdrop({
       {!!banner && (
         <div className={`backdrop-layer wide${wide ? " active" : ""}`}>
           <Artwork
-            kind="hero"
+            kind={thumbnails.includes(banner) ? "thumbnail" : "hero"}
             priority
             key={banner}
             imageRef={bannerImage}

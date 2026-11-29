@@ -1,4 +1,10 @@
 {
+  "Browse pages": "Katalogsider",
+  "Page {page} of {count}": "Side {page} av {count}",
+  "Current game version {version}": "Gjeldende spillversjon {version}",
+  "Download version": "Nedlastingsversjon",
+  "Fetch PSPKG": "Hent PSPKG-lenker",
+  "Refresh PSPKG links": "Oppdater PSPKG-lenker",
   "(version unknown)": "(ukjent versjon)",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. Velg «Last ned likevel». Spillet og stasjonen du har valgt, beholdes.",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. Velg «Åpne {provider} på PS5». Spillet og stasjonen du har valgt, beholdes.",

@@ -1,3 +1,4 @@
+#include "catalog_archive.h"
 #include "network.h"
 #include "orbit.h"
 #include "remote_sources.h"
@@ -17,9 +18,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-/* Keep the large empty catalogue in BSS. Embedding it in the initialized Orbit
- * object writes megabytes of zeroes into both the runtime and public ELF. */
-static Release releases[ORBIT_MAX_RELEASES + 1];
+/* Built-in connection diagnostic. Live catalogue rows use compact wire indexes. */
+static Release releases[1];
 /* The range splits older builds can read; a finished download is saved as one range. */
 static bool legacy_ranges(const Job *j) {
     unsigned n = j->range_count;
@@ -79,13 +79,15 @@ Release *release_find(const char *id) {
     if (!strncmp(id, "rs-", 3)) {
         for (size_t i = 0; i < orbit.remote_release_count; i++)
             if (!strcmp(orbit.remote_releases[i].id, id)) return &orbit.remote_releases[i];
-        Release *targeted = remote_title_find_locked(id);
-        if (targeted) return targeted;
     }
     for (size_t i = 0; i < orbit.release_count; i++)
         if (!strcmp(orbit.releases[i].id, id))
             return &orbit.releases[i];
     return NULL;
+}
+Release *release_find_into_locked(const char *id, Release *out) {
+    if (catalog_archive_find_locked(id, out)) return out;
+    return release_find(id);
 }
 Job *job_find(const char *id) {
     for (size_t i = 0; i < orbit.job_count; i++)
@@ -482,7 +484,7 @@ int state_load(void) {
     }
     saved_filters_load_locked(cJSON_GetObjectItemCaseSensitive(o, "savedFilters"));
     cJSON_ArrayForEach(x, cJSON_GetObjectItemCaseSensitive(o, "favorites")) {
-        if (!cJSON_IsString(x) || !*x->valuestring || strlen(x->valuestring) >= 64 ||
+        if (!cJSON_IsString(x) || !*x->valuestring || strlen(x->valuestring) >= ORBIT_GAME_ID_CAP ||
             orbit.favorite_count >= ORBIT_MAX_RELEASES)
             continue;
         bool duplicate = false;
@@ -490,10 +492,10 @@ int state_load(void) {
             if (!strcmp(orbit.favorites[i], x->valuestring))
                 duplicate = true;
         if (!duplicate)
-            copy_text(orbit.favorites[orbit.favorite_count++], 64, x->valuestring);
+            copy_text(orbit.favorites[orbit.favorite_count++], ORBIT_GAME_ID_CAP, x->valuestring);
     }
     cJSON_ArrayForEach(x, cJSON_GetObjectItemCaseSensitive(o, "jobs")) {
-        Release snapshot, *r = release_find(json_text(x, "releaseId"));
+        Release snapshot, *r = release_find_into_locked(json_text(x, "releaseId"), &snapshot);
         const cJSON *saved = cJSON_GetObjectItemCaseSensitive(x, "release");
         if (saved) {
             /* A bad saved identity must never silently switch to the current file. */

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "./api";
 import { t } from "./i18n";
 import { Modal, Icon } from "./components";
-import fallback from "./support-default.json";
+import fallback from "./support-default.json" with { type: "json" };
 import "./support.css";
 
 export function SupportPanel() {

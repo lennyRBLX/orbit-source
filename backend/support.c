@@ -3,7 +3,7 @@
 #include "orbit.h"
 #include "support.h"
 #include "qrcodegen.h"
-#include "ca.h"
+#include "trust_store.h"
 #include <curl/curl.h>
 #include <ctype.h>
 #include <fcntl.h>
@@ -133,8 +133,7 @@ cJSON *support_status(void) {
     if (!checked || now < checked || now - checked >= 21600) {
         checked = now; Buffer b = {0}; CURL *c = curl_easy_init(); long status = 0;
         if (c) {
-            struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
-            curl_easy_setopt(c, CURLOPT_URL, FUNDING_URL); curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &ca);
+            curl_easy_setopt(c, CURLOPT_URL, FUNDING_URL); curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
             curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https"); curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
             curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 3L); curl_easy_setopt(c, CURLOPT_TIMEOUT, 6L);
             curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L); curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, collect);

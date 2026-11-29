@@ -1,7 +1,7 @@
+#include "catalog_archive.h"
 #include "assets.h"
 #include "orbit.h"
 #include "remote_sources.h"
-#include "pspkg.h"
 #include "catalog_view.h"
 #include "packages.h"
 #include "archive_account.h"
@@ -39,7 +39,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PSPKG_PAGES_BODY (PSPKG_LINK_LIMIT * 512 + 1024)
 #ifdef ORBIT_TEST
 #define ORBIT_PLATFORM "fixture"
 #else
@@ -161,9 +160,8 @@ static unsigned char *asset_unpacked(const struct orbit_asset *a) {
     }
     return out;
 }
-/* The UI, sent from the binary without a copy. Vite names the files under
- * /assets/ by their content hash, so browsers may keep them for good; the page
- * that names the current ones (index.html) is never stored. */
+/* Serve bundled UI assets without copying. Only content-hashed filenames
+ * qualify for immutable caching across payload updates. */
 static enum MHD_Result asset_response(struct MHD_Connection *c, const struct orbit_asset *a) {
     const bool gzip = a->gzip && accepts_gzip(c);
     struct MHD_Response *r;
@@ -608,22 +606,40 @@ static enum MHD_Result route(struct MHD_Connection *c, const char *url, const ch
     }
     if (get && !strcmp(url, "/api/v1/catalog/updates"))
         return json_response(c, 200, catalog_status());
+    if (get && !strcmp(url, "/api/v1/catalog/metadata")) {
+        const char *ids = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "ids");
+        size_t count = ids && *ids ? 1 : 0;
+        if (ids && strlen(ids) > 32 * 24 - 1) return error(c, 400, "Request at most 32 catalogue entries.");
+        for (const char *at = ids; at && (at = strchr(at, ',')); at++) count++;
+        if (!count || count > 32) return error(c, 400, "Request at most 32 catalogue entries.");
+        pthread_mutex_lock(&orbit.mutex);
+        cJSON *o = catalog_archive_page_locked(ids);
+        pthread_mutex_unlock(&orbit.mutex);
+        return o ? json_response(c, 200, o) : error(c, 503, "Orbit is short of memory. Try again shortly.");
+    }
     if (get && (!strcmp(url, "/api/v1/catalog") || !strcmp(url, "/api/v1/addons")))
         return catalog_response(c, !strcmp(url, "/api/v1/addons"));
-    if (get && !strcmp(url, "/api/v1/community-diagnostics")) {
-        if (!authorized(c)) return error(c, 401, "Pair this device first.");
-        const char *source = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "source");
-        const char *package = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "package");
-        pthread_mutex_lock(&orbit.mutex);
-        cJSON *o = remote_source_package_diagnostics_locked(source, package);
-        pthread_mutex_unlock(&orbit.mutex);
-        return o ? json_response(c, 200, o) : error(c, 400, "Choose a community source and package.");
-    }
     if (get && !strcmp(url, "/api/v1/community-title")) {
         if (!authorized(c)) return error(c, 401, "Pair this device first.");
         const char *id = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "release");
         pthread_mutex_lock(&orbit.mutex);
-        cJSON *o = remote_title_options_locked(id ? release_find(id) : NULL);
+        Release storage;
+        const Release *live = id ? release_find_into_locked(id, &storage) : NULL;
+        cJSON *o = NULL;
+        if (live) {
+            Release selected = *live;
+            if (selected.addon_id[0] && !strcmp(selected.remote_catalog_id, CATALOG_ARCHIVE_SOURCE)) {
+                o = cJSON_CreateObject();
+                if (!cJSON_AddArrayToObject(o, "releases") || !cJSON_AddArrayToObject(o, "pspkg")) {
+                    cJSON_Delete(o);
+                    o = NULL;
+                }
+            } else o = remote_title_options_locked(&selected);
+            if (o && !catalog_archive_detail_locked(o, &selected)) {
+                cJSON_Delete(o);
+                o = NULL;
+            }
+        }
         pthread_mutex_unlock(&orbit.mutex);
         return o ? json_response(c, 200, o) : error(c, 404, "This download option is no longer available.");
     }
@@ -983,24 +999,51 @@ static enum MHD_Result route(struct MHD_Connection *c, const char *url, const ch
             cJSON_AddStringToObject(o, "preferredStorage", chosen);
             return json_response(c, 200, o);
         }
+        if (get && !strcmp(url, "/api/v1/game-version")) {
+            const char *game = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "gameId");
+            const char *platform = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "platform");
+            const char *release = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "releaseId");
+            char title_id[16], version[32];
+            const char *request_id = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "request");
+            int code = game_version_get(game, platform, release, request_id, title_id, version);
+            if (code != 200 && code != 202)
+                return error(c, (unsigned)code, code == 404 ? "This game has no version source for the selected platform."
+                    : code == 503 ? "Version lookup is busy. Try again shortly." : "The game version could not be loaded.");
+            cJSON *o = cJSON_CreateObject();
+            if (code == 200) {
+                cJSON_AddStringToObject(o, "version", version);
+                cJSON_AddStringToObject(o, "titleId", title_id);
+            } else cJSON_AddTrueToObject(o, "pending");
+            return json_response(c, (unsigned)code, o);
+        }
         if (get && (!strncmp(url, "/api/v1/art/", 12) || !strcmp(url, "/api/v1/artwork"))) {
             /* Catalogue artwork for the native TV app (backend/art.c). */
             bool browser_art = !strcmp(url, "/api/v1/artwork");
-            char game[64] = {0}, kind[12] = {0}, trailing;
-            if (!browser_art && sscanf(url + 12, "%63[^/]/%11[^/]%c", game, kind, &trailing) != 2)
-                return error(c, 404, "Unknown artwork.");
+            char game[sizeof ((Release *)0)->game_id] = {0};
+            const char *kind = NULL;
+            if (!browser_art) {
+                const char *id = url + 12, *slash = strchr(id, '/');
+                if (!slash || slash == id || (size_t)(slash - id) >= sizeof game)
+                    return error(c, 404, "Unknown artwork.");
+                memcpy(game, id, (size_t)(slash - id));
+                kind = slash + 1;
+            }
             unsigned char *data = NULL;
             size_t size = 0;
             char mime[16] = {0};
+            const char *request_id = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "request");
             int code = browser_art ? art_get_urls(
                 MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "src"),
                 MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "fallback"),
-                MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "kind"),
+                MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "kind"), request_id,
                 &data, &size, mime, sizeof mime) : art_get(game, kind,
-                    MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "catalogueOnly") != NULL,
+                    MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "catalogueOnly") != NULL, request_id,
                     &data, &size, mime, sizeof mime);
-            if (code == 200)
-                return respond_owned(c, 200, data, size, mime);
+            if (code == 200) {
+                struct MHD_Response *response = MHD_create_response_from_buffer_with_free_callback(size, data, art_response_free);
+                if (!response) art_response_free(data);
+                return send_response(c, 200, response, mime, "no-store");
+            }
             if (code == 202) {
                 cJSON *o = cJSON_CreateObject();
                 cJSON_AddBoolToObject(o, "pending", true);
@@ -1077,12 +1120,6 @@ static enum MHD_Result route(struct MHD_Connection *c, const char *url, const ch
         }
         if (get && !strcmp(url, "/api/v1/browser"))
             return json_response(c, 200, browser_status());
-        if (post && !strcmp(url, "/api/v1/browser/pspkg-pages")) {
-            char e[256] = {0};
-            int code = browser_pspkg_pages(input, e, sizeof e);
-            cJSON_Delete(input);
-            return code == 202 ? json_response(c, 202, browser_status()) : error(c, (unsigned)code, e);
-        }
         if (post && !strcmp(url, "/api/v1/browser")) {
             char e[256] = {0};
             int code = browser_action(input, e, sizeof e);
@@ -1294,8 +1331,6 @@ static enum MHD_Result handle(void *cls, struct MHD_Connection *c, const char *u
             r->large = true; large_requests++; r->limit = ORBIT_RECEIVE_CHUNK;
         } else if (!strcmp(url, "/api/v1/links") && authorized(c)) {
             r->limit = ORBIT_LINKS_BODY; /* Up to 20 pasted links. */
-        } else if (!strcmp(url, "/api/v1/browser/pspkg-pages") && authorized(c)) {
-            r->limit = PSPKG_PAGES_BODY;
         } else if (!strcmp(url, "/api/v1/space") && authorized(c)) {
             r->limit = SPACE_BODY; /* Up to 128 items to delete. */
         }
@@ -1386,8 +1421,11 @@ static bool listener_valid(void) {
         return false;
     int listening = 0;
     socklen_t size = sizeof listening;
-    return getsockopt(info->listen_fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0 &&
-           listening && listener_address(info->listen_fd);
+    if (getsockopt(info->listen_fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0)
+        return listening && listener_address(info->listen_fd);
+    /* Darwin does not implement SO_ACCEPTCONN. The binding and the loopback
+     * handshake still check the daemon's listener on that host. */
+    return errno == ENOPROTOOPT && listener_address(info->listen_fd);
 }
 /* A stale socket may still report SO_ACCEPTCONN after the network stack resets.
  * Test the kernel's loopback handshake, not an HTTP response: a busy route or

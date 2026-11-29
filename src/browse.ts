@@ -1,8 +1,7 @@
 import { matchesInsights, compareKnown, playtime } from "./insights";
 import type { Game, Release } from "./types";
 import { gamePlatform } from "./platform";
-// The tags Browse can filter by, as the catalogue names them (tools/catalog.py
-// KNOWN_TAGS). Tags this build has no label for are ignored.
+// Browse exposes catalogue tags that have a translated label in this build.
 export const TAGS: Record<string, string> = {
   exclusive: /* i18n */ "PlayStation exclusive",
   "local-coop": /* i18n */ "Local co-op",
@@ -42,8 +41,16 @@ export function catalogueGenres(games: Game[]): string[] {
       counts.set(genre, (counts.get(genre) || 0) + 1);
   return [...counts].filter(([, count]) => count >= 10).map(([genre]) => genre).sort();
 }
-// Tiles mounted per step of an infinitely scrolling catalogue grid.
+// Discover grows in steps. Browse replaces its results one page at a time.
 export const CATALOG_STEP = 32;
+
+export function browsePage(games: Game[], requested: number) {
+  const pageCount = Math.max(1, Math.ceil(games.length / CATALOG_STEP));
+  const page = Number.isFinite(requested)
+    ? Math.min(Math.max(0, Math.trunc(requested)), pageCount - 1) : 0;
+  const offset = page * CATALOG_STEP;
+  return { page, pageCount, games: games.slice(offset, offset + CATALOG_STEP) };
+}
 export interface BrowseFilters {
   query: string;
   addonType?: string;
@@ -152,27 +159,41 @@ export function discoverRows(games: Game[], today: string) {
 // Source's "TorBox available" choice: options from the sources TorBox can download right now,
 // as a game page shows them (torbox: those sourceIds; none while TorBox isn't connected).
 export const TORBOX_SOURCE = "torbox";
-export function releaseHasTorboxHost(r: Release, hosts: ReadonlySet<string>) {
-  return (r.torboxHosts ?? [r.torboxHost || r.sourceId]).some((host) => {
-    if (hosts.has(host)) return true;
-    for (let dot = host.indexOf("."); dot !== -1; dot = host.indexOf(".", dot + 1))
-      if (hosts.has(host.slice(dot + 1))) return true;
-    return false;
-  });
+function hasTorboxHost(host: string, hosts: ReadonlySet<string>) {
+  if (hosts.has(host)) return true;
+  for (let dot = host.indexOf("."); dot !== -1; dot = host.indexOf(".", dot + 1))
+    if (hosts.has(host.slice(dot + 1))) return true;
+  return false;
+}
+export const releaseHasTorboxHost = (r: Release, hosts: ReadonlySet<string>) =>
+  (r.downloadHosts ?? r.torboxHosts ?? [r.torboxHost || r.sourceId]).some(host => hasTorboxHost(host, hosts));
+
+const sizeBuckets: Record<string, number> = { small: 1, medium: 2, large: 4, huge: 8 };
+type DownloadFacet = NonNullable<Release["downloadFacets"]>[number];
+function facetMatches([format, compression, sourceId, host, buckets]: DownloadFacet,
+    filters: BrowseFilters, torbox: ReadonlySet<string>, formats: string[]) {
+  return (!filters.source.length || filters.source.includes(sourceId) ||
+      (filters.source.includes(TORBOX_SOURCE) && hasTorboxHost(host, torbox))) &&
+    (!formats.length || formats.some(value => format === value || compression.toUpperCase() === value.toUpperCase())) &&
+    (!filters.size || (buckets & sizeBuckets[filters.size]) !== 0);
 }
 // installed: the IDs of games in the PS5's Library, for hideInstalled.
 // A download option matches when it passes every filter that applies to options; a game shows
 // in Browse when one of its options does.
 const noHosts: ReadonlySet<string> = new Set();
+export const browseSize = (r: Release) => r.sizeBytes || (r.catalogueOnly ? r.sizeEstimateBytes || 0 : 0);
 export function releaseMatches(r: Release, filters: BrowseFilters, torbox = noHosts, formats = downloadFormats(filters.format)) {
   if (filters.platform && (r.homebrew ? "homebrew" : gamePlatform(r)) !== filters.platform) return false;
-  if (filters.source.length && !filters.source.includes(r.sourceId) &&
+  if (filters.region && (r.region || "unknown") !== filters.region) return false;
+  if (r.downloadFacets && (filters.source.length || formats.length || filters.size))
+    return r.downloadFacets.some(facet => facetMatches(facet, filters, torbox, formats));
+  if (filters.source.length && !(r.downloadSources ?? [r.sourceId]).some(source => filters.source.includes(source)) &&
       !(filters.source.includes(TORBOX_SOURCE) &&
         releaseHasTorboxHost(r, torbox)))
     return false;
   if (formats.length && !formats.some(format => matchesDownloadFormat(r, format))) return false;
-  if (filters.region && (r.region || "unknown") !== filters.region) return false;
-  return !filters.size || (r.sizeBytes > 0 && sizeBucket(r.sizeBytes) === filters.size);
+  const size = browseSize(r);
+  return !filters.size || (size > 0 && sizeBucket(size) === filters.size);
 }
 export const releaseFormat = (r: Release) =>
   r.assetCompression === "ZSTD" ? "ZSTD" : r.contentFormat === "LZ4" ? "LZ4" : r.format;
@@ -193,7 +214,9 @@ export const DOWNLOAD_FORMATS: Record<string, string> = {
 };
 // A saved filter can name a format or archive type Orbit no longer offers: ignore it.
 export const matchesDownloadFormat = (release: Release, format: string) =>
-  releaseFormat(release) === format || release.compression?.toUpperCase() === format.toUpperCase();
+  (release.downloadFormats ?? [releaseFormat(release), release.compression]).some(
+    candidate => candidate?.toUpperCase() === format.toUpperCase(),
+  );
 const knownFormats = new Set(Object.keys(DOWNLOAD_FORMATS));
 const compressionFormats = new Map([...knownFormats].map((format) => [format.toUpperCase(), format]));
 export const downloadFormats = (values: readonly string[] = []) =>
@@ -219,6 +242,7 @@ export function choiceCounts(
   const base = { ...filters, [key]: multiple ? [] : key === "hideInstalled" ? false : "" };
   const matchesGame = gameMatcher(base, favorites, installed);
   const matchesOption = releaseMatcher(base, torbox);
+  const baseFormats = downloadFormats(base.format);
   const counts = new Map(values.map((value) => [value, 0]));
   const seen = new Set<string>();
   const count = (value: string) => {
@@ -237,15 +261,34 @@ export function choiceCounts(
       eligible = true;
       if (key === "platform") count(r.homebrew ? "homebrew" : gamePlatform(r));
       else if (key === "region") count(r.region || "unknown");
+      else if (r.downloadFacets && (key === "source" || key === "size" || key === "format")) {
+        for (const facet of r.downloadFacets) {
+          if (!facetMatches(facet, base, torbox, baseFormats)) continue;
+          const [format, compression, source, host, buckets] = facet;
+          if (key === "source") {
+            count(source);
+            if (counts.has(TORBOX_SOURCE) && hasTorboxHost(host, torbox)) count(TORBOX_SOURCE);
+          } else if (key === "size") {
+            for (const [bucket, mask] of Object.entries(sizeBuckets))
+              if (buckets & mask) count(bucket);
+          } else {
+            count(format);
+            const archive = compressionFormats.get(compression.toUpperCase());
+            if (archive) count(archive);
+          }
+        }
+      }
       else if (key === "source") {
-        count(r.sourceId);
+        for (const source of r.downloadSources ?? [r.sourceId]) count(source);
         if (counts.has(TORBOX_SOURCE) && releaseHasTorboxHost(r, torbox)) count(TORBOX_SOURCE);
       } else if (key === "size") {
-        if (r.sizeBytes > 0) count(sizeBucket(r.sizeBytes));
+        const size = browseSize(r);
+        if (size > 0) count(sizeBucket(size));
       } else if (key === "format") {
-        count(releaseFormat(r));
-        const compression = r.compression && compressionFormats.get(r.compression.toUpperCase());
-        if (compression) count(compression);
+        for (const embedded of r.downloadFormats ?? [releaseFormat(r), r.compression]) {
+          const format = embedded && compressionFormats.get(embedded.toUpperCase());
+          if (format) count(format);
+        }
       } else break; // Game-level choices only need one eligible release.
     }
     if (!eligible) continue;
@@ -279,7 +322,8 @@ function searchableText(game: Game) {
   let text = searchText.get(game);
   if (text === undefined) {
     const titles = new Set(game.releases.map((r) => r.title));
-    text = `${game.title} ${game.baseGameTitle || ""} ${game.releases.map((r) => r.titleId).join(" ")} ${[...titles].join(" ")}`.toLowerCase();
+    const titleIds = new Set(game.releases.flatMap(r => r.titleIds ?? [r.titleId]));
+    text = `${game.title} ${game.baseGameTitle || ""} ${[...titleIds].join(" ")} ${[...titles].join(" ")}`.toLowerCase();
     searchText.set(game, text);
   }
   return text;
@@ -328,7 +372,7 @@ export function browseGames(
       let smallest: number | undefined;
       for (const r of game.releases) {
         if (!matchesOption || matchesOption(r))
-          smallest = smallest === undefined ? r.sizeBytes : Math.min(smallest, r.sizeBytes);
+          smallest = smallest === undefined ? browseSize(r) : Math.min(smallest, browseSize(r));
       }
       if (smallest === undefined) continue;
       sizes.set(game, smallest);

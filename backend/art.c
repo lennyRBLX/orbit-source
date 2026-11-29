@@ -1,13 +1,15 @@
-/* Game artwork shared by the browser and native TV app. Authenticated routes
- * serve catalogue artwork and Library icons. Workers fetch asynchronously, retaining
- * bounded compressed images on disk so a restart does not refetch every cover. */
-#include "ca.h"
-#include "art_disk.h"
+/* Artwork and game versions for the browser and native TV app. Workers
+ * transfer a bounded result to one polling request, then release the slot. */
+#include "trust_store.h"
 #include "launcher.h"
 #include "orbit.h"
 #include "catalog_view.h"
+#include "catalog_archive.h"
+#include "provider_network.h"
 #include "remote_sources.h"
 #include <curl/curl.h>
+#include <openssl/sha.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,23 +18,25 @@
 
 #define ART_ENTRIES 256
 #define ART_WORKERS 2
+#define ART_URLS 3
 #define ART_QUEUE 64
 #define ART_MAX_BYTES (12 * 1024 * 1024)
 #define ART_BUDGET (32 * 1024 * 1024)
-#define ART_RETRY_FAILED 120 /* Seconds before a failed image is fetched again. */
-#define ART_KEY 80
+#define ART_KEY (SHA256_DIGEST_LENGTH * 2 + 1)
+#define ART_LIVE_HANDOFF_SECONDS 10
 
 typedef enum { ART_EMPTY, ART_PENDING, ART_READY, ART_FAILED } ArtState;
+typedef enum { ART_BROWSER, ART_NATIVE, ART_NATIVE_FALLBACK, ART_VERSION } ArtRequest;
 typedef struct {
     char key[ART_KEY];
-    char urls[2][2300];
+    char *urls; /* Packed NUL-terminated strings, owned by the queue until dispatch. */
     size_t count;
-    bool browser;
+    ArtRequest request;
     ArtState state;
     unsigned char *data;
     size_t size;
     char mime[16];
-    time_t used, failed_at;
+    time_t polled, finished;
 } ArtEntry;
 static struct {
     pthread_mutex_t mutex;
@@ -43,13 +47,42 @@ static struct {
     ArtEntry entries[ART_ENTRIES];
     char queue[ART_QUEUE][ART_KEY];
     size_t queued;
-    size_t bytes;
+    size_t bytes, sending;
 } art = {.mutex = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
 
 typedef struct {
     unsigned char *data;
     size_t size;
 } Buffer;
+
+typedef struct {
+    size_t size;
+    unsigned char bytes[];
+} ArtBody;
+
+static ArtBody *body_header(unsigned char *data) {
+    return (ArtBody *)(void *)(data - offsetof(ArtBody, bytes));
+}
+
+static unsigned char *body_resize(unsigned char *data, size_t size) {
+    ArtBody *body = realloc(data ? body_header(data) : NULL, sizeof *body + size);
+    if (!body) return NULL;
+    body->size = size;
+    return body->bytes;
+}
+
+static void body_free(unsigned char *data) {
+    if (data) free(body_header(data));
+}
+
+void art_response_free(void *data) {
+    if (!data) return;
+    ArtBody *body = body_header(data);
+    pthread_mutex_lock(&art.mutex);
+    art.sending -= body->size;
+    pthread_mutex_unlock(&art.mutex);
+    free(body);
+}
 
 /* Every artwork URL in the catalogue and add-ons, sorted, so the browser
  * proxy's check is a binary search instead of a scan of every entry for each
@@ -71,7 +104,7 @@ static bool listed_ready_locked(void) {
     if (listed.built && listed.generation == generation) return true;
     static const char *fields[] = {"cover", "coverFallback", "hero", "heroFallback", "thumbnail"};
     const size_t field_count = sizeof fields / sizeof fields[0];
-    const cJSON *catalogues[] = {orbit.catalog, orbit.addons, padrino_packages()};
+    const cJSON *catalogues[] = {orbit.catalog, orbit.addons};
     size_t capacity = 0;
     for (size_t i = 0; i < sizeof catalogues / sizeof *catalogues; i++)
         capacity += field_count * (size_t)cJSON_GetArraySize(catalogues[i]);
@@ -96,8 +129,8 @@ static bool listed_ready_locked(void) {
 }
 
 static bool art_identifier(const char *id) {
-    size_t n = strlen(id);
-    if (!n || n > 63)
+    size_t n = id ? strlen(id) : 0;
+    if (!n || n >= sizeof ((Release *)0)->game_id)
         return false;
     for (const char *p = id; *p; p++)
         if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
@@ -128,7 +161,7 @@ static const char *sniff(const unsigned char *d, size_t n, bool browser) {
 
 /* Only the service can create a lookup key. It is shared by both image roles
  * when they resolve to the same patch icon. */
-static bool missing_artwork(const Release *r, const cJSON *entry, const cJSON *game,
+static bool missing_artwork(const Release *r, const cJSON *entry,
                             const char *kind, char *out, size_t cap) {
     const char *term = remote_patch_artwork_term(r);
     if (!*term || !strcmp(kind, "hero")) return false;
@@ -137,7 +170,7 @@ static bool missing_artwork(const Release *r, const cJSON *entry, const cJSON *g
             "https://cdn.prosperopatches.com/titles/" : "https://cdn.orbispatches.com/titles/";
         const char *fields[] = {"hero", "cover"};
         for (size_t i = 0; i < 2; i++) {
-            const char *url = padrino_artwork(entry, game, fields[i]);
+            const char *url = json_text(entry, fields[i]);
             if (!strncmp(url, prefix, strlen(prefix)) && strlen(url) < cap) {
                 copy_text(out, cap, url);
                 return true;
@@ -148,11 +181,37 @@ static bool missing_artwork(const Release *r, const cJSON *entry, const cJSON *g
     return n > 0 && (size_t)n < cap;
 }
 
+static bool add_url(char out[2][2048], size_t *count, const char *url) {
+    if (*count == 2 || strncmp(url, "https://", 8) || strlen(url) >= sizeof out[0] ||
+        (*count && !strcmp(out[0], url)) || !remote_https_url(url)) return false;
+    copy_text(out[*count], sizeof out[0], url);
+    (*count)++;
+    return true;
+}
+
 /* Up to two catalogue candidates in preference order, or -1 for an unknown game. */
 static int urls_for(const char *game_id, const char *kind, char out[2][2048], char title_id[16]) {
     size_t count = 0;
     pthread_mutex_lock(&orbit.mutex);
-    const cJSON *entry = NULL, *game = NULL;
+    const cJSON *game = catalog_archive_game_locked(game_id);
+    if (game) {
+        const cJSON *ids = cJSON_GetObjectItemCaseSensitive(game, "titleIds");
+        const cJSON *id = cJSON_GetArrayItem(ids, 0);
+        if (cJSON_IsString(id)) copy_text(title_id, 16, id->valuestring);
+        if (!strcmp(kind, "cover")) {
+            add_url(out, &count, json_text(game, "iconUrl"));
+            add_url(out, &count, json_text(game, "iconFallbackUrl"));
+        } else {
+            const cJSON *thumbnail;
+            cJSON_ArrayForEach(thumbnail, cJSON_GetObjectItemCaseSensitive(game, "thumbnailUrls")) {
+                if (cJSON_IsString(thumbnail)) add_url(out, &count, thumbnail->valuestring);
+                if (count == 2) break;
+            }
+        }
+        pthread_mutex_unlock(&orbit.mutex);
+        return (int)count;
+    }
+    const cJSON *entry = NULL;
     const Release *release = NULL;
     for (unsigned group = 0; group < 2 && !entry; group++) {
         const cJSON *row;
@@ -160,10 +219,7 @@ static int urls_for(const char *game_id, const char *kind, char out[2][2048], ch
             if (!strcmp(json_text(row, "gameId"), game_id) &&
                 source_enabled_locked(release_find(json_text(row, "id")))) {
                 entry = row;
-                if (!group) {
-                    release = release_find(json_text(row, "id"));
-                    game = padrino_game(json_text(row, "titleId"));
-                }
+                release = release_find(json_text(row, "id"));
                 break;
             }
         }
@@ -172,18 +228,17 @@ static int urls_for(const char *game_id, const char *kind, char out[2][2048], ch
         for (size_t i = 0; i < orbit.remote_release_count; i++) {
             const Release *r = &orbit.remote_releases[i];
             if (!strcmp(game_id, r->game_id) && source_enabled_locked(r) && remote_link_listed_locked(r)) {
-                game = padrino_game(r->title_id);
                 release = r;
                 break;
             }
         }
     }
-    const char *keys[4];
     if (!entry && !release) {
         pthread_mutex_unlock(&orbit.mutex);
         return -1;
     }
     copy_text(title_id, 16, release ? release->title_id : json_text(entry, "titleId"));
+    const char *keys[4];
     size_t nkeys = 0;
     if (!strcmp(kind, "cover")) {
         keys[nkeys++] = "cover";
@@ -197,13 +252,12 @@ static int urls_for(const char *game_id, const char *kind, char out[2][2048], ch
         if (thumbnail) keys[nkeys++] = "cover";
     }
     for (size_t i = 0; i < nkeys && count < 2; i++) {
-        const char *url = padrino_artwork(entry, game, keys[i]);
-        if (!*url && !i && missing_artwork(release, entry, game, kind, out[count], 2048)) count++;
-        else if (!strncmp(url, "https://", 8) && strlen(url) < 2048 && (!count || strcmp(out[0], url)))
-            copy_text(out[count++], 2048, url);
+        const char *url = json_text(entry, keys[i]);
+        if (!*url && !i && missing_artwork(release, entry, kind, out[count], sizeof out[0])) count++;
+        else add_url(out, &count, url);
     }
     pthread_mutex_unlock(&orbit.mutex);
-    return count;
+    return (int)count;
 }
 
 static size_t collect(char *data, size_t a, size_t b, void *context) {
@@ -213,7 +267,7 @@ static size_t collect(char *data, size_t a, size_t b, void *context) {
     size_t n = a * b;
     if (n > ART_MAX_BYTES - buf->size)
         return 0;
-    unsigned char *next = realloc(buf->data, buf->size + n);
+    unsigned char *next = body_resize(buf->data, buf->size + n);
     if (!next)
         return 0;
     buf->data = next;
@@ -222,14 +276,21 @@ static size_t collect(char *data, size_t a, size_t b, void *context) {
     return n;
 }
 
+static time_t art_time(void) {
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) ? time(NULL) : now.tv_sec;
+}
+
+static ArtEntry *find(const char *key);
+
 static int stopping(void *ctx, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
-    (void)ctx;
     (void)a;
     (void)b;
     (void)c;
     (void)d;
     pthread_mutex_lock(&art.mutex);
-    bool stop = art.stop;
+    ArtEntry *entry = find(ctx);
+    bool stop = art.stop || !entry || art_time() - entry->polled >= ART_LIVE_HANDOFF_SECONDS;
     pthread_mutex_unlock(&art.mutex);
     return stop;
 }
@@ -287,7 +348,7 @@ static void sized_url(const char *source, const char *kind, char *out, size_t ca
 
 /* Fetches one URL. In test builds ORBIT_TEST_ART_ORIGIN replaces the scheme
  * and host with a loopback fixture, keeping the path. */
-static bool fetch(const char *source, Buffer *buf, const char **mime, bool browser) {
+static bool fetch(const char *source, Buffer *buf, const char **mime, bool browser, char *key) {
     char url[2300];
     const char *protocols = "https";
     bool patch = !strncmp(source, "patch:", 6);
@@ -309,14 +370,15 @@ static bool fetch(const char *source, Buffer *buf, const char **mime, bool brows
     CURL *curl = curl_easy_init();
     if (!curl)
         return false;
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, protocols);
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, protocols);
-    if (local_icon) curl_easy_setopt(curl, CURLOPT_PROXY, "");
+    curl_easy_setopt(curl, CURLOPT_PROXY, "");
+    curl_easy_setopt(curl, CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
+    if (!local_icon) curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, provider_open_socket);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, patch || local_icon ? 0L : 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
     curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)ART_MAX_BYTES);
@@ -327,6 +389,7 @@ static bool fetch(const char *source, Buffer *buf, const char **mime, bool brows
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, buf);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, stopping);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, key);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     CURLcode code = curl_easy_perform(curl);
     long status = 0;
@@ -343,20 +406,48 @@ static ArtEntry *find(const char *key) {
     return NULL;
 }
 
-/* Drops the least recently served images until the cache fits its budget. */
-static void trim_locked(const ArtEntry *keep) {
-    while (art.bytes > ART_BUDGET) {
+static void clear_locked(ArtEntry *entry) {
+    if (entry->state == ART_READY) art.bytes -= entry->size;
+    free(entry->urls);
+    body_free(entry->data);
+    memset(entry, 0, sizeof *entry);
+}
+
+static void expire_handoffs_locked(time_t now) {
+    for (size_t i = 0; i < ART_ENTRIES; i++) {
+        ArtEntry *entry = &art.entries[i];
+        if ((entry->state == ART_READY || entry->state == ART_FAILED) &&
+            now - entry->finished >= ART_LIVE_HANDOFF_SECONDS) clear_locked(entry);
+    }
+}
+
+/* Pending queue entries with no polling client never reach the network. */
+static void prune_queue_locked(time_t now) {
+    size_t kept = 0;
+    for (size_t i = 0; i < art.queued; i++) {
+        ArtEntry *entry = find(art.queue[i]);
+        if (!entry) continue;
+        if (now - entry->polled >= ART_LIVE_HANDOFF_SECONDS) clear_locked(entry);
+        else {
+            if (kept != i) memcpy(art.queue[kept], art.queue[i], ART_KEY);
+            kept++;
+        }
+    }
+    art.queued = kept;
+}
+
+/* Discard the oldest unclaimed responses if they exceed the write budget. */
+static void trim_locked(void) {
+    while (art.bytes + art.sending > ART_BUDGET) {
         ArtEntry *oldest = NULL;
         for (size_t i = 0; i < ART_ENTRIES; i++) {
             ArtEntry *e = &art.entries[i];
-            if (e->state == ART_READY && e != keep && (!oldest || e->used < oldest->used))
+            if (e->state == ART_READY && (!oldest || e->finished < oldest->finished))
                 oldest = e;
         }
         if (!oldest)
             return;
-        art.bytes -= oldest->size;
-        free(oldest->data);
-        memset(oldest, 0, sizeof *oldest);
+        clear_locked(oldest);
     }
 }
 
@@ -364,8 +455,12 @@ static void *worker(void *unused) {
     (void)unused;
     pthread_mutex_lock(&art.mutex);
     while (!art.stop) {
+        time_t now = art_time();
+        expire_handoffs_locked(now);
+        prune_queue_locked(now);
         if (!art.queued) {
-            pthread_cond_wait(&art.changed, &art.mutex);
+            struct timespec deadline = {.tv_sec = time(NULL) + ART_LIVE_HANDOFF_SECONDS};
+            pthread_cond_timedwait(&art.changed, &art.mutex, &deadline);
             continue;
         }
         char key[ART_KEY];
@@ -373,78 +468,104 @@ static void *worker(void *unused) {
         memmove(art.queue[0], art.queue[1], (art.queued - 1) * ART_KEY);
         art.queued--;
         ArtEntry *pending = find(key);
-        char urls[2][2300];
+        char *urls = pending ? pending->urls : NULL;
         size_t count = pending ? pending->count : 0;
-        bool browser = pending && pending->browser;
-        if (pending) memcpy(urls, pending->urls, sizeof urls);
+        ArtRequest request = pending ? pending->request : ART_NATIVE;
+        if (pending) pending->urls = NULL;
         pthread_mutex_unlock(&art.mutex);
 
         Buffer buf = {0};
         const char *mime = NULL;
-        /* Any already-cached candidate beats waiting for a broken primary.
-         * The URL/size variant is the disk identity, including after refresh. */
-        for (size_t i = 0; i < count && !mime; i++) {
-            if (art_disk_load(urls[i], &buf.data, &buf.size)) {
-                mime = sniff(buf.data, buf.size, browser);
-                if (!mime) { free(buf.data); buf = (Buffer){0}; }
+        if (count && request == ART_VERSION) {
+            char version[32];
+            if (remote_patch_latest_version(urls, !strncmp(urls, "PPSA", 4), version)) {
+                buf.size = strlen(version) + 1;
+                buf.data = body_resize(NULL, buf.size);
+                if (buf.data) {
+                    memcpy(buf.data, version, buf.size);
+                    mime = "text/plain";
+                }
+            }
+        } else {
+            bool browser = request == ART_BROWSER;
+            const char *url = urls;
+            for (size_t i = 0; i < count && !mime; i++) {
+                body_free(buf.data);
+                buf = (Buffer){0};
+                if (stopping(key, 0, 0, 0, 0)) break;
+                fetch(url, &buf, &mime, browser, key);
+                url += strlen(url) + 1;
+            }
+            if (!mime && request == ART_NATIVE_FALLBACK && !stopping(key, 0, 0, 0, 0)) {
+                body_free(buf.data);
+                buf.size = sizeof launcher_icon;
+                buf.data = body_resize(NULL, buf.size);
+                if (buf.data) {
+                    memcpy(buf.data, launcher_icon, buf.size);
+                    mime = "image/png";
+                }
             }
         }
-        for (size_t i = 0; i < count && !mime; i++) {
-            free(buf.data);
-            buf = (Buffer){0};
-            if (fetch(urls[i], &buf, &mime, browser)) art_disk_save(urls[i], buf.data, buf.size);
-        }
 
+        free(urls);
         pthread_mutex_lock(&art.mutex);
         ArtEntry *e = find(key);
-        if (!e || e->state != ART_PENDING) {
-            free(buf.data);
+        if (!e || e->state != ART_PENDING || art.stop ||
+            art_time() - e->polled >= ART_LIVE_HANDOFF_SECONDS) {
+            body_free(buf.data);
+            if (e && e->state == ART_PENDING) clear_locked(e);
             continue;
         }
-        e->used = time(NULL);
+        e->finished = art_time();
         if (mime) {
             e->state = ART_READY;
             e->data = buf.data;
             e->size = buf.size;
             copy_text(e->mime, sizeof e->mime, mime);
             art.bytes += buf.size;
-            trim_locked(e);
+            trim_locked();
         } else {
-            free(buf.data);
+            body_free(buf.data);
             e->state = ART_FAILED;
-            e->failed_at = time(NULL);
         }
     }
     pthread_mutex_unlock(&art.mutex);
     return NULL;
 }
 
-static int request_art(char urls[2][2300], size_t count, bool browser, unsigned char **data,
-                       size_t *size, char *mime, size_t mime_cap) {
+static int request_art(char urls[ART_URLS][2300], size_t count, ArtRequest request, const char *scope,
+                       const char *request_id, unsigned char **data, size_t *size, char *mime, size_t mime_cap) {
     *data = NULL;
     *size = 0;
-    char identity[4610], key[ART_KEY];
-    snprintf(identity, sizeof identity, "%s\n%s\n%s", browser ? "browser" : "native", urls[0], count > 1 ? urls[1] : "");
-    art_disk_key(identity, key);
-    if (!key[0]) return 503;
-    time_t now = time(NULL);
+    if (request_id && (strlen(request_id) > 48 ||
+        request_id[strspn(request_id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")])) return 404;
+    char identity[ART_URLS * sizeof urls[0] + 192], key[ART_KEY];
+    int length = snprintf(identity, sizeof identity, "%d\n%s\n%s\n%s\n%s\n%s", request, scope,
+                          request_id ? request_id : "", urls[0], urls[1], urls[2]);
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+    if (length < 0 || (size_t)length >= sizeof identity ||
+        !SHA256((const unsigned char *)identity, (size_t)length, hash)) return 503;
+    for (size_t i = 0; i < sizeof hash; i++) snprintf(key + 2 * i, 3, "%02x", hash[i]);
+    time_t now = art_time();
     int code = 202;
     pthread_mutex_lock(&art.mutex);
+    if (art.stop) { pthread_mutex_unlock(&art.mutex); return 503; }
+    expire_handoffs_locked(now);
+    if (art.queued == ART_QUEUE) prune_queue_locked(now);
     ArtEntry *e = find(key);
     if (e && e->state == ART_READY) {
-        *data = malloc(e->size);
-        if (*data) {
-            memcpy(*data, e->data, e->size);
-            *size = e->size;
-            copy_text(mime, mime_cap, e->mime);
-            e->used = now;
-            code = 200;
-        } else {
-            code = 503;
-        }
+        *data = e->data;
+        *size = e->size;
+        copy_text(mime, mime_cap, e->mime);
+        e->data = NULL;
+        art.sending += *size;
+        clear_locked(e);
+        code = 200;
     } else if (e && e->state == ART_PENDING) {
+        e->polled = now;
         code = 202;
-    } else if (e && e->state == ART_FAILED && now - e->failed_at < ART_RETRY_FAILED) {
+    } else if (e && e->state == ART_FAILED) {
+        clear_locked(e);
         code = 502;
     } else if (!art.started || art.queued == ART_QUEUE) {
         code = 503;
@@ -455,22 +576,27 @@ static int request_art(char urls[2][2300], size_t count, bool browser, unsigned 
                 e = &art.entries[i];
         for (size_t i = 0; i < ART_ENTRIES && (!e || e->state != ART_EMPTY); i++) {
             ArtEntry *c = &art.entries[i];
-            if (c->state != ART_PENDING && (!e || c->used < e->used))
+            if (c->state != ART_PENDING && (!e || c->finished < e->finished))
                 e = c;
         }
-        if (!e) {
+        size_t bytes = 0;
+        for (size_t i = 0; i < count; i++) bytes += strlen(urls[i]) + 1;
+        char *packed = e && bytes ? malloc(bytes) : NULL;
+        if (!e || (bytes && !packed)) {
             code = 503;
         } else {
-            if (e->state == ART_READY)
-                art.bytes -= e->size;
-            free(e->data);
-            memset(e, 0, sizeof *e);
+            clear_locked(e);
             copy_text(e->key, sizeof e->key, key);
-            memcpy(e->urls, urls, sizeof e->urls);
+            e->urls = packed;
+            for (size_t i = 0; i < count; i++) {
+                size_t length = strlen(urls[i]) + 1;
+                memcpy(packed, urls[i], length);
+                packed += length;
+            }
             e->count = count;
-            e->browser = browser;
+            e->request = request;
             e->state = ART_PENDING;
-            e->used = now;
+            e->polled = now;
             copy_text(art.queue[art.queued++], ART_KEY, key);
             pthread_cond_signal(&art.changed);
         }
@@ -482,40 +608,30 @@ static int request_art(char urls[2][2300], size_t count, bool browser, unsigned 
 static bool valid_kind(const char *kind) {
     return kind && (!strcmp(kind, "cover") || !strcmp(kind, "hero") || !strcmp(kind, "thumbnail"));
 }
-int art_get(const char *game_id, const char *kind, bool catalogue_only, unsigned char **data, size_t *size, char *mime,
-            size_t mime_cap) {
+int art_get(const char *game_id, const char *kind, bool catalogue_only, const char *request_id,
+            unsigned char **data, size_t *size, char *mime, size_t mime_cap) {
     *data = NULL; *size = 0;
     if (!art_identifier(game_id) || !kind) return 404;
-    char urls[2][2300] = {{0}}, title_id[16] = "";
+    char urls[ART_URLS][2300] = {{0}}, title_id[16] = "";
     if (!strcmp(kind, "icon")) {
         if (!library_icon_url(game_id, urls[0], sizeof urls[0])) return 404;
-        return request_art(urls, 1, false, data, size, mime, mime_cap);
+        return request_art(urls, 1, ART_NATIVE, game_id, request_id, data, size, mime, mime_cap);
     }
     if (!valid_kind(kind)) return 404;
     char source[2][2048];
     int count = urls_for(game_id, kind, source, title_id);
     if (count < 0) return 404;
-    int code = 404;
-    if (count) {
-        for (int i = 0; i < count; i++) sized_url(source[i], kind, urls[i], sizeof urls[i]);
-        code = request_art(urls, (size_t)count, false, data, size, mime, mime_cap);
-    }
-    if (catalogue_only || !strcmp(kind, "hero") || (code != 404 && code != 502)) return code;
-    if (library_icon_url(title_id, urls[0], sizeof urls[0])) {
-        code = request_art(urls, 1, false, data, size, mime, mime_cap);
-        if (code != 502) return code;
-    }
-    *data = malloc(sizeof launcher_icon);
-    if (!*data) return 503;
-    memcpy(*data, launcher_icon, sizeof launcher_icon);
-    *size = sizeof launcher_icon;
-    copy_text(mime, mime_cap, "image/png");
-    return 200;
+    for (int i = 0; i < count; i++) sized_url(source[i], kind, urls[i], sizeof urls[i]);
+    bool fallback = !catalogue_only && strcmp(kind, "hero");
+    if (fallback && library_icon_url(title_id, urls[count], sizeof urls[count])) count++;
+    if (!count && !fallback) return 404;
+    return request_art(urls, (size_t)count, fallback ? ART_NATIVE_FALLBACK : ART_NATIVE,
+                       game_id, request_id, data, size, mime, mime_cap);
 }
 /* Browser variants may prefer the publisher banner. Accept only exact artwork
  * URLs already supplied by our catalogue; this is never an arbitrary proxy. */
-int art_get_urls(const char *source, const char *fallback, const char *kind, unsigned char **data,
-                 size_t *size, char *mime, size_t mime_cap) {
+int art_get_urls(const char *source, const char *fallback, const char *kind, const char *request_id,
+                 unsigned char **data, size_t *size, char *mime, size_t mime_cap) {
     *data = NULL; *size = 0;
     if (!source || !valid_kind(kind)) return 404;
     const char *input[2] = {source, fallback};
@@ -527,23 +643,61 @@ int art_get_urls(const char *source, const char *fallback, const char *kind, uns
         known[i] = bsearch(&input[i], listed.urls, listed.count, sizeof *listed.urls, compare_url) != NULL;
     pthread_mutex_unlock(&orbit.mutex);
     if (!ready) return 503;
-    char urls[2][2300] = {{0}};
+    char urls[ART_URLS][2300] = {{0}};
     for (size_t i = 0; i < count; i++) {
-        if (!known[i] || strncmp(input[i], "https://", 8) || strlen(input[i]) >= 2048) return 404;
+        if (!known[i] || strncmp(input[i], "https://", 8) || strlen(input[i]) >= 2048 || !remote_https_url(input[i])) return 404;
         sized_url(input[i], kind, urls[i], sizeof urls[i]);
     }
-    return request_art(urls, count, true, data, size, mime, mime_cap);
+    return request_art(urls, count, ART_BROWSER, kind, request_id, data, size, mime, mime_cap);
+}
+
+static bool version_title(const char *id, const char *prefix) {
+    return strlen(id) == 9 && !strncmp(id, prefix, 4) && strspn(id + 4, "0123456789") == 5;
+}
+
+int game_version_get(const char *game_id, const char *platform, const char *release_id,
+                     const char *request_id, char title_id[16], char version[32]) {
+    if (!art_identifier(game_id) || !platform || (strcmp(platform, "ps4") && strcmp(platform, "ps5"))) return 404;
+    const char *prefix = !strcmp(platform, "ps5") ? "PPSA" : "CUSA";
+    title_id[0] = version[0] = 0;
+    pthread_mutex_lock(&orbit.mutex);
+    Release selected;
+    const Release *release = release_id && *release_id ? release_find_into_locked(release_id, &selected) : NULL;
+    bool same_game = release && !strcmp(game_id, release->game_id) && !strcmp(release->platform, platform);
+    const cJSON *game = catalog_archive_game_locked(game_id);
+    if (game) {
+        const cJSON *id;
+        cJSON_ArrayForEach(id, cJSON_GetObjectItemCaseSensitive(game, "titleIds")) {
+            if (!cJSON_IsString(id) || !version_title(id->valuestring, prefix)) continue;
+            if (!*title_id) copy_text(title_id, 16, id->valuestring);
+            if (same_game && !strcmp(release->title_id, id->valuestring)) {
+                copy_text(title_id, 16, id->valuestring);
+                break;
+            }
+        }
+    } else if (same_game && source_enabled_locked(release) && version_title(release->title_id, prefix)) {
+        copy_text(title_id, 16, release->title_id);
+    }
+    pthread_mutex_unlock(&orbit.mutex);
+    if (!*title_id) return 404;
+
+    char urls[ART_URLS][2300] = {{0}}, mime[16];
+    copy_text(urls[0], sizeof urls[0], title_id);
+    unsigned char *data = NULL;
+    size_t size = 0;
+    int status = request_art(urls, 1, ART_VERSION, game_id, request_id, &data, &size, mime, sizeof mime);
+    if (status == 200) copy_text(version, 32, (const char *)data);
+    art_response_free(data);
+    return status;
 }
 
 int art_start(void) {
-    art_disk_open(orbit.state_dir);
-    art.stop = false;
-    art.started = 0;
     pthread_attr_t attr;
     if (pthread_attr_init(&attr))
         return -1;
     int rc = pthread_attr_setstacksize(&attr, ORBIT_THREAD_STACK);
     pthread_mutex_lock(&art.mutex);
+    art.stop = false;
     for (size_t i = 0; !rc && i < ART_WORKERS; i++) {
         rc = pthread_create(&art.threads[i], &attr, worker, NULL);
         if (!rc)
@@ -558,16 +712,15 @@ void art_stop(void) {
     pthread_mutex_lock(&art.mutex);
     size_t started = art.started;
     art.stop = true;
+    art.started = 0;
     pthread_cond_broadcast(&art.changed);
     pthread_mutex_unlock(&art.mutex);
     for (size_t i = 0; i < started; i++)
         pthread_join(art.threads[i], NULL);
-    for (size_t i = 0; i < ART_ENTRIES; i++)
-        free(art.entries[i].data);
-    memset(art.entries, 0, sizeof art.entries);
-    art.bytes = 0;
-    art.queued = art.started = 0;
-    art_disk_close();
+    pthread_mutex_lock(&art.mutex);
+    for (size_t i = 0; i < ART_ENTRIES; i++) clear_locked(&art.entries[i]);
+    art.queued = 0;
+    pthread_mutex_unlock(&art.mutex);
     pthread_mutex_lock(&orbit.mutex);
     free(listed.urls);
     listed.urls = NULL;

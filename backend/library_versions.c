@@ -1,4 +1,5 @@
 #include "library_versions.h"
+#include "catalog_archive.h"
 #include "remote_sources.h"
 #include <ctype.h>
 #include <string.h>
@@ -108,80 +109,38 @@ static cJSON *choice(const Release *r, const char *version) {
     return item;
 }
 
-static bool pspkg_choices_locked(const cJSON *game, const Release *title, const Release *listing,
-                                 bool request, cJSON *choices, const char *selected, Release *file) {
-    const cJSON *links = remote_library_pspkg_links_locked(listing, title, request), *link;
-    size_t index = 0;
-    cJSON_ArrayForEach(link, links) {
-        Release build;
-        char version[32];
-        if (!remote_library_pspkg_build(listing, link, index++, &build) || !library_build_version(game, &build, version)) continue;
-        if (choices) cJSON_AddItemToArray(choices, choice(&build, version));
-        if (selected && !strcmp(selected, build.id)) { *file = build; return true; }
-    }
-    return false;
-}
-
 static void lookup_title(const cJSON *game, Release *title) {
     copy_text(title->title_id, sizeof title->title_id, json_text(game, "titleId"));
     copy_text(title->title, sizeof title->title, json_text(game, "title"));
     copy_text(title->platform, sizeof title->platform, json_text(game, "platform"));
 }
 
-bool library_pspkg_find_locked(const cJSON *game, const char *id, Release *file) {
-    Release title = {0};
-    lookup_title(game, &title);
-    for (size_t i = 0; i < orbit.remote_release_count; i++)
-        if (pspkg_choices_locked(game, &title, &orbit.remote_releases[i], false, NULL, id, file)) return true;
-    return false;
-}
-
-/* Small display records outlive the provider cache's four Details slots. Only
- * the Library worker accesses these, and confirmation resolves the live ID. */
-static cJSON *additional;
-static unsigned long generation;
-
-void library_version_cache_clear(void) {
-    cJSON_Delete(additional);
-    additional = NULL;
-}
-
-static void extra_choices_locked(const cJSON *game, bool request, cJSON *choices) {
-    const char *key = json_text(game, "sourceKey");
-    if (!*key) return;
-    if (generation != remote_library_generation_locked()) {
-        library_version_cache_clear();
-        generation = remote_library_generation_locked();
-    }
-    if (!additional) additional = cJSON_CreateObject();
-    cJSON *entry = cJSON_GetObjectItemCaseSensitive(additional, key);
-    if (!entry || strcmp(json_text(entry, "edition"), json_text(game, "edition")) ||
-        strcmp(json_text(entry, "title"), json_text(game, "title"))) {
-        cJSON_DeleteItemFromObjectCaseSensitive(additional, key);
-        entry = cJSON_AddObjectToObject(additional, key);
-        cJSON_AddStringToObject(entry, "edition", json_text(game, "edition"));
-        cJSON_AddStringToObject(entry, "title", json_text(game, "title"));
-        cJSON *builds = cJSON_AddArrayToObject(entry, "builds");
-        size_t count = 0;
-        const Release *options = remote_library_options_locked(json_text(game, "titleId"), &count);
-        for (size_t i = 0; i < count; i++) {
-            const Release *r = &options[i];
+static void archive_choices_locked(const cJSON *game, Release *title, bool request, cJSON *choices) {
+    const cJSON *record = catalog_archive_game_for_title_locked(title->title_id);
+    if (!record) return;
+    copy_text(title->game_id, sizeof title->game_id, json_text(record, "id"));
+    cJSON *detail = cJSON_CreateObject();
+    if (!detail) return;
+    cJSON *rows = cJSON_AddArrayToObject(detail, "releases");
+    cJSON *indices = cJSON_AddArrayToObject(detail, "pspkg");
+    if (rows && indices && catalog_archive_detail_locked(detail, title)) {
+        const cJSON *row;
+        cJSON_ArrayForEach(row, rows) {
+            Release selected;
+            const Release *release = release_find_into_locked(json_text(row, "id"), &selected);
             char version[32];
-            if (!r->remote_alias[0] && source_enabled_locked(r) && release_find(r->id) == r &&
-                !remote_link_missing_locked(r) && library_catalog_version_locked(game, r, request, version))
-                cJSON_AddItemToArray(builds, choice(r, version));
+            if (release && source_enabled_locked(release) && !remote_link_missing_locked(release) &&
+                library_catalog_version_locked(game, release, request, version))
+                cJSON_AddItemToArray(choices, choice(release, version));
         }
     }
-    const cJSON *item;
-    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(entry, "builds"))
-        cJSON_AddItemToArray(choices, cJSON_Duplicate(item, true));
+    cJSON_Delete(detail);
 }
 
 /* Called on the Library worker. Metadata requests join the provider cache's
  * existing background queue. No downloads or install actions originate here. */
 void library_version_choices(cJSON *games, bool request_metadata) {
     cJSON *game;
-    if (request_metadata) library_version_cache_clear();
     cJSON_ArrayForEach(game, games) {
         if (!library_numeric_version(json_text(game, "version"))) continue;
         const char *installed = json_text(game, "version");
@@ -193,17 +152,13 @@ void library_version_choices(cJSON *games, bool request_metadata) {
         for (size_t i = 0; i < orbit.release_count + orbit.remote_release_count; i++) {
             const Release *r = i < orbit.release_count ? orbit.releases + i :
                                orbit.remote_releases + (i - orbit.release_count);
-            if (!strcmp(r->remote_catalog_id, PSPKG_PS4_SOURCE) || !strcmp(r->remote_catalog_id, PSPKG_PS5_SOURCE)) {
-                pspkg_choices_locked(game, &title, r, request_metadata, choices, NULL, NULL);
-                continue;
-            }
             if (strcmp(r->title_id, title.title_id) || strcmp(r->platform, title.platform) ||
                 r->remote_alias[0] || !source_enabled_locked(r) || remote_link_missing_locked(r)) continue;
             char version[32];
             if (!library_catalog_version_locked(game, r, request_metadata, version)) continue;
             cJSON_AddItemToArray(choices, choice(r, version));
         }
-        extra_choices_locked(game, request_metadata, choices);
+        archive_choices_locked(game, &title, request_metadata, choices);
         pthread_mutex_unlock(&orbit.mutex);
         cJSON *option;
         cJSON_ArrayForEach(option, choices) {

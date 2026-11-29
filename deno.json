@@ -1,0 +1,32 @@
+{
+  "nodeModulesDir": "none",
+  "compilerOptions": {
+    "strict": true,
+    "lib": [
+      "ES2020",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    "jsxImportSourceTypes": "@types/react",
+    "types": [
+      "@types/react",
+      "@types/react-dom"
+    ],
+    "noImplicitOverride": false
+  },
+  "tasks": {
+    "dev": "cargo xtask web dev",
+    "build": "deno task typecheck && cargo xtask web build",
+    "typecheck": "deno check --unstable-sloppy-imports src/",
+    "test": "cargo test --locked --manifest-path tools/xtask/Cargo.toml",
+    "format": "biome format --write src package.json deno.json",
+    "build:icon": "resvg --width 512 --skip-system-fonts launcher/sce_sys/icon0.svg launcher/sce_sys/icon0.png",
+    "i18n:extract": "cargo xtask i18n extract",
+    "i18n:check": "cargo xtask i18n check",
+    "release:check": "cargo xtask release check",
+    "release:package": "cargo xtask release package",
+    "test:catalog": "cargo xtask test catalog"
+  }
+}

@@ -2,7 +2,7 @@ import { insightSorts, playStyles, playStyleLabels, scoreChoices, timeChoices } 
 import { addonTypes, addonCountLabel } from "./AddonInfo";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useOrbit } from "./useOrbit";
-import { groupBrowseGames } from "./catalog";
+import { catalogueAnchor, groupBrowseGames, useCatalogueMetadata, useTitleDetails } from "./catalog";
 import { useController } from "./controller";
 import { Backdrop, GameTile, Icon, Modal, StorageRows } from "./components";
 import { FreeSpaceHost } from "./FreeSpace";
@@ -31,7 +31,7 @@ import { PowerSetting } from "./PowerSetting";
 import { HistorySetting } from "./HistoryRemoval";
 import { Pairing } from "./Pairing";
 import type { Game, LibraryTarget } from "./types";
-import { browseGames, searchGames, catalogueGenres, catalogueTags, choiceCounts, discoverRows, defaultFilters, downloadFormats, releaseFormat, CATALOG_STEP, DOWNLOAD_FORMATS, TAGS, TORBOX_SOURCE, type BrowseFilters, type CountedFilter } from "./browse";
+import { browseGames, browsePage, searchGames, catalogueGenres, catalogueTags, choiceCounts, discoverRows, defaultFilters, downloadFormats, releaseFormat, CATALOG_STEP, DOWNLOAD_FORMATS, TAGS, TORBOX_SOURCE, type BrowseFilters, type CountedFilter } from "./browse";
 import { torboxSources, useDebrid } from "./Debrid";
 import { SavedFilters } from "./SavedFilters";
 import { useInfiniteList } from "./infiniteList";
@@ -42,12 +42,9 @@ import {
 } from "./browserHandoff";
 import { t, tn, formatNumber } from "./i18n";
 import { useInterfacePrefs } from "./interfaces/choice";
-import { KeepInterface } from "./interfaces/Appearance";
-import { InterfaceNotice } from "./interfaces/InterfaceNotice";
 import { FavoriteNotice } from "./FavoriteNotice";
 import { InterfaceShell } from "./interfaces/Shell";
 import { SettingsPage, type SettingsSection } from "./interfaces/SettingsPage";
-import { readInterfacePrefs } from "./interfaces/choice";
 import { Glyph } from "./interfaces/Glyph";
 const emptyIds: ReadonlySet<string> = new Set();
 const defaultAddonFilters = { ...defaultFilters, sort: "added" };
@@ -210,29 +207,40 @@ export default function App() {
   const { sourceNames, formatValues, hasHomebrew } = useMemo(() => {
     const sourceNames = new Map<string, string>();
     const formats = new Set<string>();
-    const compressions = new Set<string>();
     let hasHomebrew = false;
     for (const game of catalogueGames) {
       for (const release of game.releases) {
-        sourceNames.set(release.sourceId, release.sourceId === "remote" ? t("Community catalogues") : release.provider);
-        formats.add(releaseFormat(release));
-        if (release.compression) compressions.add(release.compression.toUpperCase());
+        for (const source of release.downloadSources ?? [release.sourceId])
+          sourceNames.set(source, source === "remote" ? t("Community catalogues") : release.provider);
+        for (const format of release.downloadFormats ?? [releaseFormat(release)])
+          formats.add(format.toUpperCase());
+        if (release.compression) formats.add(release.compression.toUpperCase());
         if (release.homebrew) hasHomebrew = true;
       }
     }
-    const formatValues = Object.keys(DOWNLOAD_FORMATS).filter((format) => formats.has(format) || compressions.has(format.toUpperCase()));
+    const formatValues = Object.keys(DOWNLOAD_FORMATS).filter((format) => formats.has(format.toUpperCase()));
     return { sourceNames, formatValues, hasHomebrew };
   }, [catalogueGames]);
   const savedCount = orbit.savedFilters.filter((s) => s.page === (addonsPage ? "addons" : "games")).length;
   const defaultSort = addonsPage ? "added" : "release";
   const catalogueCount = (count: number) => addonsPage ? addonCountLabel(count) : tn(count, "{count} game", "{count} games");
-  // The other interfaces' designs show the filters open under "Filters and sort".
-  const [filtersOpen, setFiltersOpen] = useState(() => readInterfacePrefs().name !== "store");
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const query = filters.query;
-  const game = (tab === "Browse" && gameId ? browseCatalogue.byId.get(gameId) : undefined)
+  const selectedGame = (tab === "Browse" && gameId ? browseCatalogue.byId.get(gameId) : undefined)
     ?? (gameId ? allGames.find((entry) => entry.id === gameId) : undefined);
-  const detailsOpen = !!game;
+  const titleDetails = useTitleDetails(selectedGame, orbit.system,
+    tab === "Browse" ? filters.platform : undefined);
+  const thumbnails = titleDetails.data?.thumbnailUrls;
+  const game = useMemo(() => {
+    if (!selectedGame || !thumbnails?.length) return selectedGame;
+    const anchor = catalogueAnchor(selectedGame);
+    const thumbnailUrls = anchor
+      ? [`/api/v1/art/${anchor.baseGameId || anchor.gameId}/thumbnail`]
+      : thumbnails;
+    return { ...selectedGame, thumbnailUrls };
+  }, [selectedGame, thumbnails]);
+  const detailsOpen = !!selectedGame;
   useLayoutEffect(() => {
     // Details have denser controls than the storefront. Keep their scale local
     // to this screen, including combobox menus rendered in a portal. Before
@@ -337,9 +345,31 @@ export default function App() {
     };
   }, [pageGames, filters, favorites, installedGames, torbox, sourceLabels, formatValues, gameTags, gameGenres]);
   const browseReset = useMemo(() => ({filters, addonBase, tab}), [filters, addonBase, tab]);
-  const showBrowseGrid = iface === "store" && !game && (tab === "Browse" || addonsPage);
-  const browseList = useInfiniteList(showBrowseGrid ? filtered.length : 0, CATALOG_STEP, browseReset);
-  const visibleGames = useMemo(() => filtered.slice(0, browseList.visible), [filtered, browseList.visible]);
+  const [position, setPosition] = useState({ reset: browseReset, page: 0 });
+  const currentPage = useMemo(() => browsePage(filtered, position.reset === browseReset ? position.page : 0),
+    [filtered, position, browseReset]);
+  if (position.reset !== browseReset || position.page !== currentPage.page)
+    setPosition({ reset: browseReset, page: currentPage.page });
+  const visibleGames = useCatalogueMetadata(
+    currentPage.games, !detailsOpen && !settingsPage && (tab === "Browse" || addonsPage), orbit.system,
+  );
+  function changeBrowsePage(page: number) {
+    setPosition({ reset: browseReset, page });
+    setFocusedId("");
+    requestAnimationFrame(() => {
+      const results = document.getElementById("browse-results");
+      results?.querySelectorAll<HTMLElement>(".cn-rows, .xb-track").forEach(
+        (element) => element.scrollTo(0, 0),
+      );
+      const panorama = results?.closest<HTMLElement>(".pn-page");
+      panorama?.scrollTo(0, 0);
+      const pagination = document.querySelector(".browse-pagination");
+      pagination?.scrollIntoView({ block: "nearest" });
+      if (document.activeElement === document.body || pagination?.contains(document.activeElement) &&
+          (document.activeElement as HTMLButtonElement).disabled)
+        pagination?.querySelector<HTMLElement>("button:not([disabled])")?.focus({ preventScroll: true });
+    });
+  }
   const discoverGames = useMemo(
     () =>
       browseGames(
@@ -391,7 +421,7 @@ export default function App() {
     tile?.focus({ preventScroll: true });
     returnTo.current = "";
     returnAt.current = null;
-  }, [game]);
+  }, [detailsOpen]);
   const open = useCallback((g: Game) => {
     const row = document.activeElement
       ?.closest("[data-row]")
@@ -502,6 +532,7 @@ export default function App() {
     <Details
       key={`${game.id}:${handoff?.releaseId || ""}:${handoff?.storageId || ""}`}
       game={game}
+      titleDetails={titleDetails}
       addonCount={orbit.addons.filter(a => a.baseGameId === game.id).length}
       openAddons={() => { addonFilters.replace(defaultAddonFilters); setAddonBase(game.id); go("Add-ons"); }}
       back={back}
@@ -548,6 +579,19 @@ export default function App() {
         }}
       />
     </label>
+  );
+  const browsePaginationNode = filtered.length > 0 && (
+    <nav className="browse-pagination" aria-label={t("Browse pages")}>
+      <button type="button" aria-controls="browse-results" disabled={currentPage.page === 0}
+        onClick={() => changeBrowsePage(currentPage.page - 1)}>{t("Previous")}</button>
+      <span aria-live="polite" aria-atomic="true">
+        {t("Page {page} of {count}", {
+          page: formatNumber(currentPage.page + 1), count: formatNumber(currentPage.pageCount),
+        })}
+      </span>
+      <button type="button" aria-controls="browse-results" disabled={currentPage.page + 1 === currentPage.pageCount}
+        onClick={() => changeBrowsePage(currentPage.page + 1)}>{t("Next")}</button>
+    </nav>
   );
   const browseControlsNode = (
     <div className="browse-controls">
@@ -893,6 +937,7 @@ export default function App() {
           latestGames={latestGames}
           discoverGames={discoverGames}
           filtered={filtered}
+          browseGames={visibleGames}
           filters={filters}
           filter={filter}
           favorites={favorites}
@@ -913,6 +958,7 @@ export default function App() {
             details: detailsNode,
             browseSearch: browseSearchNode,
             browseControls: browseControlsNode,
+            browsePagination: browsePaginationNode,
             browseEmpty: browseEmptyNode,
             library: libraryNode,
             downloads: downloadsNode,
@@ -920,15 +966,14 @@ export default function App() {
         />
       ) : (
         <>
-      <InterfaceNotice openSettings={paired(() => setAutoOpen(true))} />
       <Backdrop
         games={allGames}
-        active={game?.id || (discover && focused?.id) || ""}
+        active={(discover && focused?.id) || ""}
         settle={discover}
-        preferPublisherHero={!!game}
+        detailGame={game}
       />
       <header className="header">
-        {game && (
+        {(game || addonsPage) && (
           <button
             className="top-icon details-back"
             data-label={t("Back")}
@@ -952,7 +997,7 @@ export default function App() {
         {!game && (
           <>
             <nav className="main-nav" aria-label={t("Main navigation")}>
-              {(["Discover", "Browse", "Add-ons", "Library", "Downloads"] as const).map(
+              {(["Discover", "Browse", "Library", "Downloads"] as const).map(
                 (name) => (
                   <button
                     key={name}
@@ -1126,8 +1171,8 @@ export default function App() {
               {browseSearchNode}
             </div>
             {browseControlsNode}
+            {browsePaginationNode}
             {filtered.length ? (
-              <>
                 <div
                   id="browse-results"
                   className="game-rail browse-grid"
@@ -1144,8 +1189,6 @@ export default function App() {
                     />
                   ))}
                 </div>
-                <div ref={browseList.end} aria-hidden="true" />
-              </>
             ) : (
               browseEmptyNode
             )}
@@ -1171,14 +1214,14 @@ export default function App() {
               {t("Search")}
             </button>
           )}
-          {!game && (
+          {!game && !addonsPage && (
             <span>
               <kbd>L1</kbd>
               <kbd>R1</kbd>
               {t("Tabs")}
             </span>
           )}
-          {game && (
+          {(game || addonsPage) && (
             <button onClick={back}>
               <b>○</b>
               {t("Back")}
@@ -1244,7 +1287,6 @@ export default function App() {
         />
       )}
       <FavoriteNotice notice={orbit.favoriteNotice} />
-      <KeepInterface />
     </div>
     </LibraryIcons.Provider>
   );

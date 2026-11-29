@@ -67,7 +67,8 @@ static void *worker(void *unused) {
         int invalid = transfer_validate_capture(&candidate, &cancel, etag, modified, error, sizeof error);
         bool queued = false;
         pthread_mutex_lock(&orbit.mutex);
-        const Release *now = release_find(option.id);
+        Release storage;
+        const Release *now = release_find_into_locked(option.id, &storage);
         Storage drive;
         if (orbit.stop || atomic_load(&cancel)) {
             copy_text(error, sizeof error, "Orbit is stopping. Nothing was added to Downloads.");
@@ -128,7 +129,7 @@ int zero_link_request(const cJSON *input, char *error, size_t cap) {
         return 400;
     }
     pthread_mutex_lock(&orbit.mutex);
-    const Release *found = release_find(json_text(input, "releaseId"));
+    const Release *found = release_find_into_locked(json_text(input, "releaseId"), &option);
     bool have_drive = drive_locked(json_text(input, "storageId"), NULL, &drive);
     int code = 200;
     if (!found || !provider_browser_supported(found)) {

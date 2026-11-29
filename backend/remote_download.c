@@ -3,7 +3,7 @@
 #include "browser_platform.h"
 #include "image_format.h"
 #include "provider_network.h"
-#include "ca.h"
+#include "trust_store.h"
 #include "pspkg.h"
 #include <openssl/crypto.h>
 
@@ -190,9 +190,8 @@ static bool fetch(const char *url, Response *r) {
     r->handle = curl;
     if (r->pspkg_session) curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
     r->initial_url = url;
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(curl, CURLOPT_PROXY, "");
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, response_socket);
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, r);
@@ -1524,6 +1523,16 @@ static bool response_interactive(const Response *page);
 
 cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status, atomic_bool *cancel,
                                  cJSON **public_links) {
+#ifdef ORBIT_TEST
+    char fixture[2048];
+    const char *origin = getenv("ORBIT_TEST_PSPKG_PAGE_ORIGIN");
+    const char *path = !strncmp(url, "https://pspkg.com/", sizeof "https://pspkg.com/" - 1)
+        ? url + sizeof "https://pspkg.com" - 1 : NULL;
+    if (path && origin && !strncmp(origin, "http://127.0.0.1:", 17)) {
+        int n = snprintf(fixture, sizeof fixture, "%s%s", origin, path);
+        if (n > 0 && (size_t)n < sizeof fixture) url = fixture;
+    }
+#endif
     Response page = {.cancel = cancel, .collect_page = true, .metadata_only = true};
     bool ok = fetch(url, &page);
     *status = REMOTE_METADATA_NETWORK;
@@ -1531,9 +1540,9 @@ cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status,
     else if (page.status == 404 || page.status == 410 || response_missing(&page)) *status = REMOTE_METADATA_MISSING;
     else if (response_interactive(&page)) *status = REMOTE_METADATA_INTERACTIVE;
     else if (ok) *status = REMOTE_METADATA_NO_SIZE;
-    const char *path = strstr(page.url, "://");
-    path = path ? strchr(path + 3, '/') : NULL;
-    cJSON *fields = ok && page.body && !page.truncated && path && strncmp(path, "/ar/", 4)
+    const char *effective_path = strstr(page.url, "://");
+    effective_path = effective_path ? strchr(effective_path + 3, '/') : NULL;
+    cJSON *fields = ok && page.body && !page.truncated && effective_path && strncmp(effective_path, "/ar/", 4)
         ? pspkg_field_labels(page.body) : NULL;
     *public_links = fields && pspkg_page_redirect(url, page.url) && !response_challenge(&page)
         ? remote_pspkg_links(page.body, url) : NULL;
@@ -1572,7 +1581,7 @@ static void patch_title_page(const char *html, const char *id, bool ps5, char *n
         const char *end = strchr(tag, '>');
         if (!end) break;
         char title[256];
-        if (!*name && tag_is(tag + 1, "title") && element_text(tag, end, title, sizeof title) &&
+        if (name && !*name && tag_is(tag + 1, "title") && element_text(tag, end, title, sizeof title) &&
             !strncmp(title, id, 9) && !strncmp(title + 9, ": ", 2)) {
             char *suffix = ps5 ? NULL : strstr(title + 11, " | ORBISPatches.com");
             if (suffix) *suffix = 0;
@@ -1677,7 +1686,7 @@ static cJSON *patch_title(const char *id, bool ps5, atomic_bool *cancel, char *n
     char url[256], api[256], key[65] = "", post[128];
     if (!origin || snprintf(url, sizeof url, "%s/%s", origin, id) >= (int)sizeof url)
         return NULL;
-    patch_search(ps5, id, cancel, name, cap, region);
+    if (name && region) patch_search(ps5, id, cancel, name, cap, region);
 
     Response page = {.cancel = cancel, .collect_page = true, .metadata_only = true,
                      .html_only = true, .timeout = 4};
@@ -1693,6 +1702,20 @@ static cJSON *patch_title(const char *id, bool ps5, atomic_bool *cancel, char *n
         cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(reply, "patches"))) return reply;
     cJSON_Delete(reply);
     return NULL;
+}
+
+bool remote_patch_latest_version(const char *id, bool ps5, char out[32]) {
+    out[0] = 0;
+    if (!patch_title_id(id, ps5)) return false;
+    cJSON *reply = patch_title(id, ps5, NULL, NULL, 0, NULL);
+    const cJSON *patch;
+    cJSON_ArrayForEach(patch, cJSON_GetObjectItemCaseSensitive(reply, "patches")) {
+        const char *version = json_text(patch, ps5 ? "content_ver" : "version");
+        if (pspkg_patch_matches(version, version, ps5) && (!*out || pspkg_compare_versions(version, out) > 0))
+            copy_text(out, 32, version);
+    }
+    cJSON_Delete(reply);
+    return *out != 0;
 }
 
 void remote_pspkg_patch_metadata(PspkgLink *links, size_t count, bool ps5, atomic_bool *cancel) {
@@ -2011,9 +2034,10 @@ static bool metadata_get(const char *url, Response *response) {
     return ok;
 }
 
-bool remote_download_metadata(const Release *r, RemoteFileMetadata *metadata, cJSON **links) {
+bool remote_download_metadata(const Release *r, RemoteFileMetadata *metadata) {
     memset(metadata, 0, sizeof *metadata);
     if (!remote_metadata_option(r)) return false;
+    if (!strcmp(remote_browser_provider(r->browser_url), "pspkg")) return false;
     bool direct = !remote_page_pending(r);
     const char *url = provider_link_url(r);
     bool archive = remote_archive_url(url);
@@ -2067,52 +2091,6 @@ bool remote_download_metadata(const Release *r, RemoteFileMetadata *metadata, cJ
     if (ok && (metadata->status == REMOTE_METADATA_FOUND || metadata->status == REMOTE_METADATA_NO_SIZE ||
                metadata->status == REMOTE_METADATA_AMBIGUOUS))
         archive_metadata(&page, r, metadata);
-    const bool pspkg = !strcmp(remote_browser_provider(r->browser_url), "pspkg");
-    if (pspkg && page.body && !page.truncated) {
-        cJSON *fields = pspkg_field_labels(page.body);
-        const cJSON *edition;
-        size_t count = 0;
-        cJSON_ArrayForEach(edition, fields) {
-            const char *label = edition->valuestring;
-            if (!label || count == sizeof metadata->pspkg_title_ids / sizeof *metadata->pspkg_title_ids) break;
-            const char *p = pspkg_title_id(label);
-            if (p)
-                snprintf(metadata->pspkg_title_ids[count++], 10, "%.9s", p);
-        }
-        cJSON_Delete(fields);
-    }
-    if (pspkg && links && page.body && !page.truncated && !response_challenge(&page) &&
-        (ok || metadata->status == REMOTE_METADATA_INTERACTIVE)) {
-        *links = remote_pspkg_links(page.body, page.url);
-        cJSON *row;
-        cJSON_ArrayForEach(row, *links) {
-            if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "metadataEligible"))) {
-                cJSON_AddBoolToObject(row, "getAttempted", false);
-                continue;
-            }
-            Release provider = *r;
-            const char *target = json_text(row, "url");
-            provider.remote_page = *remote_browser_provider(target) != 0;
-            provider.remote_provider_page[0] = 0;
-            provider.url[0] = provider.browser_url[0] = 0;
-            if (provider.remote_page) copy_text(provider.browser_url, sizeof provider.browser_url, target);
-            else copy_text(provider.url, sizeof provider.url, target);
-            RemoteFileMetadata downstream;
-            remote_download_metadata(&provider, &downstream, NULL);
-            if (downstream.filename[0]) {
-                char version[sizeof ((PspkgLink *)0)->version];
-                pspkg_version(json_text(row, "edition"), downstream.filename, version, sizeof version);
-                cJSON_DeleteItemFromObjectCaseSensitive(row, "version");
-                if (version[0]) cJSON_AddStringToObject(row, "version", version);
-            }
-            cJSON_AddBoolToObject(row, "getAttempted", downstream.attempted);
-            cJSON_AddStringToObject(row, "status", remote_metadata_status(downstream.status));
-            cJSON_AddNumberToObject(row, "httpStatus", downstream.http_status);
-            cJSON_AddStringToObject(row, "effectiveHost", downstream.effective_host);
-            cJSON_AddNumberToObject(row, "sizeBytes", (double)downstream.size);
-            cJSON_AddBoolToObject(row, "exact", downstream.exact);
-        }
-    }
     free(page.body);
     return true;
 

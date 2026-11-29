@@ -83,7 +83,7 @@ export function PnTile({
   const textId = useId();
   return (
     <div data-queue-key={queueKey} tabIndex={queueKey ? -1 : undefined} className={`pn-tile ${size} ${tone || ""}${art || game ? " has-art" : ""}${current ? " current" : ""}${disabled ? " off" : ""} ${className}`}>
-      {(art || game) && <Artwork game={game} kind="thumbnail" className="pn-tile-art" src={art} fallbackSrc={fallback} alt="" decoding="async" referrerPolicy="no-referrer" />}
+      {(art || game) && <Artwork game={game} className="pn-tile-art" src={art} fallbackSrc={fallback} alt="" decoding="async" referrerPolicy="no-referrer" />}
       {/* Art and live numbers alone aren't buttons. */}
       {(onClick || onFocus) && (
         <button

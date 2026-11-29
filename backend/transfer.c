@@ -1,4 +1,4 @@
-#include "ca.h"
+#include "trust_store.h"
 #include "orbit.h"
 #include "power.h"
 #include "firmware.h"
@@ -447,13 +447,12 @@ static CURL *request(Transfer *t) {
         return NULL;
     t->handle = c;
     /* The embedded trust store outlives every easy handle. */
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_NOCOPY};
     /* Once a piece has been redirected, later pieces ask the storage server
      * directly instead of hitting the provider's link for every piece. */
     const Transfer *o = t->owner ? t->owner : t;
     t->via_direct = o->direct && o->direct[0];
     curl_easy_setopt(c, CURLOPT_URL, t->via_direct ? o->direct : t->release->url);
-    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
 #ifdef ORBIT_TEST
@@ -1324,7 +1323,8 @@ static bool prepare_mirror(Transfer *t, Release *candidate, bool *source_failed,
     if (j->mirror_id[0]) {
         found = remote_mirror_locked(&j->release, j->mirror_id, candidate, torbox(t));
     } else {
-        const Release *original = release_find(j->release.id);
+        Release storage;
+        const Release *original = release_find_into_locked(j->release.id, &storage);
         *candidate = original ? *original : j->release;
         if (!original && candidate->remote_page) candidate->url[0] = 0;
     }
@@ -1379,7 +1379,8 @@ bool job_advance_mirror_locked(Job *j) {
     if (j->archive_ready) return false;
     bool original_next = j->mirror_first[0] && !strcmp(j->mirror_id, j->mirror_first);
     if (original_next) {
-        const Release *original = release_find(j->release.id);
+        Release storage;
+        const Release *original = release_find_into_locked(j->release.id, &storage);
         candidate = original ? *original : j->release;
         if (!original && candidate.remote_page) candidate.url[0] = 0;
     } else {

@@ -35,7 +35,8 @@ export function handoffGame(
 ): Game | null {
   const game = games.find((entry) => entry.id === selection.gameId);
   return game?.releases.some(
-    (release) => release.id === selection.releaseId && release.browserAvailable,
+    (release) => (release.id === selection.releaseId && release.browserAvailable) ||
+      (release.catalogueOnly && !!release.downloadCount),
   )
     ? game
     : null;

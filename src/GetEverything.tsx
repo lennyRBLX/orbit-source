@@ -17,6 +17,7 @@ import {
 } from "./types";
 import {
   addedCount,
+  addonOptions,
   bundleFor,
   bundleRequest,
   bundleRunning,
@@ -29,6 +30,7 @@ import {
   type ChecklistRow,
   type RowProgress,
 } from "./bundle";
+import { fetchTitleDetails } from "./catalog";
 import { rememberChoice } from "./downloadChoice";
 import { placeName, t } from "./i18n";
 import { Icon } from "./components";
@@ -73,6 +75,7 @@ export function useEverything({
   library,
   system,
   catalog,
+  open,
 }: {
   game: Game;
   release: Release;
@@ -82,11 +85,57 @@ export function useEverything({
   library: LibraryGame[];
   system: System | null;
   catalog: BundleCatalog;
+  open: boolean;
 }) {
+  const { catalogueOnly, titleId, platform } = release;
+  const addonAnchors = useMemo(() => game.addonId || catalogueOnly ? [] :
+    addonOptions(catalog.addons, { titleId, platform }, true),
+  [catalog.addons, game.addonId, catalogueOnly, titleId, platform]);
+  const ids = open ? [...new Set(addonAnchors.flatMap(({ releases }) => releases.map(r => r.id)))].join(",") : "";
+  const key = ids ? JSON.stringify([ids, release.titleId, system?.instanceId, system?.catalogueRevision]) : "";
+  const [loaded, setLoaded] = useState<{ key: string; releases: Map<string, Release[]>; error?: string }>();
+  useEffect(() => {
+    if (!ids) {
+      setLoaded(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    async function hydrate() {
+      const releases = new Map<string, Release[]>();
+      const anchors = ids.split(",");
+      try {
+        for (let offset = 0; offset < anchors.length; offset += 4) {
+          if (controller.signal.aborted) return;
+          const batch = anchors.slice(offset, offset + 4);
+          await Promise.all(batch.map(async id => {
+            const details = await fetchTitleDetails(id, controller.signal);
+            releases.set(id, details.releases.filter(r => !r.catalogueOnly));
+          }));
+        }
+        if (!controller.signal.aborted) setLoaded({ key, releases });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setLoaded({ key, releases: new Map(),
+          error: error instanceof Error ? error.message : t("Orbit could not complete this request.") });
+        controller.abort();
+      }
+    }
+    void hydrate();
+    return () => controller.abort();
+  }, [ids, key]);
+  const hydration = loaded?.key === key ? loaded : undefined;
+  const loading = !!ids && !hydration;
+  const addons = useMemo(() => {
+    if (!hydration?.releases.size) return catalog.addons;
+    return catalog.addons.map(addon => addon.releases.some(r => hydration.releases.has(r.id)) ? {
+      ...addon,
+      releases: addon.releases.flatMap(r => hydration.releases.get(r.id) ?? [r]),
+    } : addon);
+  }, [catalog.addons, hydration]);
   const rows = useMemo(
     () =>
-      game.addonId ? [] : checklistRows({ release, addons: catalog.addons, library }),
-    [game.addonId, release, catalog.addons, library],
+      game.addonId ? [] : checklistRows({ release, addons, library }),
+    [game.addonId, release, addons, library],
   );
   const basis = rows.map((r) => `${r.key}:${r.release.id}:${r.installed}`).join("\n");
   const [ticks, setTicks] = useState<{ basis: string; keys: Set<string> } | null>(null);
@@ -112,7 +161,7 @@ export function useEverything({
     setTicks({ basis, keys: next });
   }
   async function start() {
-    if (!drive || !chosen.length) return;
+    if (!drive || !chosen.length || loading || hydration?.error) return;
     setPending(true);
     setError("");
     try {
@@ -160,7 +209,7 @@ export function useEverything({
     game,
     release,
     rows,
-    available: !!system?.paired && system.bundleProtocol === 1 && hasExtras(rows),
+    available: !!system?.paired && system.bundleProtocol === 1 && (hasExtras(rows) || addonAnchors.length > 0),
     ticked,
     chosen,
     toggle,
@@ -168,8 +217,11 @@ export function useEverything({
     free: space.free,
     enough: space.enough,
     drive,
-    offer: `${offerText(rows)} · ${bytes(offered.reduce((n, r) => n + r.release.sizeBytes, 0))}`,
-    canStart: !!drive && chosen.length > 0 && space.enough && !pending && !bundleRunning(catalog.bundle),
+    offer: addonAnchors.length && !hydration
+      ? t("{count} DLC", { count: addonAnchors.length })
+      : `${offerText(rows)} · ${bytes(offered.reduce((n, r) => n + r.release.sizeBytes, 0))}`,
+    canStart: !!drive && chosen.length > 0 && space.enough && !pending && !loading &&
+      !hydration?.error && !bundleRunning(catalog.bundle),
     // Why Download all can't start, for the line above it.
     blocker: !drive
       ? t("Connect a writable drive to your PS5.")
@@ -178,8 +230,8 @@ export function useEverything({
         : !progress && bundleRunning(catalog.bundle)
           ? t("Wait for the current Download all to finish.")
           : "",
-    pending,
-    error: error || (progress && !running && progress.message ? t(progress.message) : ""),
+    pending: pending || loading,
+    error: error || hydration?.error || (progress && !running && progress.message ? t(progress.message) : ""),
     progress,
     running,
     items,

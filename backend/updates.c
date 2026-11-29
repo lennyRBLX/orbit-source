@@ -1,5 +1,5 @@
 /* Official release notifications and explicit service restart controls. */
-#include "ca.h"
+#include "trust_store.h"
 #include "orbit.h"
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -103,9 +103,8 @@ static int fetch(const char *url, Buffer *buffer, char *error, size_t cap) {
     CURL *curl = curl_easy_init();
     if (!curl)
         return -1;
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, test_url(url) ? "http" : "https");

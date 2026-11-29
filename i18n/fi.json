@@ -1,4 +1,10 @@
 {
+  "Browse pages": "Luettelon sivut",
+  "Page {page} of {count}": "Sivu {page}/{count}",
+  "Current game version {version}": "Pelin nykyinen versio {version}",
+  "Download version": "Ladattava versio",
+  "Fetch PSPKG": "Hae PSPKG-linkit",
+  "Refresh PSPKG links": "Päivitä PSPKG-linkit",
   "(version unknown)": "(versio tuntematon)",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. Valitse ”Lataa silti”. Valitsemasi peli ja asema säilyvät.",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. Valitse ”Avaa {provider} PS5:llä”. Valitsemasi peli ja asema säilyvät.",

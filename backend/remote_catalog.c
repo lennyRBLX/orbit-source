@@ -1,7 +1,7 @@
 #include "remote_sources.h"
 #include "image_format.h"
 #include "provider_network.h"
-#include "padrino.h"
+#include "catalog_archive.h"
 #include "pspkg.h"
 
 #include <ctype.h>
@@ -11,7 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <zlib.h>
 
 #define REMOTE_PACKAGE_LIMIT 2048
 #define REMOTE_MIRROR_RESERVE 2048
@@ -49,10 +48,6 @@ static const char *compression(const char *suffix) {
     if (!strcasecmp(suffix, ".rar")) return "rar";
     return "";
 }
-
-static cJSON *padrino_snapshot;
-static const cJSON **padrino_titles;
-static size_t padrino_title_count;
 
 static const char *pspkg_platform(const char *source_id) {
     if (!strcmp(source_id, PSPKG_PS5_SOURCE)) return "PS5";
@@ -126,10 +121,11 @@ void remote_pspkg_identify_choice(Release *r, const char *url, size_t index) {
 }
 
 static bool valid(const Release *r) {
-    if (!identifier(r->remote_catalog_id) || !identifier(r->title_id) || !r->title[0] ||
+    bool archived = !strcmp(r->remote_catalog_id, CATALOG_ARCHIVE_SOURCE);
+    if (!identifier(r->remote_catalog_id) || ((!archived || *r->title_id) && !identifier(r->title_id)) || !r->title[0] ||
         (!strcmp(r->platform, "ps4") && !strncmp(r->title_id, "PPSA", 4)) ||
         (!strcmp(r->platform, "ps5") && !strncmp(r->title_id, "CUSA", 4)) ||
-        (strcmp(r->platform, "ps4") && strcmp(r->platform, "ps5")) ||
+        ((!archived || *r->platform) && strcmp(r->platform, "ps4") && strcmp(r->platform, "ps5")) ||
         ((r->browser_url[0] || r->remote_page) && !remote_https_url(r->browser_url)) ||
         ((!r->remote_page || r->url[0]) && !remote_https_url(r->url))) return false;
     if (r->remote_choice[0] && (!r->remote_page || !pspkg_platform(r->remote_catalog_id) ||
@@ -205,7 +201,19 @@ int remote_release_parse(const cJSON *entry, Release *r) {
         !bytes(entry, "sizeEstimateBytes", &r->display_size) ||
         !valid(r)) return -1;
 #undef FIELD
-    identify(r);
+    if (!strcmp(r->remote_catalog_id, CATALOG_ARCHIVE_SOURCE)) {
+        if (!field(entry, "gameId", r->game_id, sizeof r->game_id) ||
+            !field(entry, "addonId", r->addon_id, sizeof r->addon_id) ||
+            !field(entry, "baseGameId", r->base_game_id, sizeof r->base_game_id) ||
+            !field(entry, "baseGameTitle", r->base_title, sizeof r->base_title) ||
+            !field(entry, "addonType", r->addon_type, sizeof r->addon_type) ||
+            !catalog_archive_identifier(r->game_id)) return -1;
+        if (r->addon_id[0]) {
+            if (strcmp(r->addon_id, r->game_id) || !catalog_archive_identifier(r->base_game_id) ||
+                !r->base_title[0] || !r->addon_type[0]) return -1;
+        } else if (r->base_game_id[0] || r->base_title[0] || r->addon_type[0]) return -1;
+        catalog_archive_release_id(r);
+    } else identify(r);
     return strcmp(r->id, json_text(entry, "id")) || strcmp(r->game_id, json_text(entry, "gameId")) ? -1 : 0;
 }
 
@@ -586,6 +594,58 @@ static bool normalize_url(const char *raw, char *url, size_t cap) {
     return ok;
 }
 
+/* Metadata changes can enrich a route without changing the queue identity. */
+void catalog_archive_release_id(Release *r) {
+    char identity[sizeof r->url + sizeof r->game_id + sizeof r->platform + 20];
+    const char *url = r->remote_page ? r->browser_url : r->url;
+    snprintf(identity, sizeof identity, "%s\n%s\n%s\n%s", *r->addon_id ? "addon" : "game",
+             r->game_id, r->platform, url);
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256((const unsigned char *)identity, strlen(identity), digest);
+    copy_text(r->id, sizeof r->id, "rs-pb-");
+    for (size_t i = 0; i < 8; i++) snprintf(r->id + 6 + 2 * i, 3, "%02x", digest[i]);
+}
+
+bool catalog_archive_route(Release *r, const char *url, const char *filename,
+                           const char *extension, uint64_t size, bool estimate) {
+    char route[sizeof r->url], path[sizeof r->filename], suffix[24] = {0};
+    if (!normalize_url(url, route, sizeof route) ||
+        !strcmp(remote_browser_provider(route), "pspkg") ||
+        !strcmp(route, "https://datanodes.to/download")) return false;
+    bool path_name = remote_url_filename(route, path, sizeof path);
+    Release direct = *r;
+    int path_format = path_name ? file_format(&direct, path, true, NULL) : -1;
+    if (path_format > 0) return false;
+    if (*extension) snprintf(suffix, sizeof suffix, ".%s", extension);
+    if (path_format == 0 && !hosted_page_hint(route)) {
+        *r = direct;
+        copy_text(r->url, sizeof r->url, route);
+        if (estimate) r->display_size = (int64_t)size;
+        else r->size = (int64_t)size;
+    } else {
+        if (strlen(route) >= sizeof r->browser_url) return false;
+        r->remote_page = true;
+        copy_text(r->browser_url, sizeof r->browser_url, route);
+        r->display_size = (int64_t)size;
+        if (filename_valid(filename)) {
+            int result = file_format(r, filename, true, *suffix ? suffix : NULL);
+            if (result > 0) return false;
+            copy_text(r->remote_filename, sizeof r->remote_filename, filename);
+            r->remote_image_suffix_added = false;
+            r->filename[0] = 0;
+        }
+        if (*extension && !strcmp(r->format, "Unknown")) {
+            const char *hint = remote_label_format(extension);
+            if (*hint) copy_text(r->format, sizeof r->format, hint);
+        }
+        if (*suffix && !r->compression[0]) copy_text(r->compression, sizeof r->compression, compression(suffix));
+        if (r->compression[0]) copy_text(r->remote_compression_hint, sizeof r->remote_compression_hint, r->compression);
+    }
+    if (!valid(r)) return false;
+    catalog_archive_release_id(r);
+    return true;
+}
+
 bool remote_pspkg_provider_page(const char *url, char *out, size_t cap) {
     if (!normalize_url(url, out, cap)) return false;
     const char *provider = remote_browser_provider(out);
@@ -841,126 +901,7 @@ static int compare_releases(const void *a, const void *b) {
     return strcmp(((const Release *)a)->id, ((const Release *)b)->id);
 }
 
-void padrino_catalog_clear(void) {
-    free(padrino_titles);
-    cJSON_Delete(padrino_snapshot);
-    padrino_titles = NULL;
-    padrino_snapshot = NULL;
-    padrino_title_count = 0;
-}
-
-const cJSON *padrino_packages(void) {
-    return cJSON_GetObjectItemCaseSensitive(padrino_snapshot, "packages");
-}
-
-/* Preserve curated artwork and use a different Padrino image for a missing backup. */
-const char *padrino_artwork(const cJSON *entry, const cJSON *game, const char *field) {
-    const char *current = json_text(entry, field);
-    if (*current || !game) return current;
-    const char *primary = !strcmp(field, "coverFallback") ? "cover" :
-                          !strcmp(field, "heroFallback") ? "hero" : NULL;
-    if (primary && *json_text(entry, primary)) {
-        const char *alternative = json_text(game, primary);
-        if (*alternative && strcmp(alternative, json_text(entry, primary))) return alternative;
-    }
-    return json_text(game, field);
-}
-
-static int compare_release_day(const void *key, const void *row) {
-    return strcmp(key, ((const struct ReleaseDay *)row)->id);
-}
-
-bool catalog_apply_release_day(cJSON *entry, const char *title_id) {
-    const struct ReleaseDay *day = bsearch(title_id, release_days, sizeof release_days / sizeof *release_days,
-                                           sizeof *release_days, compare_release_day);
-    if (!day) return true; /* Keep the release date supplied by Orbit. */
-    cJSON_DeleteItemFromObjectCaseSensitive(entry, "releaseDate");
-    return cJSON_AddStringToObject(entry, "releaseDate", day->day) &&
-           cJSON_AddStringToObject(entry, "releaseDateSource", day->atlas ? "atlas" : "padrino");
-}
-
-const cJSON *padrino_game(const char *title_id) {
-    size_t first = 0, end = padrino_title_count;
-    while (first < end) {
-        size_t mid = first + (end - first) / 2;
-        const cJSON *game = padrino_titles[mid];
-        int order = strcmp(json_text(game, "titleId"), title_id);
-        if (!order) return game;
-        if (order < 0) first = mid + 1;
-        else end = mid;
-    }
-    return NULL;
-}
-
 typedef struct { size_t package; const cJSON *link; } OptionOrigin;
-static void identify_mirrors(Release *releases, const OptionOrigin *origin, size_t count);
-
-int padrino_catalog_load(Release **releases, size_t *count, time_t *snapshot_at) {
-    *releases = NULL;
-    *count = 0;
-    unsigned long length = PADRINO_JSON_SIZE;
-    unsigned char *body = malloc(length + 1);
-    if (!body) return -1;
-    if (uncompress(body, &length, padrino_data, sizeof padrino_data) != Z_OK || length != PADRINO_JSON_SIZE) {
-        free(body);
-        return -1;
-    }
-    body[length] = 0;
-    cJSON *snapshot = cJSON_ParseWithLengthOpts((char *)body, length + 1, NULL, true);
-    free(body);
-    cJSON *games = cJSON_GetObjectItemCaseSensitive(snapshot, "packages"), *game;
-    int size = cJSON_GetArraySize(games);
-    const cJSON **titles = NULL;
-    Release *rows = NULL;
-    OptionOrigin *origins = NULL;
-    if (json_int(snapshot, "schemaVersion") != 1 || !cJSON_IsArray(games) || size < 1 || size > PADRINO_OPTION_LIMIT)
-        goto fail;
-    size_t options = 0, used = 0, title_count = 0;
-    const char *previous = "";
-    cJSON_ArrayForEach(game, games) {
-        const cJSON *links = cJSON_GetObjectItemCaseSensitive(game, "downloadLinks");
-        const char *id = json_text(game, "titleId");
-        if (!cJSON_IsArray(links) || strcmp(previous, id) >= 0) goto fail;
-        previous = id;
-        options += (size_t)cJSON_GetArraySize(links);
-        if (options > PADRINO_OPTION_LIMIT) goto fail;
-    }
-    if (!options) goto fail;
-    titles = malloc((size_t)size * sizeof *titles);
-    rows = calloc(options, sizeof *rows);
-    origins = calloc(options, sizeof *origins);
-    if (!titles || !rows || !origins) goto fail;
-    cJSON_ArrayForEach(game, games) {
-        cJSON *links = cJSON_GetObjectItemCaseSensitive(game, "downloadLinks"), *link;
-        size_t before = used;
-        cJSON_ArrayForEach(link, links) {
-            if (map_link(game, link, PADRINO_SOURCE, &rows[used])) continue;
-            origins[used++] = (OptionOrigin){title_count, link};
-        }
-        if (before < used) titles[title_count++] = game;
-    }
-    if (!used) goto fail;
-    identify_mirrors(rows, origins, used);
-    free(origins);
-    qsort(rows, used, sizeof *rows, compare_releases);
-    for (size_t i = 0; i < used; i++) {
-        if (*count && !strcmp(rows[*count - 1].id, rows[i].id)) continue;
-        if (*count != i) rows[*count] = rows[i];
-        (*count)++;
-    }
-    padrino_snapshot = snapshot;
-    padrino_titles = titles;
-    padrino_title_count = title_count;
-    *releases = rows;
-    *snapshot_at = PADRINO_SNAPSHOT_AT;
-    return 0;
-fail:
-    cJSON_Delete(snapshot);
-    free(origins);
-    free(titles);
-    free(rows);
-    return -1;
-}
 
 static void mirror_hash(Release *r, const char *identity) {
     unsigned char hash[SHA256_DIGEST_LENGTH];

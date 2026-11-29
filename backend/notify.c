@@ -1,7 +1,7 @@
 /* Console notifications, and the events the owner chose to hear about: downloads and
  * installations that finish or fail, and Orbit updates. They follow the PS5's system
  * language; their translations come from i18n/ through build/generated/messages.h
- * (tools/embed-messages.py reads the MESSAGE() texts). */
+ * (cargo xtask embed messages reads the MESSAGE() texts). */
 #include "orbit.h"
 #include "messages.h"
 #include "ntfy.h"

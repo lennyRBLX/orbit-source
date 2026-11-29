@@ -1,7 +1,7 @@
 /* Source-specific, bounded preflight for the user's Prefer PS5 setting. */
 #include "zero_probe.h"
 #include "archive_account.h"
-#include "ca.h"
+#include "trust_store.h"
 #include "provider_network.h"
 #include <curl/curl.h>
 #include <inttypes.h>
@@ -53,10 +53,9 @@ static bool test_source(const Release *r) {
     CURL *c = curl_easy_init();
     if (!c)
         return false;
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
     Probe probe = {.total = r->size};
     curl_easy_setopt(c, CURLOPT_URL, r->url);
-    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
 #ifdef ORBIT_TEST
@@ -134,7 +133,7 @@ void zero_probe_stop(void) {
 int zero_probe_request(const char *id, char *error, size_t cap) {
     Release r;
     pthread_mutex_lock(&orbit.mutex);
-    const Release *found = release_find(id);
+    const Release *found = release_find_into_locked(id, &r);
     bool enabled = found && source_enabled_locked(found);
     if (found)
         r = *found;

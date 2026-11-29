@@ -17,6 +17,7 @@
 #define ORBIT_DEFAULT_DOWNLOADS 1
 #define ORBIT_MAX_STORAGE 17
 #define ORBIT_MAX_RELEASES 8192
+#define ORBIT_GAME_ID_CAP 96
 #define ORBIT_THREAD_STACK (1024 * 1024)
 /* Connections per download: the setting's range (1–64), and its default. */
 #define ORBIT_MAX_RANGES 64
@@ -25,8 +26,8 @@
 #define ORBIT_DIRECT_SOURCE "direct-url"
 typedef struct {
     char id[24], title[128], title_id[16], format[12], filename[160], url[2048], sha256[65];
-    char source[16], game_id[64], platform[8];
-    char addon_id[64], base_game_id[64], base_title[128], addon_type[24], content_id[64];
+    char source[16], game_id[ORBIT_GAME_ID_CAP], platform[8];
+    char addon_id[ORBIT_GAME_ID_CAP], base_game_id[ORBIT_GAME_ID_CAP], base_title[128], addon_type[24], content_id[64];
     char requirements[2048]; /* JSON snapshot of the selected DLC edition's requirements. */
     char browser_url[256];
     char remote_catalog_id[25]; /* Empty for built-in download providers. */
@@ -151,7 +152,7 @@ typedef struct {
     unsigned catalog_revision;
     Job jobs[ORBIT_MAX_JOBS];
     size_t job_count;
-    char favorites[ORBIT_MAX_RELEASES][64];
+    char favorites[ORBIT_MAX_RELEASES][ORBIT_GAME_ID_CAP];
     size_t favorite_count;
     cJSON *saved_filters; /* Browse's named filters (saved_filters.c); NULL for none */
     char state_dir[512], desktop_storage[512], pair_code[7], tokens[16][65];
@@ -216,6 +217,8 @@ StateSnapshot *state_snapshot_locked(void);
 int state_snapshot_save(StateSnapshot *snapshot);
 int state_load(void);
 Release *release_find(const char *id);
+/* Archive rows project into caller-owned storage. Other rows stay mutex-bound. */
+Release *release_find_into_locked(const char *id, Release *out);
 int release_parse(const cJSON *entry, Release *release, bool diagnostic);
 int release_context_parse(const cJSON *x, Release *r);
 cJSON *release_context_json(const Release *r);
@@ -246,7 +249,6 @@ void browser_stop(void);
 cJSON *browser_status(void);
 cJSON *browser_diagnostics_locked(void);
 int browser_action(const cJSON *input, char *error, size_t cap);
-int browser_pspkg_pages(const cJSON *input, char *error, size_t cap);
 /* Under orbit.mutex. 1 = started, 0 = browser busy, -1 = cannot start. */
 int browser_start_queued_locked(Job *job, char *error, size_t cap);
 void browser_job_changed_locked(const char *id);
@@ -396,12 +398,15 @@ void notify_update(const char *version);
 const char *notify_ntfy_test(void); /* the test notification's text, in the console's language */
 void notify_restart_failed(void);
 void notify_shutdown(bool failed);
+int game_version_get(const char *game_id, const char *platform, const char *release_id,
+                     const char *request_id, char title_id[16], char version[32]);
 int art_start(void);
 void art_stop(void);
-int art_get_urls(const char *source, const char *fallback, const char *kind, unsigned char **data,
-                 size_t *size, char *mime, size_t mime_cap);
-int art_get(const char *game_id, const char *kind, bool catalogue_only, unsigned char **data, size_t *size, char *mime,
-            size_t mime_cap);
+void art_response_free(void *data);
+int art_get_urls(const char *source, const char *fallback, const char *kind, const char *request_id,
+                 unsigned char **data, size_t *size, char *mime, size_t mime_cap);
+int art_get(const char *game_id, const char *kind, bool catalogue_only, const char *request_id,
+            unsigned char **data, size_t *size, char *mime, size_t mime_cap);
 /* Bounded, session-only diagnostics. Call event while holding orbit.mutex. */
 void diagnostics_event_locked(const char *phase, const Job *job, long http_status, int curl_code);
 void diagnostics_begin(void);

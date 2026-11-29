@@ -4,7 +4,7 @@
 #include "browser_match.h"
 #include "provider_network.h"
 #include "remote_sources.h"
-#include "ca.h"
+#include "trust_store.h"
 #include <ctype.h>
 #include <openssl/crypto.h>
 #include <stdio.h>
@@ -234,9 +234,8 @@ static int progress(void *context, curl_off_t a, curl_off_t b, curl_off_t c, cur
 static bool request(CURL *curl, const char *path, Page *page) {
     const char *base = origin(); char url[2048];
     if (!base || snprintf(url, sizeof url, "%s%s", base, path) >= (int)sizeof url) return false;
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca);
+    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &orbit_ca_blob);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);

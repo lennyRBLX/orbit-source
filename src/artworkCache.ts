@@ -1,22 +1,9 @@
-import { fetchArtwork } from "./api";
+import { fetchArtwork, freshRequestId } from "./api";
 import { isGameArtwork, isLibraryIcon } from "./artworkRoute";
 
 export type ArtKind = "cover" | "hero" | "thumbnail";
-type Entry = { refs: number; bytes: number; url?: string; controller: AbortController; ready: Promise<string> };
+type Entry = { refs: number; url?: string; controller: AbortController; ready: Promise<string> };
 const entries = new Map<string, Entry>();
-const unused = new Map<string, Entry>();
-let cachedBytes = 0;
-const memoryLimit = 32 * 1024 * 1024;
-function trim() {
-  if (cachedBytes <= memoryLimit && entries.size <= 128) return;
-  for (const [key, entry] of unused) {
-    unused.delete(key);
-    entries.delete(key);
-    cachedBytes -= entry.bytes;
-    URL.revokeObjectURL(entry.url!);
-    if (cachedBytes <= memoryLimit && entries.size <= 128) break;
-  }
-}
 // Waits longer each time Orbit is still fetching a picture: 0.6 s, then up to 5 s.
 function wait(signal: AbortSignal, attempt: number) {
   return new Promise<void>((resolve, reject) => {
@@ -56,9 +43,10 @@ export function acquireArtwork(src: string, fallback: string | null | undefined,
   let entry = entries.get(key);
   if (!entry) {
     const controller = new AbortController();
-    entry = { refs: 0, bytes: 0, controller, ready: Promise.resolve("") };
+    entry = { refs: 0, controller, ready: Promise.resolve("") };
     const current = entry;
     entries.set(key, current);
+    const url = `${key}${key.includes("?") ? "&" : "?"}request=${freshRequestId()}`;
     const timeout = setTimeout(() => controller.abort(), 60000);
     current.ready = (async () => {
       // Backend fetches continue independently of a particular tile. Poll only
@@ -68,7 +56,7 @@ export function acquireArtwork(src: string, fallback: string | null | undefined,
         if (queued) await queued;
         let blob: Blob | null = null;
         try {
-          const response = await fetchArtwork(key, controller.signal);
+          const response = await fetchArtwork(url, controller.signal);
           if ([202, 401, 503].includes(response.status)) await response.arrayBuffer();
           else if (!response.ok || !/^image\/(png|jpeg|webp|gif|avif)$/.test(response.headers.get("Content-Type") || ""))
             throw new Error("Artwork unavailable");
@@ -76,13 +64,12 @@ export function acquireArtwork(src: string, fallback: string | null | undefined,
         } finally { freeSlot(); }
         if (!blob) { await wait(controller.signal, attempt); continue; }
         if (controller.signal.aborted) throw new Error("Artwork cancelled");
-        current.bytes = blob.size; current.url = URL.createObjectURL(blob);
-        cachedBytes += current.bytes;
-        trim(); return current.url;
+        current.url = URL.createObjectURL(blob);
+        return current.url;
       }
       throw new Error("Artwork unavailable");
     })().catch(error => { if (entries.get(key) === current) entries.delete(key); throw error; }).finally(() => clearTimeout(timeout));
-  } else { unused.delete(key); }
+  }
   entry.refs++;
   let released = false;
   return {
@@ -91,12 +78,9 @@ export function acquireArtwork(src: string, fallback: string | null | undefined,
       if (released) return;
       released = true; entry.refs--;
       if (entry.refs) return;
-      if (entry.url) unused.set(key, entry);
-      else {
-        entry.controller.abort();
-        if (entries.get(key) === entry) entries.delete(key);
-      }
-      trim();
+      if (entry.url) URL.revokeObjectURL(entry.url);
+      else entry.controller.abort();
+      if (entries.get(key) === entry) entries.delete(key);
     },
   };
 }

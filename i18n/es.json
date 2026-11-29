@@ -1,4 +1,10 @@
 {
+  "Browse pages": "Páginas del catálogo",
+  "Page {page} of {count}": "Página {page} de {count}",
+  "Current game version {version}": "Versión actual del juego {version}",
+  "Download version": "Versión de la descarga",
+  "Fetch PSPKG": "Obtener enlaces de PSPKG",
+  "Refresh PSPKG links": "Actualizar enlaces de PSPKG",
   "(version unknown)": "(versión desconocida)",
   "1. Select Download anyway. Your selected game and drive are kept.": "1. Selecciona Descargar de todos modos. Se conservarán el juego y la unidad elegidos.",
   "1. Select Open {provider} on PS5. Your selected game and drive are kept.": "1. Selecciona Abrir {provider} en PS5. Se conservarán el juego y la unidad elegidos.",

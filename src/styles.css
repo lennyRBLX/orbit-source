@@ -3392,3 +3392,34 @@ html.pointer .debrid-settings input:focus {
 .game-insights dl { display:flex; flex-wrap:wrap; gap:1rem 2rem; margin:.7rem 0; }
 .game-insights dt,.game-insights small { color:var(--text-3,#aaa); font-size:.8rem; }
 .game-insights dd { margin:.35rem 0; }
+
+.browse-pagination {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  margin-block: 0.75rem;
+  font-size: 0.85rem;
+}
+.browse-pagination span {
+  min-width: 7rem;
+  text-align: center;
+}
+.browse-pagination button {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  padding: 0.4rem 0.85rem;
+}
+.browse-pagination button:disabled {
+  opacity: 0.42;
+}
+.pn-browse-bar .browse-pagination {
+  order: 4;
+  margin-block: 0;
+}
+.cn-browse .browse-pagination {
+  margin-block: 0;
+}
+.xb-browse > .browse-pagination {
+  margin-inline: var(--gutter);
+}

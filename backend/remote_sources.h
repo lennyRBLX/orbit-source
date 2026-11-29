@@ -12,22 +12,11 @@
 #include "pspkg.h"
 #include <curl/curl.h>
 
-/* Startup loads the built-in catalogues and their cache before reading the queue. */
-int remote_sources_load(void);
-#ifdef ORBIT_TEST
-cJSON *remote_pspkg_preview(const char *source_id, const char *url,
-                            size_t game_limit);
-#endif
-#ifdef ORBIT_REMOTE_TEST_CLOCK
-cJSON *remote_sources_test_status_locked(void);
-void remote_sources_test_refresh_locked(void);
-#endif
 cJSON *remote_pspkg_links(const char *html, const char *page);
 cJSON *remote_pspkg_session_links(const char *html, const char *page, const char *heading);
 void remote_pspkg_identify_choice(Release *release, const char *url, size_t index);
 int remote_sources_start(void);
 void remote_sources_stop(void);
-void remote_sources_tick(void);
 bool remote_source_enabled_locked(const Release *release);
 cJSON *remote_sources_diagnostics_locked(void);
 unsigned long remote_sources_generation_locked(void);
@@ -92,6 +81,7 @@ typedef enum {
 const char *remote_metadata_status(RemoteMetadataStatus status);
 const char *remote_patch_artwork_term(const Release *release);
 bool remote_patch_icon(const char *term, bool ps5, char *out, size_t cap);
+bool remote_patch_latest_version(const char *id, bool ps5, char out[32]);
 void remote_pspkg_patch_metadata(PspkgLink *links, size_t count, bool ps5, atomic_bool *cancel);
 cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status, atomic_bool *cancel,
                                  cJSON **public_links);
@@ -104,7 +94,6 @@ typedef struct {
     bool attempted, archive_requires_login;
     int64_t candidates[12];
     char effective_host[254];
-    char pspkg_title_ids[12][10];
     char filename[160];
     char format[24], compression[16];
     int64_t size;
@@ -118,26 +107,15 @@ bool remote_pspkg_external_page(const char *url);
 const char *remote_pspkg_verified_provider(const char *page, const PspkgLink *link, CURL *cookies, int user,
                                            atomic_bool *cancel, char *out, size_t cap);
 bool remote_pspkg_provider_metadata(const char *url, atomic_bool *cancel, RemoteFileMetadata *metadata);
-bool remote_download_metadata(const Release *release, RemoteFileMetadata *metadata, cJSON **links);
+bool remote_download_metadata(const Release *release, RemoteFileMetadata *metadata);
 cJSON *remote_metadata_json_locked(const char *ids);
 int remote_release_parse(const cJSON *entry, Release *release);
 int remote_catalog_parse(const char *body, size_t length, const char *source_id,
                          Release **releases, size_t *count, size_t *skipped);
 int remote_catalog_title(const char *body, size_t length, const char *source_id, const char *title_id,
                          Release **releases, size_t *count);
-const cJSON *remote_library_pspkg_links_locked(const Release *listing, const Release *game, bool request);
-bool remote_library_pspkg_build(const Release *listing, const cJSON *link, size_t index, Release *out);
-const Release *remote_library_options_locked(const char *title_id, size_t *count);
-unsigned long remote_library_generation_locked(void);
+bool remote_pspkg_discovery_locked(const char *game, const char *listing, Release *out);
 cJSON *remote_title_options_locked(const Release *selected);
-Release *remote_title_find_locked(const char *id);
 cJSON *remote_catalog_diagnostics_locked(const cJSON *entry, const char *source_id);
-cJSON *remote_source_package_diagnostics_locked(const char *source, const char *package);
-int padrino_catalog_load(Release **releases, size_t *count, time_t *snapshot_at);
-const cJSON *padrino_game(const char *title_id);
-bool catalog_apply_release_day(cJSON *entry, const char *title_id);
-const cJSON *padrino_packages(void);
-const char *padrino_artwork(const cJSON *entry, const cJSON *game, const char *field);
-void padrino_catalog_clear(void);
 
 #endif
