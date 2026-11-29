@@ -24,7 +24,7 @@
 #define CACHE_PATH "/webdl/checkcached?"
 #define WEB_LIST_PATH "/webdl/mylist?"
 #define QUEUE_PATH "/queued/getqueued?"
-#define PAGE_SIZE 64
+#define TORBOX_PAGE_SIZE 64
 #define TORBOX_SMALL_FILE "TorBox reported a file under 0.5 GB."
 /* How long TorBox gets to list a download whose create answer was lost before Orbit
  * decides the request never arrived and sends it again. */
@@ -641,7 +641,7 @@ static cJSON *list_page(const char *key, bool queued, size_t offset, bool fresh,
     char path[160];
     snprintf(path, sizeof path, "%s&limit=%u&offset=%zu%s",
              queued ? QUEUE_PATH "type=webdl" : WEB_LIST_PATH "files=false",
-             (unsigned)PAGE_SIZE, offset, fresh ? "&bypass_cache=true" : "");
+             (unsigned)TORBOX_PAGE_SIZE, offset, fresh ? "&bypass_cache=true" : "");
     cJSON *reply = call(key, path, NULL, true, job, retry, err, cap, outcome);
     if (!reply) return NULL;
     cJSON *items = cJSON_DetachItemFromObjectCaseSensitive(reply, "data");
@@ -715,7 +715,7 @@ static int64_t account_web_size(const Release *r, const char *key, unsigned revi
         }
         int count = cJSON_GetArraySize(items);
         if (items != web_metadata.reply) cJSON_Delete(items);
-        if (size || *retry || count < PAGE_SIZE) break;
+        if (size || *retry || count < TORBOX_PAGE_SIZE) break;
         offset += (size_t)count;
         items = list_page(key, false, offset, false, NULL, retry, error, sizeof error, NULL);
     }
@@ -859,7 +859,7 @@ static bool lookup_download(const char *key, Job *job, const char *url, time_t *
         }
         cJSON_Delete(items);
         if (*found && item_ready(*found) && !item_failed(*found)) return true;
-        if (count < PAGE_SIZE) return true;
+        if (count < TORBOX_PAGE_SIZE) return true;
         offset += (size_t)count;
     }
 }
@@ -880,7 +880,7 @@ static bool lookup_queue(const char *key, Job *job, const char *url, time_t *ret
             if (!strcasecmp(json_text(entry, "hash"), hash)) { *queued = true; break; }
         }
         cJSON_Delete(items);
-        if (*queued || count < PAGE_SIZE) return true;
+        if (*queued || count < TORBOX_PAGE_SIZE) return true;
         offset += (size_t)count;
     }
 }
