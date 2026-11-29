@@ -4594,6 +4594,10 @@ html.pointer .pn-back:hover {
   grid-auto-rows: var(--pn-unit);
   grid-auto-columns: unset;
 }
+.pn-game-download.with-pspkg .pn-tiles {
+  grid-template-columns: repeat(6, var(--pn-unit));
+}
+
 /* A kicker on a tile with an icon sits under the icon. */
 .pn-tile-glyph + .pn-tile-kicker,
 .pn-tile-glyph ~ .pn-tile-kicker {

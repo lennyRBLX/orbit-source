@@ -17,6 +17,17 @@ int main(int argc, char **argv) {
     assert(!pspkg_page_redirect(page, "https://example.com/ar/ps5/download-grand-theft-auto-vi-14552.html"));
     const char *route = "https://pspkg.com/ps5/download.php?game_id=14552&edition_id=29336&link_id=85873";
     assert(pspkg_link_matches(route, page, platform, game_id, "29336"));
+    char browser_route[256], form[160];
+    unsigned wait_ms;
+    snprintf(browser_route, sizeof browser_route, "%s&browser_type=other", route);
+    assert(pspkg_link_matches(browser_route, page, platform, game_id, "29336"));
+    strcat(browser_route, "&game_id=42");
+    assert(!pspkg_link_matches(browser_route, page, platform, game_id, "29336"));
+    assert(pspkg_resolve_form("let\nCSRF_TOKEN = 'fresh_12-3'; var TOTAL = 2;", form, sizeof form, &wait_ms));
+    assert(!strcmp(form, "csrf=fresh_12-3&dl_action=resolve") && wait_ms == 3500);
+    assert(pspkg_resolve_form("const CSRF_TOKEN=\"abc\"", form, sizeof form, &wait_ms) && wait_ms == 6500);
+    assert(pspkg_resolve_form("var CSRF_TOKEN='abc';var TOTAL=300;", form, sizeof form, &wait_ms) && wait_ms == 30000);
+    assert(!pspkg_resolve_form("var CSRF_TOKEN='a&b';", form, sizeof form, &wait_ms));
     assert(!pspkg_link_matches(route, page, platform, "14553", "29336"));
     assert(!pspkg_link_matches(route, page, platform, game_id, "29337"));
     assert(!pspkg_download_page("https://pspkg.com/ps5-arabic/grand-theft-auto-vi-14552.html", page, sizeof page));

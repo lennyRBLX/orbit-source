@@ -1,4 +1,5 @@
 #include "library_verify.h"
+#include "files.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -39,6 +40,15 @@ static int open_parent(const char *path, char name[256]) {
     }
     return -1;
 }
+int library_remove_copy(const char *path, const struct stat *expected, char *error, size_t cap) {
+    char name[256];
+    int parent = open_parent(path, name);
+    if (parent < 0) { copy_text(error, cap, "This game's source changed. Select it again."); return -1; }
+    int rc = files_remove_game_at(parent, name, expected, error, cap);
+    close(parent);
+    return rc;
+}
+
 int library_source_identity(const char *path, struct stat *identity) {
     char name[256]; int parent = open_parent(path, name);
     if (parent < 0) return -1;

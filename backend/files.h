@@ -3,6 +3,9 @@
 #include "orbit.h"
 /* Files: browse and change what is on Orbit's drives (docs/api.md#files). */
 void files_stop(void);
+struct stat;
+bool files_game_source_allowed(const char *path);
+int files_remove_game_at(int parent, const char *name, const struct stat *expected, char *error, size_t cap);
 cJSON *files_download_plan(const Job *job, int *code, char *error, size_t cap);
 int files_delete_download(const Job *job, char *error, size_t cap);
 /* Free up space: the size of a completed download's archive kept after unpacking (-1:

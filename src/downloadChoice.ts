@@ -1,4 +1,4 @@
-import { formatLabel, formatVersion, releaseVersion, torboxSizeAllowed, type PspkgChoice, type Release } from "./types";
+import { formatLabel, formatVersion, releaseVersion, torboxSizeAllowed, type Game, type PspkgChoice, type PspkgContentKind, type Release } from "./types";
 import { filtersOptions, releaseFormat, releaseHasTorboxHost, releaseMatches, type BrowseFilters } from "./browse";
 
 const KEY = "orbit.download-choice.v1";
@@ -64,6 +64,40 @@ export function downloadArchiveLabel({ filename }: { filename?: string }) {
 
 export function downloadFormatLabel(link: Pick<Release, "filename" | "format" | "compression">) {
   return downloadArchiveLabel(link) ?? formatLabel(link);
+}
+
+export function pspkgDownloadOptions(game: Game, listingId: string, links: readonly PspkgChoice[]): Release[] {
+  return links.flatMap((link) => {
+    if (!link.optionId || (link.reason && link.reason !== "verify-required")) return [];
+    if (link.externalUrl && !/^https:\/\//i.test(link.externalUrl)) return [];
+    const extension = filenameExtension(link.filename);
+    const compression = archiveCompression(extension) ?? archiveCompression("." + link.compression.toLowerCase());
+    const format = link.format || (compression ? "Game folder" : extension === ".pkg" ? "PKG" :
+      extension === ".ffpkg" ? "FFPKG" : "Unknown");
+    return [{
+      id: link.optionId, pspkgListingId: listingId, gameId: game.id, title: game.title, platform: game.platform,
+      pspkgContentKind: link.contentKind ?? "unknown", pspkgGroup: link.group, pspkgLabel: link.label,
+      pspkgExternalUrl: link.externalUrl,
+      genre: game.genre, tagline: game.tagline, description: game.description, releaseDate: game.releaseDate,
+      cover: game.cover, hero: game.hero, artworkLayout: game.artworkLayout, publisher: game.publisher,
+      titleId: link.titleId, region: link.region || null, version: link.version || null, edition: link.edition || link.label,
+      sourceId: "remote", provider: link.providerHost || link.label, consoleVerified: false,
+      filename: link.filename || "", format, compression, hasArchivePassword: link.hasArchivePassword,
+      sizeBytes: link.sizeExact ? link.sizeBytes || 0 : 0, sizeEstimateBytes: link.sizeBytes,
+      torboxHosts: link.torboxAvailable && link.providerHost ? [link.providerHost] : [],
+      torboxCached: link.torboxCached, torboxSizeBytes: link.torboxSizeBytes,
+      browserAvailable: true, directAvailable: false,
+      notes: [link.label, link.group, link.edition].filter(Boolean).join(" · "),
+    }];
+  });
+}
+
+// Partition after sorting so mirrors keep their normal ranking within each section.
+export function downloadSections(sorted: Release[]) {
+  const kinds: PspkgContentKind[] = ["game", "addon", "unknown"];
+  return kinds.map(kind => ({
+    kind, options: sorted.filter(r => (r.pspkgContentKind ?? "game") === kind),
+  })).filter(section => section.options.length);
 }
 
 function formatRank(format: string) {

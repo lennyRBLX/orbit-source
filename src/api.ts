@@ -18,11 +18,16 @@ export function setToken(value: string) {
 }
 // Artwork uses the same pairing authority as every other API call. Keep tokens
 // in headers, never in image URLs or persistent artwork files.
-export function fetchArtwork(query: URLSearchParams, signal: AbortSignal) {
-  return fetch(`/api/v1/artwork?${query}`, {
+export function fetchArtwork(path: string, signal: AbortSignal) {
+  return fetch(path, {
     headers: token ? { Authorization: `Bearer ${token}` } : {}, signal,
   });
 }
+export function libraryAction<T>(action: string, fields: Record<string, unknown>, requestId: string) {
+  const versionAction = ["preview-version", "replace-version", "cancel-replacement"].includes(action);
+  return api<T>(versionAction ? "/library/versions" : "/library/actions", { ...fields, action, requestId });
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,

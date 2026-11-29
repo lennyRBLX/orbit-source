@@ -2,6 +2,7 @@ import { insightSorts, playStyles, playStyleLabels, scoreChoices, timeChoices } 
 import { addonTypes, addonCountLabel } from "./AddonInfo";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useOrbit } from "./useOrbit";
+import { groupBrowseGames } from "./catalog";
 import { useController } from "./controller";
 import { Backdrop, GameTile, Icon, Modal, StorageRows } from "./components";
 import { FreeSpaceHost } from "./FreeSpace";
@@ -11,8 +12,9 @@ import { Details } from "./Details";
 import { Downloads } from "./Downloads";
 import { Library } from "./Library";
 import { useLibrary } from "./useLibrary";
+import { LibraryIcons } from "./Artwork";
 import { StorageOverview } from "./LibraryActions";
-import { gameState, inLibrary } from "./collection";
+import { gameState, groupById, installedGameIds } from "./collection";
 import { Select } from "./Select";
 import { BrowserNotice } from "./BrowserNotice";
 import { UpdateNotice } from "./UpdateNotice";
@@ -29,7 +31,7 @@ import { PowerSetting } from "./PowerSetting";
 import { HistorySetting } from "./HistoryRemoval";
 import { Pairing } from "./Pairing";
 import type { Game, LibraryTarget } from "./types";
-import { browseGames, catalogueGenres, catalogueTags, choiceCounts, newOnOrbitPicks, newlyAddedGames, defaultFilters, downloadFormats, matchesDownloadFormat, CATALOG_STEP, DOWNLOAD_FORMATS, TAGS, TORBOX_SOURCE, type BrowseFilters, type CountedFilter } from "./browse";
+import { browseGames, searchGames, catalogueGenres, catalogueTags, choiceCounts, discoverRows, defaultFilters, downloadFormats, releaseFormat, CATALOG_STEP, DOWNLOAD_FORMATS, TAGS, TORBOX_SOURCE, type BrowseFilters, type CountedFilter } from "./browse";
 import { torboxSources, useDebrid } from "./Debrid";
 import { SavedFilters } from "./SavedFilters";
 import { useInfiniteList } from "./infiniteList";
@@ -47,6 +49,21 @@ import { InterfaceShell } from "./interfaces/Shell";
 import { SettingsPage, type SettingsSection } from "./interfaces/SettingsPage";
 import { readInterfacePrefs } from "./interfaces/choice";
 import { Glyph } from "./interfaces/Glyph";
+const emptyIds: ReadonlySet<string> = new Set();
+const defaultAddonFilters = { ...defaultFilters, sort: "added" };
+
+// Keep the sorted result set reusable while only the text in the search box changes.
+function useBrowseFilters(initial: BrowseFilters) {
+  const [criteria, setCriteria] = useState(initial);
+  const [query, setQuery] = useState("");
+  const filters = useMemo(() => query ? { ...criteria, query } : criteria, [criteria, query]);
+  function replace(next: BrowseFilters) {
+    setQuery(next.query);
+    setCriteria({ ...next, query: "" });
+  }
+  return { criteria, filters, setCriteria, setQuery, replace };
+}
+
 export default function App() {
   const orbit = useOrbit();
   const iface = useInterfacePrefs().prefs.name;
@@ -153,32 +170,59 @@ export default function App() {
     !!orbit.system?.paired,
     tab === "Library" || storageOpen || settingsPage === "storage",
   );
-  const collectionStates = useMemo(
-    () =>
-      new Map(
-        [...orbit.games,...orbit.addons].map((g) => [
-          g.id,
-          gameState(
-            g,
-            orbit.jobs,
-            library.stale ? [] : library.snapshot?.games || [],
-          ),
-        ]),
-      ),
-    [orbit.games, orbit.addons, orbit.jobs, library.snapshot?.games, library.stale],
-  );
-  const [gameFilters, setGameFilters] = useState<BrowseFilters>(defaultFilters);
-  const [addonFilters, setAddonFilters] = useState<BrowseFilters>({...defaultFilters, sort: "added"});
+  const browseCatalogue = useMemo(() => groupBrowseGames(orbit.games), [orbit.games]);
+  const inventory = library.snapshot?.status === "ready" ? library.snapshot.games : undefined;
+  const libraryIcons = useMemo(() => {
+    const icons = new Map<string, string>();
+    for (const game of inventory || []) if (game.icon) icons.set(game.titleId, game.icon);
+    return icons;
+  }, [inventory]);
+  const displayGames = tab === "Browse" ? browseCatalogue.games : orbit.games;
+  const allGames = useMemo(() => displayGames.concat(orbit.addons), [displayGames, orbit.addons]);
+  // Progress changes the job objects on each poll. Catalogue membership only
+  // depends on release IDs and the library inventory.
+  const libraryGames = library.stale ? undefined : library.snapshot?.games;
+  const showCollection = tab === "Browse" || tab === "Discover" || tab === "Add-ons";
+  const jobsByRelease = useMemo(() => groupById(showCollection ? orbit.jobs : [], j => j.releaseId), [showCollection, orbit.jobs]);
+  const jobReleaseKey = useMemo(() => JSON.stringify([...jobsByRelease.keys()]), [jobsByRelease]);
+  const libraryByTitle = useMemo(() => groupById(showCollection && libraryGames ? libraryGames : [], g => g.titleId), [showCollection, libraryGames]);
+  const collectionGames = useMemo(() => {
+    if (!showCollection) return [];
+    const jobReleases = new Set<string>(JSON.parse(jobReleaseKey));
+    if (!jobReleases.size && !libraryByTitle.size) return [];
+    return allGames.filter(game => game.releases.some(r => jobReleases.has(r.id) || libraryByTitle.has(r.titleId)));
+  }, [showCollection, allGames, jobReleaseKey, libraryByTitle]);
+  const collectionStates = useMemo(() => {
+    const states = new Map<string, ReturnType<typeof gameState>>();
+    for (const game of collectionGames) {
+      const state = gameState(game, jobsByRelease, libraryByTitle);
+      if (state) states.set(game.id, state);
+    }
+    return states;
+  }, [collectionGames, jobsByRelease, libraryByTitle]);
+  const gameFilters = useBrowseFilters(defaultFilters);
+  const addonFilters = useBrowseFilters(defaultAddonFilters);
   const addonsPage = tab === "Add-ons";
-  const filters = addonsPage ? addonFilters : gameFilters;
-  const setFilters = addonsPage ? setAddonFilters : setGameFilters;
-  const catalogueGames = addonsPage ? orbit.addons : orbit.games;
+  const { criteria, filters, setCriteria, setQuery, replace } = addonsPage ? addonFilters : gameFilters;
+  const catalogueGames = addonsPage ? orbit.addons : browseCatalogue.games;
   const gameTags = useMemo(() => catalogueTags(orbit.games), [orbit.games]);
-  const gameGenres = useMemo(() => catalogueGenres(orbit.games), [orbit.games]);
-  const sourceNames = useMemo(
-    () => new Map(catalogueGames.flatMap((g) => g.releases.map((r) => [r.sourceId, r.sourceId === "remote" ? t("Community catalogues") : r.provider] as const))),
-    [catalogueGames],
-  );
+  const gameGenres = useMemo(() => catalogueGenres(browseCatalogue.games), [browseCatalogue]);
+  const { sourceNames, formatValues, hasHomebrew } = useMemo(() => {
+    const sourceNames = new Map<string, string>();
+    const formats = new Set<string>();
+    const compressions = new Set<string>();
+    let hasHomebrew = false;
+    for (const game of catalogueGames) {
+      for (const release of game.releases) {
+        sourceNames.set(release.sourceId, release.sourceId === "remote" ? t("Community catalogues") : release.provider);
+        formats.add(releaseFormat(release));
+        if (release.compression) compressions.add(release.compression.toUpperCase());
+        if (release.homebrew) hasHomebrew = true;
+      }
+    }
+    const formatValues = Object.keys(DOWNLOAD_FORMATS).filter((format) => formats.has(format) || compressions.has(format.toUpperCase()));
+    return { sourceNames, formatValues, hasHomebrew };
+  }, [catalogueGames]);
   const savedCount = orbit.savedFilters.filter((s) => s.page === (addonsPage ? "addons" : "games")).length;
   const defaultSort = addonsPage ? "added" : "release";
   const catalogueCount = (count: number) => addonsPage ? addonCountLabel(count) : tn(count, "{count} game", "{count} games");
@@ -186,7 +230,8 @@ export default function App() {
   const [filtersOpen, setFiltersOpen] = useState(() => readInterfacePrefs().name !== "store");
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const query = filters.query;
-  const game = [...orbit.games, ...orbit.addons].find((entry) => entry.id === gameId);
+  const game = (tab === "Browse" && gameId ? browseCatalogue.byId.get(gameId) : undefined)
+    ?? (gameId ? allGames.find((entry) => entry.id === gameId) : undefined);
   const detailsOpen = !!game;
   useLayoutEffect(() => {
     // Details have denser controls than the storefront. Keep their scale local
@@ -202,22 +247,30 @@ export default function App() {
     latest: { left: 0, focusId: "", height: 0 },
     added: { left: 0, focusId: "", height: 0 },
   });
-  const favorites = useMemo(() => new Set(orbit.favorites), [orbit.favorites]);
-  function filter<K extends keyof BrowseFilters>(
+  const favorites = useMemo(() => new Set(orbit.favorites.map((id) =>
+    tab === "Browse" ? browseCatalogue.byId.get(id)?.id ?? id : id)), [orbit.favorites, tab, browseCatalogue]);
+  async function setFavorite(id: string, value: boolean) {
+    if (tab === "Browse" && !value) {
+      for (const saved of orbit.favorites) {
+        if ((browseCatalogue.byId.get(saved)?.id ?? saved) === id) await orbit.favorite(saved, false);
+      }
+    } else await orbit.favorite(id, value);
+  }
+  function filter<K extends Exclude<keyof BrowseFilters, "query">>(
     key: K,
     value: BrowseFilters[K],
   ) {
-    setFilters((current) => ({ ...current, [key]: value }));
+    setCriteria((current) => ({ ...current, [key]: value }));
   }
   // A multiple-choice filter: the option ticked or unticked; "" (All …) clears it.
   function toggle(key: "source" | "format" | "tags" | "genres", value: string) {
-    setFilters((current) => ({
+    setCriteria((current) => ({
       ...current,
       [key]: !value ? [] : current[key].includes(value) ? current[key].filter((v) => v !== value) : [...current[key], value],
     }));
   }
   function resetFilters() {
-    setFilters({...defaultFilters, sort: defaultSort});
+    replace({...defaultFilters, sort: defaultSort});
     if (addonsPage) setAddonBase("");
   }
   const back = useCallback(() => {
@@ -244,10 +297,10 @@ export default function App() {
   // last scan still counts while the Library rescans.
   const installedGames = useMemo(() => {
     const games = library.snapshot?.status === "ready" ? library.snapshot.games : [];
-    return new Set(games.length ? orbit.games.filter((g) => inLibrary(g, games)).map((g) => g.id) : []);
-  }, [orbit.games, library.snapshot?.status, library.snapshot?.games]);
+    return installedGameIds(addonsPage ? orbit.games : browseCatalogue.games, games);
+  }, [addonsPage, orbit.games, browseCatalogue, library.snapshot?.status, library.snapshot?.games]);
   const pageGames = useMemo(
-    () => catalogueGames.filter(g => !addonsPage || !addonBase || g.baseGameId === addonBase),
+    () => addonsPage && addonBase ? catalogueGames.filter(g => g.baseGameId === addonBase) : catalogueGames,
     [catalogueGames, addonsPage, addonBase],
   );
   // Source's "TorBox available" choice, offered while TorBox is connected (or still chosen).
@@ -258,21 +311,17 @@ export default function App() {
     () => new Map([...sourceNames, ...(torboxChoice ? [[TORBOX_SOURCE, t("TorBox available")] as const] : [])]),
     [sourceNames, torboxChoice],
   );
-  const filtered = useMemo(
-    () => browseGames(pageGames, filters, favorites, installedGames, torbox),
-    [pageGames, filters, favorites, installedGames, torbox],
+  const selectedFavorites = criteria.collection === "favorites" ? favorites : emptyIds;
+  const hiddenGames = criteria.hideInstalled ? installedGames : emptyIds;
+  const selectedHosts = criteria.source.includes(TORBOX_SOURCE) ? torbox : emptyIds;
+  const sortedGames = useMemo(
+    () => browseGames(pageGames, criteria, selectedFavorites, hiddenGames, selectedHosts),
+    [pageGames, criteria, selectedFavorites, hiddenGames, selectedHosts],
   );
-  // Show formats and archive types that occur in the catalogue.
-  const formatValues = useMemo(
-    () => Object.keys(DOWNLOAD_FORMATS).filter((format) =>
-      catalogueGames.some((g) => g.releases.some((r) => matchesDownloadFormat(r, format)))),
-    [catalogueGames],
-  );
-  // Desktop filters remain visible even when the narrow-screen filter panel is closed.
-  // Compute counts on catalogue pages independently of that panel's toggle.
+  const filtered = useMemo(() => searchGames(sortedGames, query), [sortedGames, query]);
+  // Counts appear only in the expanded listbox. Each menu requests its own facet.
   const choices = useMemo(() => {
-    if (tab !== "Browse" && tab !== "Add-ons") return null;
-    const count = (key: CountedFilter, values: string[]) => choiceCounts(pageGames, filters, favorites, installedGames, key, values, torbox);
+    const count = (key: CountedFilter, values: string[]) => () => choiceCounts(pageGames, filters, favorites, installedGames, key, values, torbox);
     return {
       minimumScore: count("minimumScore",scoreChoices),
       playtimeRange: count("playtimeRange",timeChoices),
@@ -286,12 +335,11 @@ export default function App() {
       hideInstalled: count("hideInstalled", ["", "hide"]),
       addonType: count("addonType", ["", ...Object.keys(addonTypes)]),
     };
-  }, [tab, pageGames, filters, favorites, installedGames, torbox, sourceLabels, formatValues, gameTags, gameGenres]);
-  const counted = (key: CountedFilter, options: { value: string; label: string }[]) =>
-    options.map((option) => ({ ...option, count: choices?.[key].get(option.value) }));
+  }, [pageGames, filters, favorites, installedGames, torbox, sourceLabels, formatValues, gameTags, gameGenres]);
   const browseReset = useMemo(() => ({filters, addonBase, tab}), [filters, addonBase, tab]);
-  const browseList = useInfiniteList(filtered.length, CATALOG_STEP, browseReset);
-  const visibleGames = filtered.slice(0, browseList.visible);
+  const showBrowseGrid = iface === "store" && !game && (tab === "Browse" || addonsPage);
+  const browseList = useInfiniteList(showBrowseGrid ? filtered.length : 0, CATALOG_STEP, browseReset);
+  const visibleGames = useMemo(() => filtered.slice(0, browseList.visible), [filtered, browseList.visible]);
   const discoverGames = useMemo(
     () =>
       browseGames(
@@ -301,33 +349,20 @@ export default function App() {
       ),
     [orbit.games],
   );
-  const discoverList = useInfiniteList(discoverGames.length, CATALOG_STEP);
-  const discoverVisible = discoverGames.slice(0, discoverList.visible);
-  const latestGames = useMemo(
-    () => {
-      const pinned = new Set(newOnOrbitPicks(orbit.games).map((g) => g.id));
-      return orbit.games
-        .filter(
-          (g) =>
-            !pinned.has(g.id) && g.releaseDate &&
-            g.releaseDate <= new Date().toISOString().slice(0, 10),
-        )
-        .sort(
-          (a, b) =>
-            b.releaseDate!.localeCompare(a.releaseDate!) ||
-            a.title.localeCompare(b.title),
-        )
-        .slice(0, 20);
-    },
-    [orbit.games],
+  const showDiscoverGrid = iface === "store" && !game && tab === "Discover";
+  const discoverList = useInfiniteList(showDiscoverGrid ? discoverGames.length : 0, CATALOG_STEP);
+  const discoverVisible = useMemo(() => discoverGames.slice(0, discoverList.visible), [discoverGames, discoverList.visible]);
+  const { latestGames, newlyAdded } = useMemo(
+    () => discoverRows(orbit.games, new Date().toISOString().slice(0, 10)), [orbit.games],
   );
-  const newlyAdded = useMemo(() => newlyAddedGames(orbit.games, latestGames), [orbit.games, latestGames]);
   const active = orbit.jobs.filter((j) =>
     ["queued", "downloading", "retrying", "verifying", "waiting-extraction", "inspecting", "extracting"].includes(j.status),
   ).length;
   // Start with the first rail so the hero and highlighted tile agree.
+  const focusGames = addonsPage ? orbit.addons : displayGames;
+  const focusedGame = useMemo(() => focusedId ? focusGames.find((g) => g.id === focusedId) : undefined, [focusGames, focusedId]);
   const focused =
-    catalogueGames.find((g) => g.id === focusedId) ||
+    focusedGame ||
     (addonsPage ? filtered[0] : undefined) ||
     newlyAdded[0] ||
     latestGames[0] ||
@@ -468,9 +503,9 @@ export default function App() {
       key={`${game.id}:${handoff?.releaseId || ""}:${handoff?.storageId || ""}`}
       game={game}
       addonCount={orbit.addons.filter(a => a.baseGameId === game.id).length}
-      openAddons={() => { setAddonFilters({...defaultFilters, sort: "added"}); setAddonBase(game.id); go("Add-ons"); }}
+      openAddons={() => { addonFilters.replace(defaultAddonFilters); setAddonBase(game.id); go("Add-ons"); }}
       back={back}
-      initialSelection={handoff?.gameId === game.id ? handoff : undefined}
+      initialSelection={handoff && handoff.gameId === gameId ? handoff : undefined}
       browseFilters={tab === "Browse" || tab === "Add-ons" ? filters : undefined}
       browseTorbox={torbox}
       drives={orbit.storage}
@@ -486,7 +521,7 @@ export default function App() {
       library={library.stale ? [] : library.snapshot?.games || []}
       openLibrary={openLibrary}
       favorite={favorites.has(game.id)}
-      setFavorite={(value) => orbit.favorite(game.id, value)}
+      setFavorite={(value) => setFavorite(game.id, value)}
       configureDebrid={(onReturn) => {
         settingsReturn.current = onReturn;
         if (iface === "store") {
@@ -509,7 +544,7 @@ export default function App() {
         aria-controls="browse-results"
         value={query}
         onChange={(e) => {
-          filter("query", e.target.value);
+          setQuery(e.target.value);
         }}
       />
     </label>
@@ -571,13 +606,13 @@ export default function App() {
           label={t("Platform")}
           value={filters.platform}
           onChange={(value) => filter("platform", value)}
-          options={counted("platform", [
+          getCounts={choices.platform} options={[
             { value: "", label: t("All platforms") },
             { value: "ps5", label: "PS5" },
             { value: "ps4", label: "PS4" },
-            ...(catalogueGames.some((game) => game.homebrew) || filters.platform === "homebrew"
+            ...(hasHomebrew || filters.platform === "homebrew"
               ? [{ value: "homebrew", label: t("Homebrew") }] : []),
-          ])}
+          ]}
         />
         <Select
           inlineLabel={iface !== "store"}
@@ -585,29 +620,29 @@ export default function App() {
           value=""
           values={filters.source}
           onChange={(value) => toggle("source", value)}
-          options={counted("source", [
+          getCounts={choices.source} options={[
             { value: "", label: t("All sources") },
             ...Array.from(sourceLabels).map(([value, label]) => ({ value, label })),
-          ])}
+          ]}
         />
         {addonsPage ? <Select inlineLabel={iface !== "store"} label={t("Type")} value={filters.addonType || ""}
-          onChange={value=>filter("addonType",value)} options={counted("addonType", [{value:"",label:t("All types")},...Object.entries(addonTypes).map(([value,label])=>({value,label:t(label)}))])} /> : (
+          onChange={value=>filter("addonType",value)} getCounts={choices.addonType} options={[{value:"",label:t("All types")},...Object.entries(addonTypes).map(([value,label])=>({value,label:t(label)}))]} /> : (
         <Select
           inlineLabel={iface !== "store"}
           label={t("Format")}
           value=""
           values={filters.format}
           onChange={(value) => toggle("format", value)}
-          options={counted("format", [
+          getCounts={choices.format} options={[
             { value: "", label: t("All formats") },
             ...formatValues.map((value) => ({ value, label: t(DOWNLOAD_FORMATS[value]) })),
-          ])}
+          ]}
         />
         )}
         {!addonsPage && gameGenres.length > 0 && (
           <Select inlineLabel={iface !== "store"} label={t("Genre")} value="" values={filters.genres}
             onChange={(value) => toggle("genres", value)}
-            options={counted("genres", [{ value: "", label: t("All genres") }, ...gameGenres.map((genre) => ({ value: genre, label: t(genre) }))])} />
+            getCounts={choices.genres} options={[{ value: "", label: t("All genres") }, ...gameGenres.map((genre) => ({ value: genre, label: t(genre) }))]} />
         )}
         {!addonsPage && gameTags.length > 0 && (
           <Select
@@ -616,12 +651,12 @@ export default function App() {
             value=""
             values={filters.tags}
             onChange={(value) => toggle("tags", value)}
-            options={counted("tags", [{ value: "", label: t("All tags") }, ...gameTags.map((tag) => ({ value: tag, label: t(TAGS[tag]) }))])}
+            getCounts={choices.tags} options={[{ value: "", label: t("All tags") }, ...gameTags.map((tag) => ({ value: tag, label: t(TAGS[tag]) }))]}
           />
         )}
         {!addonsPage && <>
-          <Select inlineLabel={iface !== "store"} label={t("Metacritic")} value={filters.minimumScore || ""} onChange={value=>filter("minimumScore",value)} options={counted("minimumScore", scoreChoices.map(value=>({value,label:value?t("{score}+",{score:value}):t("Any score")})))} />
-          <Select inlineLabel={iface !== "store"} label={t("Playtime")} value={filters.playtimeRange || ""} onChange={value=>filter("playtimeRange",value)} options={counted("playtimeRange", timeChoices.map((value,index)=>({value,label:[t("Any playtime"),t("Under 5 hours"),t("5–10 hours"),t("10–20 hours"),t("20–40 hours"),t("40+ hours")][index]})))} />
+          <Select inlineLabel={iface !== "store"} label={t("Metacritic")} value={filters.minimumScore || ""} onChange={value=>filter("minimumScore",value)} getCounts={choices.minimumScore} options={scoreChoices.map(value=>({value,label:value?t("{score}+",{score:value}):t("Any score")}))} />
+          <Select inlineLabel={iface !== "store"} label={t("Playtime")} value={filters.playtimeRange || ""} onChange={value=>filter("playtimeRange",value)} getCounts={choices.playtimeRange} options={timeChoices.map((value,index)=>({value,label:[t("Any playtime"),t("Under 5 hours"),t("5–10 hours"),t("10–20 hours"),t("20–40 hours"),t("40+ hours")][index]}))} />
           <Select inlineLabel={iface !== "store"} label={t("Play style")} value={filters.playStyle || "main"} onChange={value=>filter("playStyle",value)} options={playStyles.map((value,index)=>({value,label:t(playStyleLabels[index])}))} />
         </>}
         {!addonsPage && orbit.system?.paired && (
@@ -630,10 +665,10 @@ export default function App() {
             label={t("Installed games")}
             value={filters.hideInstalled ? "hide" : ""}
             onChange={(value) => filter("hideInstalled", value === "hide")}
-            options={counted("hideInstalled", [
+            getCounts={choices.hideInstalled} options={[
               { value: "", label: t("Show installed") },
               { value: "hide", label: t("Hide installed") },
-            ])}
+            ]}
           />
         )}
         <Select
@@ -641,24 +676,24 @@ export default function App() {
           label={t("Region")}
           value={filters.region}
           onChange={(value) => filter("region", value)}
-          options={counted("region", [
+          getCounts={choices.region} options={[
             { value: "", label: t("All regions") },
             ...["EUR", "USA", "JPN", "ASIA"].map((value) => ({ value, label: value })),
             { value: "unknown", label: t("Unknown region") },
-          ])}
+          ]}
         />
         <Select
           inlineLabel={iface !== "store"}
           label={t("Download size")}
           value={filters.size}
           onChange={(value) => filter("size", value)}
-          options={counted("size", [
+          getCounts={choices.size} options={[
             { value: "", label: t("Any size") },
             { value: "small", label: t("Under 10 GB") },
             { value: "medium", label: t("10–50 GB") },
             { value: "large", label: t("50–100 GB") },
             { value: "huge", label: t("100 GB or more") },
-          ])}
+          ]}
         />
         <Select
           inlineLabel={iface !== "store"}
@@ -666,7 +701,7 @@ export default function App() {
           value={filters.sort}
           onChange={(value) => filter("sort", value)}
           options={[
-            { value: defaultSort, label: t(addonsPage ? "Recently added" : "Newest first") },
+            { value: defaultSort, label: addonsPage ? t("Recently added") : `${t("Release date")} (${t("Newest first")})` },
             ...(!addonsPage ? [{ value: "added", label: t("Recently added") }] : []),
             { value: "title", label: t("Title A–Z") },
             { value: "title-desc", label: t("Title Z–A") },
@@ -836,6 +871,7 @@ export default function App() {
     />
   ) : null;
   return (
+    <LibraryIcons.Provider value={libraryIcons}>
     <div
       className={`app screen-${game ? "details" : tab.toLowerCase()} ${discover ? "discover" : ""} ${consoleBrowser ? "console-browser" : ""} iface-${iface}`}
       data-game={game?.id}
@@ -843,8 +879,9 @@ export default function App() {
       <PowerSetting countdownOnly system={orbit.system} jobs={orbit.jobs} refresh={() => orbit.refresh()} />
       {iface !== "store" ? (
         <InterfaceShell
+          allGames={allGames}
           iface={iface}
-          orbit={orbit}
+          orbit={{ ...orbit, games: displayGames, favorite: setFavorite }}
           tab={tab}
           go={go}
           game={game}
@@ -885,7 +922,7 @@ export default function App() {
         <>
       <InterfaceNotice openSettings={paired(() => setAutoOpen(true))} />
       <Backdrop
-        games={[...orbit.games, ...orbit.addons]}
+        games={allGames}
         active={game?.id || (discover && focused?.id) || ""}
         settle={discover}
         preferPublisherHero={!!game}
@@ -1192,7 +1229,7 @@ export default function App() {
           sources={sourceLabels}
           change={orbit.changeSavedFilters}
           apply={(entry) => {
-            setFilters({ ...defaultFilters, ...entry.filters, format: downloadFormats(entry.filters.format),
+            replace({ ...defaultFilters, ...entry.filters, format: downloadFormats(entry.filters.format),
               addonType: entry.filters.addonType || undefined });
             setSavedOpen(false);
           }}
@@ -1209,5 +1246,6 @@ export default function App() {
       <FavoriteNotice notice={orbit.favoriteNotice} />
       <KeepInterface />
     </div>
+    </LibraryIcons.Provider>
   );
 }

@@ -75,7 +75,7 @@ export function unpackShort(job: Job) {
 
 // The same buttons, in the same order and with the same conditions, as a row
 // in Store's Downloads list.
-export function jobActions(job: Job, { busy, drives, queued, power }: { busy: boolean; drives: Storage[]; queued: Job[]; power?: System["power"] }): JobAction[] {
+export function jobActions(job: Job, { busy, drives, queuePositions, power }: { busy: boolean; drives: Storage[]; queuePositions: ReadonlyMap<string, number>; power?: System["power"] }): JobAction[] {
   const actions: JobAction[] = [];
   busy = busy || !!job.removingFiles;
   if (job.status === "complete") actions.push({ command: "packages", label: job.installation?.packages.some(p => ["ready", "error"].includes(p.state)) ? /* i18n */ "Install on PS5" : /* i18n */ "Downloaded files", disabled: busy, primary: true });
@@ -106,9 +106,9 @@ export function jobActions(job: Job, { busy, drives, queued, power }: { busy: bo
   if (job.canRefreshLink) actions.push({ command: "refresh-link", label: /* i18n */ "Refresh download link", disabled: busy });
   if (job.canReplaceLink) actions.push({ command: "replace-link", label: /* i18n */ "Replace link", disabled: busy });
   if (waiting(job)) {
-    const position = queued.findIndex((q) => q.id === job.id);
+    const position = queuePositions.get(job.id) ?? -1;
     actions.push({ command: "move-up", label: /* i18n */ "↑ Move up", disabled: busy || position <= 0 });
-    actions.push({ command: "move-down", label: /* i18n */ "↓ Move down", disabled: busy || position === queued.length - 1 });
+    actions.push({ command: "move-down", label: /* i18n */ "↓ Move down", disabled: busy || position === queuePositions.size - 1 });
   }
   if (inactive(job))
     actions.push({ command: "remove", label: /* i18n */ "Remove from history", disabled: busy });

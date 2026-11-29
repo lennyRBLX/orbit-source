@@ -59,6 +59,7 @@ seed() { if test -f "$sources/$1" && ! test -f "$2"; then cp "$sources/$1" "$2";
 for name in cJSON.c cJSON.h LICENSE; do seed "build-inputs/cjson/$name" ".deps/cjson/$name"; done
 seed build-inputs/cacert.pem .deps/cacert.pem
 seed 7z2603-src.7z .deps/7z2603-src.7z
+seed compiler-rt-18.1.3.src.tar.xz .deps/compiler-rt-18.1.3.src.tar.xz
 seed unrarsrc-7.2.7.tar.gz .deps/unrarsrc-7.2.7.tar.gz
 seed sqlite-amalgamation-3540100.zip .deps/sqlite-amalgamation-3540100.zip
 seed openssl-3.5.2.tar.gz .deps/ps5-deps/openssl.tar.gz

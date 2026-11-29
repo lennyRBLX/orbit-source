@@ -4,8 +4,8 @@
 // only the descriptor Orbit opened, never a path, and never opens volumes.
 #include "unrar.h"
 #include "rar.hpp"
+#include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -13,8 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
-
-extern "C" HANDLE PASCAL OrbitRAROpenArchiveFd(struct RAROpenArchiveDataEx *r, int fd, unsigned int threads);
+#include <utility>
 
 namespace {
 const char *const kMemory = "Not enough memory to extract this archive on the PS5. Use Orbit Zero to extract it on a computer.";
@@ -61,59 +60,12 @@ int CALLBACK callback(UINT msg, LPARAM user, LPARAM p1, LPARAM p2) {
     return 0;
 }
 
-// Closes an open archive on every path, an exception included: a leaked
-// handle would keep UnRAR's unpacking buffers until Orbit restarts.
-struct ArchiveHandle {
-    HANDLE h = nullptr;
-    ~ArchiveHandle() { close(); }
-    void close() { if (h) RARCloseArchive(h); h = nullptr; }
+// RARLAB's C++ Archive accepts a native descriptor. Its destructor owns the
+// duplicate, so reopening for the second pass never resolves a filesystem path.
+struct Reader {
+    CommandData cmd;
+    Archive arc{&cmd};
 };
-
-// The header of the next entry, with its full name. 0, ERAR_END_ARCHIVE or an error.
-struct Header {
-    RARHeaderDataEx data;
-    wchar_t name[4096];
-    int read(HANDLE h) {
-        memset(&data, 0, sizeof data);
-        data.FileNameEx = name;
-        data.FileNameExSize = sizeof name / sizeof name[0];
-        name[0] = 0;
-        return RARReadHeaderEx(h, &data);
-    }
-};
-
-int open_archive(int fd, unsigned mode, unsigned threads, Context &ctx, HANDLE *out, char *error, size_t cap) {
-    *out = nullptr;
-    RAROpenArchiveDataEx r;
-    memset(&r, 0, sizeof r);
-    wchar_t name[] = L"archive.rar"; // Only for UnRAR's messages; the file is fd.
-    r.ArcNameW = name;
-    r.OpenMode = mode;
-    r.Callback = callback;
-    r.UserData = reinterpret_cast<LPARAM>(&ctx);
-    if (lseek(fd, 0, SEEK_SET) < 0) { snprintf(error, cap, "%s", kUnreadable); return -1; }
-    HANDLE h = OrbitRAROpenArchiveFd(&r, fd, threads);
-    if (!h) {
-        if (ctx.result) return ctx.result;
-        switch (r.OpenResult) {
-        case ERAR_NO_MEMORY: snprintf(error, cap, "%s", kMemory); return -1;
-        case ERAR_MISSING_PASSWORD:
-        case ERAR_BAD_PASSWORD: return -2;
-        case ERAR_EREAD: snprintf(error, cap, "%s", kUnreadable); return -1;
-        default:
-            if (ctx.passwordAsked) return -2; // Encrypted headers that don't decode.
-            snprintf(error, cap, "This download is not a readable %s archive.", "rar");
-            return -1;
-        }
-    }
-    if (r.Flags & ROADF_VOLUME) {
-        RARCloseArchive(h);
-        snprintf(error, cap, "Multi-part archives aren't supported.");
-        return -1;
-    }
-    *out = h;
-    return 0;
-}
 
 // Why UnRAR stopped on an entry, as Orbit says it.
 int failure(int code, bool encrypted, const Context &ctx, char *error, size_t cap) {
@@ -135,100 +87,133 @@ int failure(int code, bool encrypted, const Context &ctx, char *error, size_t ca
     return -1;
 }
 
-int decode(int fd, const char *password, unsigned threads, const SevenCallbacks *cb, void *user,
+int reader_error(const Reader &r, RAR_EXIT status, const Context &ctx, char *error, size_t cap) {
+    if (ctx.result) return ctx.result;
+    if (r.cmd.DllError) return failure(r.cmd.DllError, r.arc.FileHead.Encrypted || r.arc.Encrypted, ctx, error, cap);
+    switch (status) {
+    case RARX_SUCCESS: return 0;
+    case RARX_BADPWD: return -2;
+    case RARX_MEMORY: return failure(ERAR_NO_MEMORY, false, ctx, error, cap);
+    case RARX_CRC: return failure(ERAR_BAD_DATA, r.arc.FileHead.Encrypted || r.arc.Encrypted, ctx, error, cap);
+    case RARX_READ: return failure(ERAR_EREAD, false, ctx, error, cap);
+    default: return -1;
+    }
+}
+
+int read_pass(int fd, Context &ctx, std::vector<Entry> *entries, bool extracting, char *error, size_t cap) {
+    ErrHandler.Clean();
+    // Keep the decoder's working structures off the payload worker's stack.
+    auto reader = std::make_unique<Reader>();
+    CommandData &cmd = reader->cmd;
+    Archive &arc = reader->arc;
+    cmd.Command = L"T";
+    cmd.Test = true;
+    cmd.VersionControl = 1;
+    cmd.FileArgs.AddString(L"*");
+    arc.FileName = L"archive.rar";
+    cmd.AddArcName(arc.FileName);
+    cmd.Callback = callback;
+    cmd.UserData = reinterpret_cast<LPARAM>(&ctx);
+    int input = dup(fd);
+    if (input < 0) { snprintf(error, cap, "%s", kUnreadable); return -1; }
+    arc.SetHandle(input);
+    if (lseek(input, 0, SEEK_SET) < 0) { snprintf(error, cap, "%s", kUnreadable); return -1; }
+
+    try {
+        if (!arc.IsArchive(true)) {
+            int rc = reader_error(*reader, ErrHandler.GetErrorCode(), ctx, error, cap);
+            if (rc) return rc;
+            return ctx.passwordAsked ? -2 : -1;
+        }
+        if (arc.Volume) {
+            snprintf(error, cap, "Multi-part archives aren't supported.");
+            return -1;
+        }
+        std::unique_ptr<CmdExtract> unpack;
+        if (extracting) {
+            unpack = std::make_unique<CmdExtract>(&cmd);
+            unpack->ExtractArchiveInit(arc);
+        }
+        size_t index = 0;
+        for (;;) {
+            if (ctx.cb->stopped(ctx.user)) return 1;
+            size_t header_size = arc.SearchBlock(HEAD_FILE);
+            int rc = reader_error(*reader, ErrHandler.GetErrorCode(), ctx, error, cap);
+            if (rc) return rc;
+            if (arc.FailedHeaderDecryption) return -2;
+            if (arc.BrokenHeader) return failure(ERAR_BAD_DATA, arc.Encrypted, ctx, error, cap);
+            if (!header_size) break;
+            if (index >= ORBIT_ARCHIVE_MAX_ENTRIES) {
+                snprintf(error, cap, "The archive has too many entries.");
+                return -1;
+            }
+            const FileHeader &h = arc.FileHead;
+            if (h.SplitBefore || h.SplitAfter) {
+                snprintf(error, cap, "Multi-part archives aren't supported.");
+                return -1;
+            }
+            std::string path;
+            WideToUtf(h.FileName, path);
+            const int64_t size = h.Dir ? 0 : h.UnpSize;
+            if (size < 0) return -1;
+            unsigned type = h.HSType == HSYS_WINDOWS ? 0 : (h.FileAttr & S_IFMT);
+            bool unsafe = h.RedirType != FSREDIR_NONE || (type && type != S_IFREG && type != S_IFDIR);
+            if (!extracting) {
+                int check = ctx.cb->check(ctx.user, path.c_str(), size, h.Dir, unsafe);
+                if (check && check != 2) return check;
+                if (entries) entries->push_back({std::move(path), size, h.Dir, !check});
+                arc.SeekToNext();
+            } else {
+                if (index >= entries->size()) return -1;
+                const Entry &entry = (*entries)[index];
+                if (entry.path != path || entry.size != size || entry.directory != h.Dir ||
+                    (entry.included && unsafe)) return -1;
+                if (entry.included && (rc = ctx.cb->begin(ctx.user, path.c_str(), size, h.Dir))) return rc;
+                ctx.writing = entry.included && !h.Dir;
+                if (ctx.writing || arc.Solid) {
+                    // A skipped member of a solid archive still feeds the dictionary.
+                    cmd.DllOpMode = ctx.writing ? RAR_TEST : RAR_SKIP;
+                    bool repeat = false;
+                    unpack->ExtractCurrentFile(arc, header_size, repeat);
+                    ctx.writing = false;
+                    rc = reader_error(*reader, ErrHandler.GetErrorCode(), ctx, error, cap);
+                    if (rc) return rc;
+                    if (repeat) return -1;
+                }
+                arc.SeekToNext();
+                if (entry.included && (rc = ctx.cb->end(ctx.user))) return rc;
+            }
+            ++index;
+        }
+        if (extracting && index != entries->size()) return -1;
+        return 0;
+    } catch (RAR_EXIT status) {
+        return reader_error(*reader, status, ctx, error, cap);
+    }
+}
+
+int decode(int fd, const char *password, const SevenCallbacks *cb, void *user,
            char *error, size_t cap, bool inspect) {
     unsigned char signature[7] = {};
     if (pread(fd, signature, sizeof signature, 0) != (ssize_t)sizeof signature ||
         memcmp(signature, "Rar!\x1a\x07", 6) || (signature[6] != 0 && signature[6] != 1)) {
-        snprintf(error, cap, "This download is not a %s archive.", "rar");
+        snprintf(error, cap, "This download is not a rar archive.");
         return -1;
     }
     Context ctx{cb, user};
     if (password && *password && !UtfToWide(password, ctx.password)) return -1;
-    std::unique_ptr<Header> header(new Header);
-
-    // Every entry is checked before anything is written. Listing reads
-    // headers only, even in a solid archive.
-    ArchiveHandle arc;
-    int rc = open_archive(fd, RAR_OM_LIST, 1, ctx, &arc.h, error, cap);
-    if (rc) return rc;
-    HANDLE h = arc.h;
     std::vector<Entry> entries;
-    bool any = false;
-    for (;;) {
-        if (cb->stopped(user)) { rc = 1; break; }
-        int code = header->read(h);
-        if (code == ERAR_END_ARCHIVE) break;
-        if (code) {
-            rc = code == ERAR_MISSING_PASSWORD || code == ERAR_BAD_PASSWORD || (ctx.passwordAsked && code == ERAR_BAD_DATA) ? -2 : -1;
-            if (rc == -1) snprintf(error, cap, "The archive is damaged: its file list can't be read.");
-            break;
-        }
-        const RARHeaderDataEx &d = header->data;
-        if (entries.size() >= ORBIT_ARCHIVE_MAX_ENTRIES) {
-            snprintf(error, cap, "The archive has too many entries."); rc = -1; break;
-        }
-        if (d.Flags & (RHDF_SPLITBEFORE | RHDF_SPLITAFTER)) {
-            snprintf(error, cap, "Multi-part archives aren't supported."); rc = -1; break;
-        }
-        std::string path;
-        WideToUtf(std::wstring(header->name), path);
-        bool directory = (d.Flags & RHDF_DIRECTORY) != 0;
-        int64_t size = directory ? 0 : (int64_t)(((uint64_t)d.UnpSizeHigh << 32) | d.UnpSize);
-        if (size < 0) { rc = -1; break; }
-        unsigned type = d.HostOS == 3 ? (d.FileAttr & S_IFMT) : 0; // Unix: a st_mode.
-        bool unsafe = d.RedirType != 0 || (type && type != S_IFREG && type != S_IFDIR);
-        int check = cb->check(user, path.c_str(), size, directory, unsafe);
-        if (check && check != 2) { rc = check; break; }
-        entries.push_back({path, size, directory, !check});
-        any = any || !check;
-        if ((code = RARProcessFile(h, RAR_SKIP, nullptr, nullptr))) { rc = failure(code, false, ctx, error, cap); break; }
-    }
-    arc.close();
-    if (rc || inspect || !any) return rc;
-
-    rc = open_archive(fd, RAR_OM_EXTRACT, threads, ctx, &arc.h, error, cap);
-    if (rc) return rc;
-    h = arc.h;
-    size_t index = 0;
-    for (;;) {
-        if (cb->stopped(user)) { rc = 1; break; }
-        int code = header->read(h);
-        if (code == ERAR_END_ARCHIVE) break;
-        if (code) { rc = failure(code, true, ctx, error, cap); break; }
-        std::string path;
-        WideToUtf(std::wstring(header->name), path);
-        // The same archive as listed: anything else is refused.
-        if (index >= entries.size() || entries[index].path != path) { rc = -1; break; }
-        const Entry &e = entries[index++];
-        bool encrypted = (header->data.Flags & RHDF_ENCRYPTED) != 0;
-        if (!e.included || e.directory) {
-            if (e.included && (rc = cb->begin(user, e.path.c_str(), 0, 1))) break;
-            if (e.included && (rc = cb->end(user))) break;
-            // In a solid archive skipping unpacks too, so it can be cancelled.
-            code = RARProcessFile(h, RAR_SKIP, nullptr, nullptr);
-            if (ctx.result) { rc = ctx.result; break; }
-            if (code) { rc = failure(code, encrypted, ctx, error, cap); break; }
-            continue;
-        }
-        if ((rc = cb->begin(user, e.path.c_str(), e.size, 0))) break;
-        ctx.writing = true;
-        code = RARProcessFileW(h, RAR_TEST, nullptr, nullptr);
-        ctx.writing = false;
-        if (ctx.result) { rc = ctx.result; break; }
-        if (code) { rc = failure(code, encrypted, ctx, error, cap); break; }
-        if ((rc = cb->end(user))) break;
-    }
-    arc.close();
-    if (!rc && index != entries.size()) rc = -1;
-    return rc;
+    int rc = read_pass(fd, ctx, inspect ? nullptr : &entries, false, error, cap);
+    if (rc || inspect) return rc;
+    if (std::none_of(entries.begin(), entries.end(), [](const Entry &e) { return e.included; })) return 0;
+    return read_pass(fd, ctx, &entries, true, error, cap);
 }
 
-int invoke(int fd, const char *password, unsigned threads, const SevenCallbacks *cb, void *user,
+int invoke(int fd, const char *password, const SevenCallbacks *cb, void *user,
            char *error, size_t cap, bool inspect) {
     int result;
     error[0] = 0;
-    try { result = decode(fd, password, threads, cb, user, error, cap, inspect); }
+    try { result = decode(fd, password, cb, user, error, cap, inspect); }
     catch (const std::bad_alloc &) { snprintf(error, cap, "%s", kMemory); return -1; }
     catch (...) { result = -1; }
     if (result == -2) snprintf(error, cap, "The archive password is missing or incorrect. The downloaded archive was kept.");
@@ -237,22 +222,11 @@ int invoke(int fd, const char *password, unsigned threads, const SevenCallbacks 
 }
 } // namespace
 
-extern "C" unsigned unrar_threads(void) {
-#ifdef ORBIT_DESKTOP
-    // Host benchmarks and tests compare thread counts.
-    if (const char *forced = getenv("ORBIT_UNRAR_THREADS")) {
-        int n = atoi(forced);
-        if (n >= 1 && n <= 8) return (unsigned)n;
-    }
-#endif
-    long online = sysconf(_SC_NPROCESSORS_ONLN);
-    return online < 1 ? 4 : online > 4 ? 4 : (unsigned)online;
-}
 extern "C" int unrar_inspect(int fd, const char *password, const SevenCallbacks *cb, void *user,
                              char *error, size_t cap) {
-    return invoke(fd, password, 1, cb, user, error, cap, true);
+    return invoke(fd, password, cb, user, error, cap, true);
 }
-extern "C" int unrar_extract(int fd, const char *password, unsigned threads, const SevenCallbacks *cb,
+extern "C" int unrar_extract(int fd, const char *password, const SevenCallbacks *cb,
                              void *user, char *error, size_t cap) {
-    return invoke(fd, password, threads ? threads : unrar_threads(), cb, user, error, cap, false);
+    return invoke(fd, password, cb, user, error, cap, false);
 }

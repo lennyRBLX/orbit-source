@@ -135,9 +135,7 @@ export function PayloadManagers({ system, auto }: { system: System | null; auto:
                   ? t("Not found on this console.")
                   : pm.managed
                     ? pm.listed
-                      ? t(
-                          "Orbit keeps this copy up to date when you install an update.",
-                        )
+                      ? t("Orbit keeps this menu entry up to date.")
                       : t(
                           "Your choice is saved. Retry to finish adding Orbit.",
                         )

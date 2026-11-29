@@ -30,6 +30,7 @@ ARCHIVE_UNAVAILABLE = (b"<title>Item not available</title><h1>Item not available
 BUZZ_REMOVED = b"<p>Try <strong>recovering this file</strong>.</p><button>Download file</button>"
 GTA_SLUG = "grand-theft-auto-vi-14552"
 GTA_HANDOFFS = ("86105", "86106", "86107")
+DIRECT_HANDOFF = "86108"
 PATCH_KEY = "a" * 64
 PATCH_TITLES = {
     "PPSA03974": ("US", ["02.120.000", "02.500.200", "02.310.000", "02.310.100"]),
@@ -66,7 +67,9 @@ class Fixture(BaseHTTPRequestHandler):
         if urlsplit(self.path).path == "/ps5/download.php" and self.server.pspkg_mode == "verified":
             link = parse_qs(urlsplit(self.path).query)["link_id"][0]
             self.server.calls.append("resolve:" + link)
-            if (self.headers.get("Cookie") != "PHPSESSID=refreshed-fixture" or
+            if (parse_qs(urlsplit(self.path).query).get("browser_type") != ["other"] or
+                    time.monotonic() - self.server.resolver_opened < 1.5 or
+                    self.headers.get("Cookie") != "PHPSESSID=refreshed-fixture" or
                     self.headers.get("Sec-Fetch-Site") != "same-origin" or
                     self.headers.get("Referer") != self.server.base + self.path or
                     parse_qs(body.decode()) != {"csrf": ["fixture-csrf"], "dl_action": ["resolve"]}):
@@ -76,6 +79,7 @@ class Fixture(BaseHTTPRequestHandler):
                 GTA_HANDOFFS[0]: self.server.base + VIKING_PAGE,
                 GTA_HANDOFFS[1]: "https://gofile.io/d/not-supported",
                 GTA_HANDOFFS[2]: self.server.base + FILE_REDIRECT,
+                DIRECT_HANDOFF: self.server.base + "/mirror-1.pkg",
             }
             self.reply(json.dumps({"success": True, "url": routes[link]}).encode(),
                        headers={"Content-Type": "application/json"})
@@ -97,9 +101,16 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(b"", 404)
             return
         self.server.calls.append("create")
-        if self.server.pspkg_mode == "supported":
-            provider = self.server.base + "/pspkg-provider/buzzheavier.com/file.pkg"
-            if provider.encode() not in body:
+        form = parse_qs(body.decode())
+        if (self.headers.get_content_type() != "application/x-www-form-urlencoded" or
+                self.headers.get("Authorization") != "Bearer orbit-test-fixture-key" or
+                form.get("as_queued") != ["false"]):
+            self.api(None, 422)
+            return
+        if self.server.pspkg_mode in ("supported", "public"):
+            provider = ("https://gofile.io/d/addon-fixture" if self.server.pspkg_mode == "public" else
+                        self.server.base + "/pspkg-provider/buzzheavier.com/file.pkg")
+            if form.get("link") != [provider]:
                 self.api(None, 400)
                 return
             self.server.downloads = [{
@@ -108,10 +119,25 @@ class Fixture(BaseHTTPRequestHandler):
                 "files": [{"id": 0, "short_name": "file.pkg", "size": len(FILE)}],
             }]
             self.api({"webdownload_id": 2})
+        elif self.server.new_item and form.get("link") == [self.server.new_item["original_url"]]:
+            self.server.downloads = [self.server.new_item]
+            if self.server.create == "queued":
+                self.server.downloads = []
+                self.reply(b'{"success":false,"error":"DIFF_ISSUE","detail":"Download already queued.","data":null}', 400)
+            elif self.server.rejection == "duplicate":
+                self.reply(json.dumps({"success": False, "error": "DUPLICATE_ITEM", "data": None}).encode(), 409)
+            elif self.server.rejection == "lost-response":
+                self.close_connection = True
+            else:
+                self.api({"webdownload_id": self.server.new_item["id"]})
         elif self.server.rejection == "missing":
             self.reply(json.dumps({"success": False, "error": "SOURCE_NOT_FOUND",
                                    "detail": "File not found"}).encode(), 400,
                        {"Content-Type": "application/json"})
+        elif self.server.rejection in ("ITEM_NOT_ALLOWED", "MONTHLY_LIMIT", "RATE_LIMIT_EXCEEDED", "UNKNOWN_ERROR", "AUTH_UNAVAILABLE"):
+            status = {"ITEM_NOT_ALLOWED": 403, "UNKNOWN_ERROR": 500, "AUTH_UNAVAILABLE": 503}.get(self.server.rejection, 429)
+            self.reply(json.dumps({"success": False, "error": self.server.rejection, "data": None}).encode(),
+                       status, {"Content-Type": "application/json", "Retry-After": "61"})
         else:
             self.api(None, 400)
 
@@ -128,16 +154,32 @@ class Fixture(BaseHTTPRequestHandler):
             digest = self.server.cache_hash
             if self.headers.get("Authorization") != "Bearer orbit-test-fixture-key":
                 self.api(None, 401)
+            elif self.server.cache_issue == "throttled" and len(self.server.cache_queries) == 1:
+                self.reply(b'{"success":false,"error":"RATE_LIMIT_EXCEEDED","data":null}', 429,
+                           {"Content-Type": "application/json", "Retry-After": "2"})
             else:
-                data = {digest: {"hash": digest, "name": "provider.pkg", "size": len(FILE),
-                                 "files": [{"short_name": "provider.pkg", "size": len(FILE)}]}}
+                name = "file.pkg" if self.server.pspkg_mode else "provider.pkg"
+                name = {"wrong-name": "different.pkg", "unsupported": "provider.iso"}.get(self.server.cache_issue, name)
+                size = len(FILE) + (1 if self.server.cache_issue == "wrong-size" else 0)
+                data = {digest: {"hash": digest, "name": name, "size": size,
+                                 "files": [{"short_name": name, "size": size}]}}
                 if digest not in params.get("hash", []):
                     data = {}
                 # TorBox includes Retry-After even on successful cache lookups.
                 self.reply(json.dumps({"success": True, "data": data}).encode(),
                            headers={"Content-Type": "application/json", "Retry-After": "61"})
         elif path == "/webdl/mylist":
-            if "bypass_cache" not in parse_qs(urlsplit(self.path).query):
+            params = parse_qs(urlsplit(self.path).query)
+            if self.server.paged_account and "id" not in params:
+                offset = int(params.get("offset", ["0"])[0])
+                limit = int(params.get("limit", ["1000"])[0])
+                self.server.calls.append("page:" + str(offset))
+                items = self.server.downloads[offset:offset + limit]
+                if params.get("files") == ["false"]:
+                    items = [{k: v for k, v in item.items() if k != "files"} for item in items]
+                self.api(items)
+                return
+            if "bypass_cache" not in params:
                 self.server.calls.append("metadata-list")
                 self.api(self.server.downloads)
                 return
@@ -147,15 +189,31 @@ class Fixture(BaseHTTPRequestHandler):
                 self.api(None, 503)
                 return
             items = self.server.downloads
+            if self.server.new_item and (not items or
+                    (self.server.create == "delayed-listing" and self.server.polls == 2)):
+                self.reply(b'{"success":true,"error":"ITEM_NOT_FOUND","data":null}', 404,
+                           {"Content-Type": "application/json", "Retry-After": "61"})
+                return
             if self.server.processing:
-                first_item_poll = 2 if self.server.transient else 1
+                first_item_poll = 2 if self.server.transient or self.server.new_item else 1
                 if self.server.polls == first_item_poll or self.server.processing == "hold":
                     items = [dict(item, download_present=False, download_finished=False,
                                   download_state="downloading", progress=0.2) for item in items]
                 elif self.server.processing == "failed":
                     items = [dict(item, download_present=False, download_finished=False,
                                   download_state="failed", error="upstream failed") for item in items]
+            ids = parse_qs(urlsplit(self.path).query).get("id")
+            if ids:
+                items = next((item for item in items if str(item["id"]) == ids[0]), None)
             self.api(items)
+        elif path == "/queued/getqueued":
+            self.server.calls.append("queue")
+            if self.server.create == "queued" and parse_qs(urlsplit(self.path).query).get("type") == ["webdl"]:
+                self.server.downloads = [self.server.new_item]
+                digest = hashlib.md5(self.server.new_item["original_url"].encode()).hexdigest()
+                self.api([{"id": 89, "hash": digest}])
+            else:
+                self.api([])
         elif path == "/webdl/requestdl":
             self.api(self.server.base + "/torbox-file")
         elif path == "/api/internal/search":
@@ -180,12 +238,20 @@ class Fixture(BaseHTTPRequestHandler):
             else:
                 self.reply(b'<a href="/ps5/cyberpunk-2077-ultimate-edition-13811.html">Cyberpunk 2077 Ultimate Edition</a>')
         elif path == f"/ps5/download-{GTA_SLUG}.html":
-            self.reply(b'<h3 class="dpx-edition-title">PPSA38500 01.002.001 PKG</h3>'
-                       b'<div class="dpx-gate" data-field-id="29356">Awaiting verification</div>',
+            public = (f'<section><h3>Backports</h3><a href="{self.server.base}{SECOND_PAGE}">Mirror</a></section>'
+                      if self.server.pspkg_mode == "verified" else "")
+            self.reply((public + '<h3 class="dpx-edition-title">PPSA38500 01.002.001 PKG</h3>'
+                       '<div class="dpx-gate" data-field-id="29356">Awaiting verification</div>').encode(),
                        headers={"Content-Type": "text/html"})
         elif path in ("/ps5/download-cyberpunk-2077-ultimate-edition-13811.html",
                       "/ps4/download-cyberpunk-2077-13811.html"):
-            if getattr(self.server, "pspkg_missing", False):
+            if self.server.pspkg_mode == "public":
+                self.reply(('<div class="dpx-edition-body"><span class="dpx-group-label">Base Game</span>'
+                            '<a href="/mirror-1.pkg">Mirror</a><a href="/mirror-1.pkg">Duplicate</a>'
+                            '<span class="dpx-group-label">DLC</span><a href="/mirror-2.pkg">Mirror</a>'
+                            '<a href="https://gofile.io/d/addon-fixture">GoFile</a></div>').encode(),
+                           headers={"Content-Type": "text/html"})
+            elif getattr(self.server, "pspkg_missing", False):
                 self.reply(b"<title>Missing</title>", 404, {"Content-Type": "text/html"})
             else:
                 headings = ["PPSA04029 v02.120 EUR PKG", "PPSA04029 v02.120 EUR PKG",
@@ -222,7 +288,8 @@ class Fixture(BaseHTTPRequestHandler):
                 markup = b'<button>Continue to Download</button>'
                 headers = {"Content-Type": "text/html"}
                 if verified:
-                    markup += b'<script>var CSRF_TOKEN = "fixture-csrf";</script>'
+                    self.server.resolver_opened = time.monotonic()
+                    markup += b'<script>const CSRF_TOKEN = "fixture-csrf"; var TOTAL = 0;</script>'
                     headers["Set-Cookie"] = "PHPSESSID=refreshed-fixture; Path=/; HttpOnly"
                 self.reply(markup, headers=headers)
             elif self.path.endswith("route=expired"):
@@ -315,11 +382,13 @@ class TorBoxRouting(unittest.TestCase):
     def run_download(self, hosters, *, cached=False, truncate=False, original_fails=False, explicit=None,
                      browser=False, processing=None, rejection=None, key="valid", interrupt=None,
                      transient=False, mirrors=False, pspkg=None, check_cache=False, archive_availability=False,
-                     account_only=False, enforce_minimum=False):
+                     account_only=False, enforce_minimum=False, create=None, paged_account=False, cache_issue=None):
         with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as fixture:
             fixture.base = f"http://127.0.0.1:{fixture.server_port}"
             fixture.calls = []
             fixture.check_cache = check_cache
+            fixture.paged_account = paged_account
+            fixture.cache_issue = cache_issue
             fixture.enforce_minimum = enforce_minimum
             fixture.cache_queries = []
             cache_url = "/pspkg-provider/buzzheavier.com/file.pkg" if pspkg else "/provider"
@@ -327,6 +396,8 @@ class TorBoxRouting(unittest.TestCase):
                                   if (cached and not account_only) or pspkg == "supported" else "")
             fixture.hosters = hosters
             fixture.downloads = []
+            fixture.create = create
+            fixture.new_item = None
             fixture.original_fails = original_fails
             fixture.truncate = truncate
             fixture.browser = browser or mirrors or archive_availability
@@ -351,6 +422,8 @@ class TorBoxRouting(unittest.TestCase):
                 drive.mkdir()
                 (drive / "homebrew").mkdir()
                 original_url = fixture.base + "/original"
+                if create:
+                    original_url += "?file=a%2Bb&part=1"
                 env = dict(os.environ, ORBIT_TEST_URL=original_url, ORBIT_TEST_SIZE=str(len(FILE)),
                            ORBIT_TEST_SOURCE="archive", ORBIT_TEST_TORBOX_URL=fixture.base)
                 env.pop("ORBIT_TEST_ALLOW_SMALL_TORBOX", None)
@@ -373,14 +446,17 @@ class TorBoxRouting(unittest.TestCase):
                         '<span class="dpx-group-label"><i></i> Base Game</span>' + anchor("5")
                     )
                     reveal["fields"]["999"] = '<a href="download.php?route=not-this-listing">Unrelated</a>'
+                    if pspkg == "supported":
+                        reveal["fields"]["3"] = '<span class="dpx-group-label">DLC</span>' + anchor("3")
                     if pspkg == "metadata":
                         reveal["fields"]["1"] = f'<a href="{fixture.base}{VIKING_PAGE}">Viki</a>'
                     if pspkg == "unavailable":
                         reveal["fields"]["6"] = anchor("6")
                     if pspkg in ("pages", "pages-missing", "verified"):
+                        handoffs = (*GTA_HANDOFFS, DIRECT_HANDOFF) if pspkg == "verified" else GTA_HANDOFFS
                         reveal["fields"] = {"29356": "".join(
-                            f'<a href="download.php?game_id=14552&amp;edition_id=29356&amp;link_id={link_id}">Provider</a>'
-                            for link_id in GTA_HANDOFFS)}
+                            f'<a href="download.php?edition_id=29356&amp;link_id={link_id}&amp;game_id=14552">Provider</a>'
+                            for link_id in handoffs)}
                     if pspkg.startswith("patches-"):
                         routes = ("1", "3", "2", "expired") if pspkg == "patches-ps5" else ("1", "3", "expired")
                         reveal["fields"] = {str(i): anchor(link) for i, link in enumerate(routes, 1)}
@@ -460,16 +536,42 @@ class TorBoxRouting(unittest.TestCase):
         status = wait_for(lambda: result if not (result := call("/browser"))["active"] else None)
         self.assertEqual(status["pspkgGameId"], release["gameId"])
         if mode == "verified":
-            choices = {link["handoffId"]: link for link in status["pspkgLinks"]}
+            choices = {link["handoffId"]: link for link in status["pspkgLinks"] if "handoffId" in link}
+            public = [link for link in status["pspkgLinks"] if "handoffId" not in link]
+            self.assertEqual([(link["contentKind"], link["providerHost"]) for link in public],
+                             [("addon", "buzzheavier.com")])
+            self.assertTrue(public[0]["optionId"])
             first = choices[GTA_HANDOFFS[0]]
             self.assertEqual(first["reason"], "")
             self.assertEqual(first["filename"], "CODENAME-VICE-Compressed.7z")
             self.assertEqual(first["sizeBytes"], 199_550_000_000)
             self.assertTrue(first["torboxAvailable"])
-            self.assertEqual(choices[GTA_HANDOFFS[1]]["reason"], "unsupported-provider")
+            external = choices[GTA_HANDOFFS[1]]
+            self.assertEqual((external["providerHost"], external["reason"], external["externalUrl"]),
+                             ("gofile.io", "", "https://gofile.io/d/not-supported"))
             self.assertEqual(choices[GTA_HANDOFFS[2]]["reason"], "verify-required")
+            self.assertTrue(first["optionId"])
+            self.assertTrue(external["optionId"])
+            self.assertNotEqual(choices[GTA_HANDOFFS[2]]["optionId"], first["optionId"])
+            direct = choices[DIRECT_HANDOFF]
+            self.assertEqual((direct["filename"], direct["sizeExact"], direct["reason"]), ("mirror-1.pkg", True, ""))
+            self.assertTrue(direct["optionId"])
             self.assertEqual(call("/downloads"), [])
             self.assertEqual(list((drive / "homebrew").iterdir()), [])
+            return
+        if mode == "public":
+            self.assertEqual([(r["contentKind"], r.get("filename")) for r in status["pspkgLinks"]],
+                             [("game", "mirror-1.pkg"), ("addon", "mirror-2.pkg"), ("addon", None)])
+            self.assertTrue(all(r.get("optionId") for r in status["pspkgLinks"]))
+            self.assertEqual(call("/downloads"), [])
+            addon = status["pspkgLinks"][-1]
+            self.assertEqual(addon["externalUrl"], "https://gofile.io/d/addon-fixture")
+            self.assertTrue(addon["torboxAvailable"])
+            call("/browser", {"action": "pspkg-download", "releaseId": release["id"],
+                              "linkId": addon["optionId"], "storageId": "desktop", "delivery": "torbox"})
+            job = wait_for(lambda: next((j for j in call("/downloads") if j["status"] in ("complete", "error")), None))
+            self.assertEqual((job["releaseId"], job["delivery"], job["status"]), (addon["optionId"], "torbox", "complete"), job)
+            self.assertIn("DLC", job["title"])
             return
         if mode in ("pages", "pages-missing"):
             self.assertIn("Grand Theft Auto VI", release["title"])
@@ -563,13 +665,16 @@ class TorBoxRouting(unittest.TestCase):
                          ("PPSA04029", "02.120", "EUR", "PKG"))
         self.assertEqual(link.get("torboxAvailable"), mode == "supported")
         self.assertEqual(bool(link.get("torboxCached")), mode == "supported")
+        if mode == "supported":
+            self.assertEqual(link["contentKind"], "addon")
         call("/browser", {"action": "pspkg-download", "releaseId": release["id"],
-                          "linkId": link["id"], "storageId": "desktop", "delivery": "torbox"})
+                          "linkId": link["optionId"], "storageId": "desktop", "delivery": "torbox"})
         browser = wait_for(lambda: value if not (value := call("/browser"))["active"] else None)
         self.assertEqual(browser["state"], "queued", browser)
         job = wait_for(lambda: next((j for j in call("/downloads") if
                                      j["status"] in ("complete", "error")), None))
         self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(job["releaseId"], link["optionId"])
         self.assertEqual(job["delivery"], "torbox" if mode == "supported" else "direct")
         self.assertEqual((drive / "homebrew" / job["filename"]).read_bytes(), FILE)
 
@@ -602,6 +707,9 @@ class TorBoxRouting(unittest.TestCase):
         self.assertNotIn("create", calls)
         self.assertNotIn("/original", calls)
 
+    def test_pspkg_resolves_public_game_and_dlc_without_verification(self):
+        self.run_download([{"domains": ["gofile.io"], "status": True}], pspkg="public")
+
     def test_pspkg_accepts_gta_vi_browser_handoffs_without_downloading(self):
         calls = self.run_download([{"domains": ["vikingfile.com"], "status": True}], pspkg="pages")
         for path in (VIKING_PAGE, SECOND_PAGE, FILE_REDIRECT):
@@ -612,7 +720,7 @@ class TorBoxRouting(unittest.TestCase):
     def test_pspkg_fetch_reuses_verification_for_metadata_only(self):
         calls = self.run_download([{"domains": ["vikingfile.com"], "status": True}], pspkg="verified")
         self.assertEqual([call for call in calls if call.startswith("resolve:")],
-                         ["resolve:" + link for link in GTA_HANDOFFS])
+                         ["resolve:" + link for link in (*GTA_HANDOFFS, DIRECT_HANDOFF)])
         self.assertIn(VIKING_PAGE, calls)
         self.assertNotIn("/original", calls)
         self.assertNotIn("create", calls)
@@ -699,28 +807,38 @@ class TorBoxRouting(unittest.TestCase):
                 self.assertFalse(call("/debrid")["connected"])
             else:
                 wait_for(lambda: call("/debrid")["connected"])
-        if cached:
-            fixture.downloads = [{
+        if cached or fixture.create:
+            item = {
                 "id": 2, "original_url": original_url,
                 "download_present": True, "download_finished": True,
                 "files": [{"id": 0, "short_name": "provider.pkg" if fixture.browser else release["filename"],
                            "size": len(FILE)}],
-            }]
+            }
+            if fixture.create:
+                fixture.new_item = item
+                if fixture.create == "previously-failed":
+                    fixture.downloads = [dict(item, id=1, download_state="failed", error="upstream failed")]
+            else:
+                fixture.downloads = [item]
+                if fixture.paged_account:
+                    others = [dict(item, id=i + 10, original_url=f"{fixture.base}/other/{i}",
+                                   files=[{"name": "x" * 1024}]) for i in range(1100)]
+                    fixture.downloads = others + [item]
         if fixture.check_cache:
             def metadata_done():
                 result = call("/community-metadata?ids=" + release["id"])
                 return result["files"][0] if not result["pending"] else None
 
             row = wait_for(metadata_done)
-            accepted_cache = cached and not fixture.enforce_minimum
+            accepted_cache = cached and not fixture.enforce_minimum and fixture.cache_issue in (None, "throttled")
             self.assertEqual(bool(row.get("torboxCached")), accepted_cache)
             self.assertEqual(row.get("torboxSizeBytes"), len(FILE) if accepted_cache else None)
             self.assertNotIn("create", fixture.calls)
             self.assertNotIn("/torbox-file", fixture.calls)
             if any(h["status"] for h in fixture.hosters):
                 digest = hashlib.md5(original_url.encode()).hexdigest()
-                self.assertEqual(fixture.cache_queries,
-                                 [{"format": ["object"], "list_files": ["true"], "hash": [digest]}])
+                query = {"format": ["object"], "list_files": ["true"], "hash": [digest]}
+                self.assertEqual(fixture.cache_queries, [query] * (2 if fixture.cache_issue == "throttled" else 1))
             else:
                 self.assertEqual(fixture.cache_queries, [])
             if fixture.original_fails:
@@ -743,6 +861,8 @@ class TorBoxRouting(unittest.TestCase):
         terminal = {"complete", "error", "cancelled"}
         if interrupt:
             wait_for(lambda: fixture.polls == 1 and call("/downloads")[0]["status"] == "queued")
+            phase = call("/downloads")[0]["deliveryPhase"]
+            self.assertEqual(phase, "Waiting to retry…" if fixture.rejection else "Processing on TorBox")
             if interrupt == "disconnect":
                 call("/debrid", {"action": "disconnect"})
                 terminal.add("paused")
@@ -757,12 +877,14 @@ class TorBoxRouting(unittest.TestCase):
             self.assertEqual(job["id"], job_id)
             return job if job["status"] in terminal else None
 
-        job = wait_for(finished)
+        if fixture.create == "queued":
+            wait_for(lambda: "queue" in fixture.calls and call("/downloads")[0]["deliveryPhase"] == "Processing on TorBox")
+        job = wait_for(finished, timeout=35 if fixture.create == "queued" else 15)
         if interrupt:
             self.assertEqual(job["status"], "cancelled" if interrupt == "cancel" else "paused")
-            self.assertEqual(fixture.calls, ["list"])
+            self.assertEqual(fixture.calls, ["list", "create"] if fixture.rejection else ["list"])
             return
-        uses_torbox = cached and not fixture.truncate and "/torbox-file" in fixture.calls
+        uses_torbox = (cached or fixture.create) and not fixture.truncate and "/torbox-file" in fixture.calls
         self.assertEqual(job["delivery"], "torbox" if uses_torbox else "direct")
         self.assertEqual(job["status"], "error" if fixture.original_fails and not uses_torbox else "complete", job)
         if job["status"] == "complete":
@@ -805,6 +927,20 @@ class TorBoxRouting(unittest.TestCase):
         self.assertEqual(calls.count("metadata-list"), 1)
         self.assertIn("/torbox-file", calls)
 
+    def test_account_item_beyond_first_thousand_supplies_metadata_and_download(self):
+        calls = self.run_download([{"domains": ["127.0.0.1"], "status": True}], browser=True,
+                                  cached=True, original_fails=True, check_cache=True, account_only=True,
+                                  paged_account=True)
+        self.assertGreaterEqual(calls.count("page:0"), 2)
+        self.assertIn("/torbox-file", calls)
+        self.assertNotIn("create", calls)
+
+    def test_cache_throttle_retries_and_mismatched_files_are_ignored(self):
+        for issue in ("throttled", "wrong-size", "wrong-name", "unsupported"):
+            with self.subTest(issue=issue):
+                self.run_download([{"domains": ["127.0.0.1"], "status": True}], browser=True,
+                                  cached=True, check_cache=True, cache_issue=issue)
+
     def test_processing_is_polled_before_using_the_cached_file(self):
         calls = self.run_download([{"domains": ["127.0.0.1"], "status": True}],
                                   cached=True, processing="ready")
@@ -817,6 +953,48 @@ class TorBoxRouting(unittest.TestCase):
                                   cached=True, processing="failed")
         self.assertEqual(calls[:3], ["list", "list", "/original"])
         self.assertNotIn("/torbox-file", calls)
+
+    def test_create_from_empty_account_polls_until_ready_or_failed(self):
+        hosters = [{"domains": ["127.0.0.1"], "status": True}]
+        for state, route in (("ready", "/torbox-file"), ("failed", "/original")):
+            with self.subTest(state=state):
+                calls = self.run_download(hosters, create="empty-account", processing=state)
+                self.assertEqual(calls[:5], ["list", "create", "list", "list", route])
+                self.assertEqual(calls.count("create"), 1)
+
+    def test_duplicate_or_lost_create_response_reconciles_without_resubmitting(self):
+        for reply in ("duplicate", "lost-response"):
+            with self.subTest(reply=reply):
+                calls = self.run_download([{"domains": ["127.0.0.1"], "status": True}],
+                                          create="empty-account", rejection=reply)
+                self.assertEqual(calls[:4], ["list", "create", "list", "/torbox-file"])
+                self.assertEqual(calls.count("create"), 1)
+
+    def test_created_id_can_take_time_to_appear(self):
+        calls = self.run_download([{"domains": ["127.0.0.1"], "status": True}], create="delayed-listing")
+        self.assertEqual(calls[:5], ["list", "create", "list", "list", "/torbox-file"])
+
+    def test_already_queued_uses_queue_hash_until_download_gets_its_web_id(self):
+        calls = self.run_download([{"domains": ["127.0.0.1"], "status": True}], create="queued")
+        self.assertEqual(calls.count("create"), 1)
+        self.assertIn("queue", calls)
+        self.assertIn("/torbox-file", calls)
+
+    def test_previous_failed_item_allows_new_create(self):
+        calls = self.run_download([{"domains": ["127.0.0.1"], "status": True}], create="previously-failed")
+        self.assertEqual(calls[:4], ["list", "create", "list", "/torbox-file"])
+
+    def test_rejection_with_retry_header_uses_original(self):
+        for code in ("ITEM_NOT_ALLOWED", "MONTHLY_LIMIT", "UNKNOWN_ERROR"):
+            with self.subTest(code=code):
+                calls = self.run_download([{"domains": ["127.0.0.1"], "status": True}], rejection=code)
+                self.assertEqual(calls[:3], ["list", "create", "/original"])
+
+    def test_request_throttle_waits_in_the_queue(self):
+        for code in ("RATE_LIMIT_EXCEEDED", "AUTH_UNAVAILABLE"):
+            with self.subTest(code=code):
+                self.run_download([{"domains": ["127.0.0.1"], "status": True}], rejection=code,
+                                  interrupt="cancel")
 
     def test_torbox_missing_falls_back_and_both_missing_terminates(self):
         hosters = [{"domains": ["127.0.0.1"], "status": True}]

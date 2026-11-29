@@ -138,7 +138,8 @@ static bool valid(const Release *r) {
         const char *provider = remote_browser_provider(r->remote_provider_page);
         if (!r->remote_page || !pspkg_platform(r->remote_catalog_id) ||
             strcmp(remote_browser_provider(r->browser_url), "pspkg") ||
-            !*provider || !strcmp(provider, "pspkg")) return false;
+            !strcmp(provider, "pspkg") || (!*provider &&
+            (!r->remote_choice[0] || !remote_pspkg_external_page(r->remote_provider_page)))) return false;
     }
     if (r->archive_password[0] && (!remote_page_pending(r) && !r->compression[0]))
         return false;
@@ -276,7 +277,8 @@ bool remote_archive_url(const char *url) {
 }
 
 bool remote_link_host(const Release *r, char *host, size_t cap) {
-    const char *url = provider_torbox_url(r);
+    char canonical[sizeof r->url];
+    const char *url = provider_torbox_url(r, canonical);
 #ifdef ORBIT_TEST
     if (!strncmp(url, "http://127.0.0.1:", 17)) {
         const char *path = strchr(url + 17, '/');
@@ -295,7 +297,7 @@ bool remote_link_host(const Release *r, char *host, size_t cap) {
 }
 
 bool remote_metadata_option(const Release *r) {
-    return remote_https_url(provider_torbox_url(r));
+    return remote_https_url(provider_link_url(r));
 }
 
 static int mirror_provider(const char *host);
@@ -327,13 +329,16 @@ static bool unsupported_label(const char *label) {
            token(label, "zstandard");
 }
 
-static bool multipart_label(const char *label) {
+const char *remote_multipart_number(const char *label) {
     for (const char *p = label; *p; p++) {
         if (p != label && isalnum((unsigned char)p[-1])) continue;
         size_t length = !strncasecmp(p, "part", 4) ? 4 : !strncasecmp(p, "volume", 6) ? 6 : 0;
-        if (length && isdigit((unsigned char)p[length + strspn(p + length, " ._-")])) return true;
+        if (length) {
+            const char *number = p + length + strspn(p + length, " #._-");
+            if (isdigit((unsigned char)*number)) return number;
+        }
     }
-    return false;
+    return NULL;
 }
 
 const char *remote_label_format(const char *label) {
@@ -482,6 +487,7 @@ const char *remote_browser_provider(const char *url) {
         {"vikingfile.com", "/f/", "", "vikingfile", 10, 10, false},
         {"vik1ngfile.site", "/f/", "", "vikingfile", 10, 10, false},
         {"vik1ngf1le.online", "/f/", "", "vikingfile", 10, 10, false},
+        {"v1kingf1le.online", "/f/", "", "vikingfile", 10, 10, false},
         {"1fichier.com", "/?", "", "1fichier", 20, 20, false},
         {"rootz.so", "/d/", "", "rootz", 4, 64, true},
         {"www.rootz.so", "/d/", "", "rootz", 4, 64, true},
@@ -586,6 +592,26 @@ bool remote_pspkg_provider_page(const char *url, char *out, size_t cap) {
     return *provider && strcmp(provider, "pspkg");
 }
 
+/* An external page explicitly published by PSPKG can be opened by the user
+ * or submitted to a covered TorBox host without probing it on the console. */
+bool remote_pspkg_external_page(const char *url) {
+    char host[254], address[sizeof ((PspkgLink *)0)->url];
+    size_t length = strcspn(url, "#");
+    if (length >= sizeof address || strlen(url) >= sizeof address || strncasecmp(url, "https://", 8)) return false;
+    for (const unsigned char *p = (const unsigned char *)url + length; *p; p++)
+        if (*p <= 32 || *p >= 127 || *p == '\\') return false;
+    memcpy(address, url, length);
+    address[length] = 0;
+    if (!remote_https_url(address) || address[8 + strcspn(address + 8, "/?:")] != '/' ||
+        !url_host(address, host, sizeof host)) return false;
+    const char *tld = strrchr(host, '.');
+    if (!tld || !isalpha((unsigned char)tld[1]) ||
+        strlen(host) != strspn(host, "abcdefghijklmnopqrstuvwxyz0123456789.-")) return false;
+    size_t n = strlen(host);
+    return strcmp(host, "pspkg.com") && (n < 10 || strcmp(host + n - 10, ".pspkg.com")) &&
+           strcmp(tld, ".local") && strcmp(tld, ".localhost") && strcmp(tld, ".internal");
+}
+
 /* Returns 1 for an excluded format and -1 when an option cannot be interpreted. */
 static int map_link(const cJSON *entry, const cJSON *link, const char *source_id, Release *r) {
     memset(r, 0, sizeof *r);
@@ -597,7 +623,7 @@ static int map_link(const cJSON *entry, const cJSON *link, const char *source_id
     const char *label = json_text(link, "label"), *provider = json_text(link, "name");
     const char *kind = json_text(link, "format");
     if (!*label) label = provider;
-    if (multipart_label(label) || cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(link, "multipart")) ||
+    if (remote_multipart_number(label) || cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(link, "multipart")) ||
         cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry, "multipart"))) return 2;
     const char *part_fields[] = {"part", "volume", "partNumber", "volumeNumber"};
     for (size_t i = 0; i < sizeof part_fields / sizeof *part_fields; i++) {
@@ -609,7 +635,7 @@ static int map_link(const cJSON *entry, const cJSON *link, const char *source_id
     const char *format = json_text(entry, "format"), *category = json_text(entry, "category");
     const char *edition = json_text(link, "edition");
     if (!*edition) edition = json_text(entry, "edition");
-    if (multipart_label(edition) || multipart_label(provider)) return 2;
+    if (remote_multipart_number(edition) || remote_multipart_number(provider)) return 2;
     if (unsupported_label(label) || unsupported_label(kind) || unsupported_label(edition) ||
         unsupported_label(format) || unsupported_label(category) || unsupported_label(provider) ||
         unsupported_label(json_text(link, "compression")) || unsupported_label(json_text(link, "assetCompression")) ||
@@ -654,7 +680,7 @@ static int map_link(const cJSON *entry, const cJSON *link, const char *source_id
     }
     if (!identifier(r->title_id)) return -1;
     if (*filename && unsupported_label(filename)) return 1;
-    if (*filename && multipart_label(filename)) return 2;
+    if (*filename && remote_multipart_number(filename)) return 2;
     const char *platform = json_text(entry, "platform");
     if (!*platform && pspkg) platform = pspkg;
     if ((*platform && strcasecmp(platform, "PS4") && strcasecmp(platform, "PS5")) ||
@@ -668,7 +694,7 @@ static int map_link(const cJSON *entry, const cJSON *link, const char *source_id
     if (!normalize_url(url, r->url, sizeof r->url)) return -1;
     bool has_path = remote_url_filename(r->url, path_name, sizeof path_name);
     if (has_path && unsupported_label(path_name)) return 1;
-    if (has_path && multipart_label(path_name)) return 2;
+    if (has_path && remote_multipart_number(path_name)) return 2;
     if (!strcmp(r->url, "https://datanodes.to/download")) return 1;
     const char *page_provider = remote_browser_provider(r->url);
     bool gated = pspkg && !strcmp(page_provider, "pspkg");
@@ -823,6 +849,36 @@ void padrino_catalog_clear(void) {
     padrino_title_count = 0;
 }
 
+const cJSON *padrino_packages(void) {
+    return cJSON_GetObjectItemCaseSensitive(padrino_snapshot, "packages");
+}
+
+/* Preserve curated artwork and use a different Padrino image for a missing backup. */
+const char *padrino_artwork(const cJSON *entry, const cJSON *game, const char *field) {
+    const char *current = json_text(entry, field);
+    if (*current || !game) return current;
+    const char *primary = !strcmp(field, "coverFallback") ? "cover" :
+                          !strcmp(field, "heroFallback") ? "hero" : NULL;
+    if (primary && *json_text(entry, primary)) {
+        const char *alternative = json_text(game, primary);
+        if (*alternative && strcmp(alternative, json_text(entry, primary))) return alternative;
+    }
+    return json_text(game, field);
+}
+
+static int compare_release_day(const void *key, const void *row) {
+    return strcmp(key, ((const struct ReleaseDay *)row)->id);
+}
+
+bool catalog_apply_release_day(cJSON *entry, const char *title_id) {
+    const struct ReleaseDay *day = bsearch(title_id, release_days, sizeof release_days / sizeof *release_days,
+                                           sizeof *release_days, compare_release_day);
+    if (!day) return true; /* Keep the release date supplied by Orbit. */
+    cJSON_DeleteItemFromObjectCaseSensitive(entry, "releaseDate");
+    return cJSON_AddStringToObject(entry, "releaseDate", day->day) &&
+           cJSON_AddStringToObject(entry, "releaseDateSource", day->atlas ? "atlas" : "padrino");
+}
+
 const cJSON *padrino_game(const char *title_id) {
     size_t first = 0, end = padrino_title_count;
     while (first < end) {
@@ -952,7 +1008,7 @@ static int mirror_variant(const Release *r, char *out, size_t cap) {
 #ifdef ORBIT_TEST
     /* Fixtures use one loopback server while retaining independent provider
      * identities for the mirror grouping and queue tests. */
-    const char *url = provider_torbox_url(r);
+    const char *url = provider_link_url(r);
     if (!strcmp(host, "127.0.0.1")) {
         const char *path = strchr(url + 17, '/');
         if (path && !strncmp(path, "/metadata/", 10)) {

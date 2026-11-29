@@ -4,6 +4,7 @@ HEADERS := $(wildcard backend/*.h)
 CPPFLAGS := -D_FILE_OFFSET_BITS=64 -Ibackend -Ilauncher -I.deps/cjson -I.deps/sqlite -Ibuild/generated
 CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-misleading-indentation
 HOST_CC ?= clang-19
+HOST_CXX ?= clang++-19
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
 PS5_CC := $(PS5_PAYLOAD_SDK)/bin/prospero-clang
 PS5_LIB := $(PS5_PAYLOAD_SDK)/target/user/homebrew
@@ -14,10 +15,10 @@ PAYLOAD_CC = $(PS5_CC) $(CPPFLAGS) $(CFLAGS) -DORBIT_INSTALL_LAUNCHER -Wno-unrea
 # The SDK opens DT_NEEDED libraries in order. AppInst uses Ipmi internally;
 # retain and load Ipmi first even though Orbit does not call its API directly.
 PS5_LAUNCHER_LIBS := -Wl,--push-state,--no-as-needed -lSceIpmi -Wl,--pop-state -lSceUserService -lSceAppInstUtil
-PS5_ARCHIVE_DEPS := build/sqlite-ps5.o build/sevenzip-ps5.o .deps/7zip-ps5/liborbit7zip.a build/unrar-ps5.o .deps/unrar-ps5/liborbitunrar.a
-HOST_ARCHIVE_DEPS := build/sqlite-host.o build/sevenzip-host.o .deps/7zip-host/liborbit7zip.a build/unrar-host.o .deps/unrar-host/liborbitunrar.a
-ARCHIVE_LIBS := build/sqlite-ps5.o -larchive -llzma -lbz2 -lz build/sevenzip-ps5.o -Wl,--whole-archive .deps/7zip-ps5/liborbit7zip.a -Wl,--no-whole-archive build/unrar-ps5.o .deps/unrar-ps5/liborbitunrar.a -lc++ -lc++abi -lunwind
-HOST_ARCHIVE_LIBS := build/sqlite-host.o -L/usr/local/lib -l:libarchive.a -llzma -lbz2 -lz build/sevenzip-host.o -Wl,--whole-archive .deps/7zip-host/liborbit7zip.a -Wl,--no-whole-archive build/unrar-host.o .deps/unrar-host/liborbitunrar.a -lstdc++
+PS5_ARCHIVE_DEPS := build/sqlite-ps5.o build/sevenzip-ps5.o .deps/7zip-ps5/liborbit7zip.a build/unrar-ps5.o .deps/unrar-ps5/libunrar.a
+HOST_ARCHIVE_DEPS := build/sqlite-host.o build/sevenzip-host.o .deps/7zip-host/liborbit7zip.a build/unrar-host.o .deps/unrar-host/libunrar.a
+ARCHIVE_LIBS := build/sqlite-ps5.o -larchive -llzma -lbz2 -lz build/sevenzip-ps5.o -Wl,--whole-archive .deps/7zip-ps5/liborbit7zip.a -Wl,--no-whole-archive build/unrar-ps5.o .deps/unrar-ps5/libunrar.a -lc++ -lc++abi -lunwind
+HOST_ARCHIVE_LIBS := build/sqlite-host.o -L/usr/local/lib -l:libarchive.a -llzma -lbz2 -lz build/sevenzip-host.o -Wl,--whole-archive .deps/7zip-host/liborbit7zip.a -Wl,--no-whole-archive build/unrar-host.o .deps/unrar-host/libunrar.a -lstdc++
 PAYLOAD_LIBS := -L$(PS5_LIB)/lib -lcurl -lmicrohttpd -lssl -lcrypto $(ARCHIVE_LIBS) $(PS5_LAUNCHER_LIBS)
 PS5_FS_WRAPS := -Wl,--wrap=openat -Wl,--wrap=mkdirat -Wl,--wrap=fstatat -Wl,--wrap=linkat -Wl,--wrap=renameat -Wl,--wrap=unlinkat -Wl,--wrap=futimens
 .PHONY: host payload payload-core test-backend test-launcher test-payload-imports test-updates
@@ -39,22 +40,22 @@ build/sevenzip-host.o: backend/sevenzip.cpp backend/sevenzip.h .deps/7zip-host/l
 build/sevenzip-ps5.o: backend/sevenzip.cpp backend/sevenzip.h .deps/7zip-ps5/liborbit7zip.a
 	$(PS5_PAYLOAD_SDK)/bin/prospero-clang++ -std=c++17 -O2 -Wall -Wextra -Werror -I.deps/7zip/CPP -c $< -o $@
 # RARLAB's UnRAR for RAR archives (multithreaded unpacking); see tools/build-unrar.sh.
-UNRAR_FLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-dangling-else -Wno-logical-op-parentheses -Wno-switch -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-deprecated-copy -Wno-missing-field-initializers -Wno-sign-compare -Ibackend -isystem .deps/unrar -DRARDLL -DRAR_SMP -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
-.deps/unrar-host/liborbitunrar.a: tools/build-unrar.sh tools/patch-unrar.py
-	bash tools/build-unrar.sh host
-.deps/unrar-ps5/liborbitunrar.a: tools/build-unrar.sh tools/patch-unrar.py
-	bash tools/build-unrar.sh ps5
-build/unrar-host.o: backend/unrar.cpp backend/unrar.h backend/sevenzip.h .deps/unrar-host/liborbitunrar.a
+UNRAR_FLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-dangling-else -Wno-logical-op-parentheses -Wno-switch -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-deprecated-copy -Wno-missing-field-initializers -Wno-sign-compare -Ibackend -DRARDLL -DRAR_SMP -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
+.deps/unrar-host/libunrar.a: tools/build-unrar.sh
+	HOST_CXX="$(HOST_CXX)" bash tools/build-unrar.sh host
+.deps/unrar-ps5/libunrar.a: tools/build-unrar.sh
+	PS5_PAYLOAD_SDK="$(PS5_PAYLOAD_SDK)" bash tools/build-unrar.sh ps5
+build/unrar-host.o: backend/unrar.cpp backend/unrar.h backend/sevenzip.h .deps/unrar-host/libunrar.a
 	@mkdir -p build
-	clang++-19 $(UNRAR_FLAGS) -DORBIT_DESKTOP -c $< -o $@
-build/unrar-ps5.o: backend/unrar.cpp backend/unrar.h backend/sevenzip.h .deps/unrar-ps5/liborbitunrar.a
+	$(HOST_CXX) $(UNRAR_FLAGS) -isystem .deps/unrar-host/src -DORBIT_DESKTOP -c $< -o $@
+build/unrar-ps5.o: backend/unrar.cpp backend/unrar.h backend/sevenzip.h .deps/unrar-ps5/libunrar.a
 	@mkdir -p build
-	$(PS5_PAYLOAD_SDK)/bin/prospero-clang++ $(UNRAR_FLAGS) -c $< -o $@
+	$(PS5_PAYLOAD_SDK)/bin/prospero-clang++ $(UNRAR_FLAGS) -isystem .deps/unrar-ps5/src -c $< -o $@
 build/orbit-host build/orbit-test build/orbit-api-recovery-test build/orbit-transfer-benchmark-test: $(HOST_ARCHIVE_DEPS)
 build/orbit_runtime.elf build/orbit_store.elf build/orbit_core.elf build/orbit_transfer_benchmark.elf: $(PS5_ARCHIVE_DEPS)
 build/generated/messages.h: tools/embed-messages.py backend/notify.c $(wildcard i18n/*.json)
 	python3 tools/embed-messages.py
-build/generated/padrino.h: tools/import_padrino.py catalog/padrino.json.gz
+build/generated/padrino.h: tools/import_padrino.py catalog/padrino.json.gz catalog/atlas-release-dates.json
 	python3 tools/import_padrino.py --embed $@
 build/generated/network.h build/generated/launcher.h &: tools/embed-launcher.py config/network.json launcher/sce_sys/param.json launcher/sce_sys/icon0.png
 	python3 tools/embed-launcher.py
@@ -101,6 +102,7 @@ test-storage: build/orbit-storage-test
 
 .PHONY: test-art
 test-art: build/orbit-test
+	python3 tests/library_icons_integration.py
 	python3 tests/art_integration.py
 
 .PHONY: test-announcements
@@ -218,6 +220,7 @@ test-files: build/orbit-test
 
 .PHONY: test-library
 test-library: build/orbit-host build/orbit-test
+	python3 tests/library_replacement_test.py
 	python3 tests/library_integration.py
 	python3 tests/library_actions.py
 	python3 tests/library_verified_move.py
@@ -287,6 +290,7 @@ build/orbit-pspkg-test: backend/pspkg.c backend/pspkg.h tests/pspkg_driver.c
 .PHONY: test-pspkg
 test-pspkg: build/orbit-pspkg-test
 	./build/orbit-pspkg-test
-build/orbit-remote-catalog-test: $(REMOTE_TEST_SOURCES) $(HEADERS) build/generated/catalog.h build/generated/ca.h build/generated/network.h build/generated/padrino.h
+REMOTE_TEST_SOURCES += backend/art.c backend/art_disk.c
+build/orbit-remote-catalog-test: $(REMOTE_TEST_SOURCES) $(HEADERS) build/generated/catalog.h build/generated/ca.h build/generated/network.h build/generated/launcher.h build/generated/padrino.h
 	@mkdir -p build
 	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -DORBIT_DESKTOP -DORBIT_TEST -DORBIT_REMOTE_TEST_CLOCK $(REMOTE_TEST_SOURCES) -o $@ $(LDFLAGS) -lcurl -lcrypto -lz -lpthread -lm

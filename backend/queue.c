@@ -223,7 +223,7 @@ bool job_assign_remote_file_locked(Job *j, const Release *file, char *err, size_
 }
 /* Never orphan a kept partial file. Removing a history record deletes no disk files. */
 static bool removable(const Job *j) {
-    if (j->history_removing) return false;
+    if (j->history_removing || j->replacement.phase[0]) return false;
     if (!strcmp(j->status, "complete"))
         return true;
     if (strcmp(j->status, "cancelled"))
@@ -331,7 +331,8 @@ int history_clear_locked(const cJSON *input, char *err, size_t cap) {
 }
 static int create_locked(const Release *r, const char *sid, const Storage *pin,
                          const char *etag, const char *modified, bool dry_run, const char *delivery,
-                         const Release *recovery, char *err, size_t cap, Job **result) {
+                         const Release *recovery, const struct LibraryReplacement *replacement,
+                         char *err, size_t cap, Job **result) {
     const char *rid = r ? r->id : "";
     if (orbit.stop) {
         copy_text(err, cap, "Orbit is stopping. Reconnect after restarting it.");
@@ -481,6 +482,7 @@ static int create_locked(const Release *r, const char *sid, const Storage *pin,
         return 409;
     }
     Job j = delivery_job;
+    if (replacement) { j.replacement = *replacement; j.auto_install = true; }
     j.release = *r;
     j.keep_packed = packed;
     copy_text(j.etag, sizeof j.etag, etag ? etag : "");
@@ -491,7 +493,7 @@ static int create_locked(const Release *r, const char *sid, const Storage *pin,
     copy_text(j.storage_id, sizeof j.storage_id, sid);
     copy_text(j.root, sizeof j.root, s->root);
     copy_text(j.filename, sizeof j.filename, r->filename);
-    copy_text(j.status, sizeof j.status, "queued");
+    copy_text(j.status, sizeof j.status, replacement ? "paused" : "queued");
     j.device = s->device;
     j.inode = s->inode;
     j.total = r->size;
@@ -504,13 +506,18 @@ static int create_locked(const Release *r, const char *sid, const Storage *pin,
     snprintf(partial, sizeof partial, "%s.part", j.filename);
     struct stat st;
     bool absent = !j.filename[0] || (fstatat(dir, j.filename, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT);
+    if (replacement && !absent) {
+        char output[1024];
+        int n = snprintf(output, sizeof output, "%s/homebrew/%s", s->root, j.filename);
+        absent = n > 0 && n < (int)sizeof output && !strcmp(output, replacement->path);
+    }
     bool leftover = false;
     if (j.filename[0] && absent && fstatat(dir, partial, &st, AT_SYMLINK_NOFOLLOW) == 0) {
         /* A download that failed before its first byte (TorBox couldn't prepare the
          * file, say) leaves an empty .part, and removing that download from the list
          * keeps it. A new download may take over an empty one that no download in the
          * list still has; one with bytes in it, or one a download still has, stays. */
-        leftover = S_ISREG(st.st_mode) && st.st_size == 0;
+        leftover = !replacement && S_ISREG(st.st_mode) && st.st_size == 0;
         for (size_t i = 0; leftover && i < orbit.job_count; i++)
             if (orbit.jobs[i].id[0] && strcmp(orbit.jobs[i].status, "complete") &&
                 job_paths_overlap(&orbit.jobs[i], &destination))
@@ -559,6 +566,19 @@ static int create_locked(const Release *r, const char *sid, const Storage *pin,
     diagnostics_event_locked("queued", *result, 0, 0);
     return 201;
 }
+int job_create_replacement_locked(const Release *r, const Storage *drive,
+                                  const struct LibraryReplacement *replacement, bool preview,
+                                  char *err, size_t cap, Job **result) {
+    for (size_t i = 0; i < orbit.job_count; i++)
+        if (orbit.jobs[i].replacement.phase[0]) {
+            copy_text(err, cap, "Another Library operation is in progress. Wait for it to finish."); return 409;
+        }
+    if (r->compression[0] && (!orbit.extract_archives || !r->extracted_size)) {
+        copy_text(err, cap, "Enable extraction and choose a build with a known extracted size."); return 409;
+    }
+    return create_locked(r, drive->id, drive, NULL, NULL, preview, "direct", NULL, replacement, err, cap, result);
+}
+
 int job_create_locked(const char *rid, const char *sid, char *err, size_t cap, Job **result) {
     return job_create_delivery_locked(rid, sid, NULL, err, cap, result);
 }
@@ -570,15 +590,15 @@ int job_create_delivery_locked(const char *rid, const char *sid, const char *del
     const Release *r = release_find(rid);
     const char *method = delivery && *delivery ? delivery :
                          debrid_default_locked(r) ? "torbox" : "direct";
-    return create_locked(r, sid, NULL, NULL, NULL, false, method, NULL, err, cap, result);
+    return create_locked(r, sid, NULL, NULL, NULL, false, method, NULL, NULL, err, cap, result);
 }
 int job_create_torbox_recovery_locked(const Release *r, const Release *route, const Storage *storage,
                                       char *err, size_t cap, Job **result) {
     if (!source_enabled_locked(route) || !debrid_link_covered_locked(route)) return 409;
-    return create_locked(r, storage->id, storage, NULL, NULL, false, "torbox", route, err, cap, result);
+    return create_locked(r, storage->id, storage, NULL, NULL, false, "torbox", route, NULL, err, cap, result);
 }
 int job_check_capture_locked(const Release *r, const Storage *s, char *err, size_t cap) {
-    return create_locked(r, s->id, s, NULL, NULL, true, "direct", NULL, err, cap, NULL);
+    return create_locked(r, s->id, s, NULL, NULL, true, "direct", NULL, NULL, err, cap, NULL);
 }
 int job_create_captured_locked(const Release *r, const Storage *s, const char *etag,
                                const char *modified, char *err, size_t cap, Job **result) {
@@ -588,7 +608,7 @@ int job_create_captured_locked(const Release *r, const Storage *s, const char *e
         copy_text(err, cap, "The provider file has not been validated.");
         return 409;
     }
-    return create_locked(r, s->id, s, etag, modified, false, "direct", NULL, err, cap, result);
+    return create_locked(r, s->id, s, etag, modified, false, "direct", NULL, NULL, err, cap, result);
 }
 int job_create_pspkg_torbox_locked(const Release *r, const Storage *s,
                                    char *err, size_t cap, Job **result) {
@@ -596,7 +616,8 @@ int job_create_pspkg_torbox_locked(const Release *r, const Storage *s,
         (strcmp(r->remote_catalog_id, PSPKG_PS5_SOURCE) &&
          strcmp(r->remote_catalog_id, PSPKG_PS4_SOURCE)) ||
         strcmp(remote_browser_provider(r->browser_url), "pspkg") ||
-        !r->remote_provider_page[0] || !*remote_browser_provider(r->remote_provider_page) ||
+        !r->remote_provider_page[0] || (!*remote_browser_provider(r->remote_provider_page) &&
+        (!r->remote_choice[0] || !remote_pspkg_external_page(r->remote_provider_page))) ||
         !strcmp(remote_browser_provider(r->remote_provider_page), "pspkg") || !debrid_link_covered_locked(r)) {
         copy_text(err, cap, "TorBox does not support this PSPKG provider.");
         return 409;
@@ -605,14 +626,14 @@ int job_create_pspkg_torbox_locked(const Release *r, const Storage *s,
      * provider page has no direct file yet, so reject that case up front. */
     Job prepared = {0};
     if (debrid_prepare_locked(r, &prepared, err, cap) != 200) return 409;
-    return create_locked(r, s->id, s, NULL, NULL, false, "torbox", NULL, err, cap, result);
+    return create_locked(r, s->id, s, NULL, NULL, false, "torbox", NULL, NULL, err, cap, result);
 }
 int job_create_link_locked(const Release *r, const Storage *s, const char *etag,
                            const char *modified, char *err, size_t cap, Job **result) {
     if (!link_release_valid(r)) {
         copy_text(err, cap, "This link didn't give Orbit a file it can save."); return 400;
     }
-    return create_locked(r, s->id, s, etag, modified, false, "direct", NULL, err, cap, result);
+    return create_locked(r, s->id, s, etag, modified, false, "direct", NULL, NULL, err, cap, result);
 }
 bool job_can_replace_link(const Job *j) {
     return j && !strcmp(j->release.source, "link") && !job_active(j) &&
@@ -648,7 +669,7 @@ int job_replace_link_locked(Job *j, const Release *r, const char *etag, const ch
     return 200;
 }
 bool job_can_refresh_link(const Job *j) {
-    return j && (!strcmp(j->status, "paused") || !strcmp(j->status, "error")) &&
+    return j && !job_awaits_replacement(j) && (!strcmp(j->status, "paused") || !strcmp(j->status, "error")) &&
         !j->browser_pending &&
         !j->archive_ready && !(j->release.compression[0] && j->received >= j->total) &&
         strcmp(j->delivery, "torbox") &&
@@ -716,6 +737,10 @@ int job_password_locked(Job *j, const char *password, char *err, size_t cap) {
     return code;
 }
 int job_action_locked(Job *j, const char *action, bool remove, char *err, size_t cap) {
+    if (job_awaits_replacement(j) ||
+        (j->replacement.phase[0] && (!strcmp(action, "remove") || !strcmp(action, "forget") || !strcmp(action, "delete")))) {
+        copy_text(err, cap, "Finish or cancel the replacement in Library."); return 409;
+    }
     if (j->history_removing) { copy_text(err, cap, "Wait for file removal to finish."); return 409; }
     browser_job_changed_locked(j->id);
     if (orbit.stop) {

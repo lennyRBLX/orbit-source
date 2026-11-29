@@ -4,6 +4,7 @@
 #include "provider_network.h"
 #include "remote_sources.h"
 #include <curl/curl.h>
+#include <curl/mprintf.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -21,7 +22,9 @@
 #define HOST_TTL 600
 #define HOST_COUNT 5
 #define CACHE_PATH "/webdl/checkcached?"
-#define WEB_LIST_PATH "/webdl/mylist?limit=1000"
+#define WEB_LIST_PATH "/webdl/mylist?"
+#define QUEUE_PATH "/queued/getqueued?"
+#define PAGE_SIZE 64
 #define TORBOX_SMALL_FILE "TorBox reported a file under 0.5 GB."
 /* How long TorBox gets to list a download whose create answer was lost before Orbit
  * decides the request never arrived and sends it again. */
@@ -144,7 +147,7 @@ static bool state_has(const char *state, const char *word) {
  * such as "failed (...)". */
 static bool failed_state(const char *state) {
     return state_has(state, "fail") || state_has(state, "error") || state_has(state, "cancel") ||
-           state_has(state, "unavailable") || state_has(state, "unsupported");
+           state_has(state, "unavailable") || state_has(state, "unsupported") || state_has(state, "expired");
 }
 static time_t stall_limit(void) {
 #ifdef ORBIT_TEST
@@ -172,14 +175,18 @@ static bool stalled(Job *job, const cJSON *item, const char *state) {
     pthread_mutex_unlock(&orbit.mutex);
     return expired;
 }
+static bool request_throttled(long status, const char *code) {
+    return status == 429 && (!*code || !strcmp(code, "RATE_LIMIT_EXCEEDED"));
+}
 static void message(const cJSON *json, long status, char *err, size_t cap) {
     const char *code = json_text(json, "error");
     const char *text = !strcmp(code, "BAD_TOKEN") || !strcmp(code, "NO_AUTH")
         ? "TorBox rejected the API key. Reconnect your account."
-        : status == 429 ? "TorBox rate limit reached. Wait before retrying."
-        : !strcmp(code, "PLAN_RESTRICTED_FEATURE") ? "Your TorBox plan does not include this download feature."
+        : request_throttled(status, code) ? "TorBox rate limit reached. Wait before retrying."
+        : status == 429 ? "Your TorBox account has reached a download limit."
+        : !strcmp(code, "PLAN_RESTRICTED_FEATURE") || !strcmp(code, "UPGRADE_REQUIRED") ? "Your TorBox plan does not include this download feature."
         : !strcmp(code, "DOWNLOAD_TOO_LARGE") ? "This file exceeds your TorBox download limit."
-        : status == 401 || status == 403 ? "TorBox rejected the API key. Reconnect your account."
+        : status == 401 || !strcmp(code, "AUTH_ERROR") ? "TorBox rejected the API key. Reconnect your account."
         : !strcmp(code, "ITEM_NOT_FOUND") ? "This download is no longer in your TorBox account."
         : !strcmp(code, "DUPLICATE_ITEM") ? "This link is already in your TorBox account. Retry to check it."
         : "TorBox could not prepare this file. Check your account and try again.";
@@ -196,17 +203,14 @@ static cJSON *call(const char *key, const char *path, const char *link, bool bea
     Reply reply = {.job = job};
     CURL *curl = curl_easy_init(); struct curl_slist *h = NULL;
     if (!curl) { copy_text(err, cap, "Could not initialize TorBox HTTPS."); return NULL; }
-    curl_mime *form = NULL;
     if (link) {
-        form = curl_mime_init(curl);
-        curl_mimepart *url_part = form ? curl_mime_addpart(form) : NULL;
-        curl_mimepart *queued_part = form ? curl_mime_addpart(form) : NULL;
-        if (!url_part || !queued_part || curl_mime_name(url_part, "link") ||
-            curl_mime_data(url_part, link, CURL_ZERO_TERMINATED) || curl_mime_name(queued_part, "as_queued") ||
-            curl_mime_data(queued_part, "false", CURL_ZERO_TERMINATED) ||
-            curl_easy_setopt(curl, CURLOPT_MIMEPOST, form)) {
+        char *escaped = curl_easy_escape(curl, link, 0);
+        char *form = escaped ? curl_maprintf("link=%s&as_queued=false", escaped) : NULL;
+        bool ok = form && curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, form) == CURLE_OK;
+        curl_free(form);
+        curl_free(escaped);
+        if (!ok) {
             curl_easy_cleanup(curl);
-            curl_mime_free(form);
             if (outcome) *outcome = DEBRID_FAILED;
             copy_text(err, cap, "Could not prepare the TorBox request.");
             return NULL;
@@ -248,22 +252,31 @@ static cJSON *call(const char *key, const char *path, const char *link, bool bea
     CURLcode rc = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &reply.status);
     curl_easy_cleanup(curl);
-    curl_mime_free(form);
     for (struct curl_slist *p = h; p; p = p->next) OPENSSL_cleanse(p->data, strlen(p->data));
     curl_slist_free_all(h); OPENSSL_cleanse(url, sizeof url);
     cJSON *json = rc == CURLE_OK && reply.body ? cJSON_Parse(reply.body) : NULL;
     if (reply.body) { OPENSSL_cleanse(reply.body, reply.length); free(reply.body); }
     bool success_status = reply.status >= 200 && reply.status < 300;
+    const char *code = json_text(json, "error");
+    /* mylist reports an empty result as 404/ITEM_NOT_FOUND, even for a new account. */
+    if (rc == CURLE_OK && reply.status == 404 &&
+        (!strncmp(path, WEB_LIST_PATH, sizeof WEB_LIST_PATH - 1) || !strncmp(path, QUEUE_PATH, sizeof QUEUE_PATH - 1)) &&
+        !strcmp(code, "ITEM_NOT_FOUND") && cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(json, "data")))
+        return json;
     if (rc != CURLE_OK || !success_status || !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "success"))) {
-        if (reply.status == 429 && reply.retry_at < time(NULL) + 60) reply.retry_at = time(NULL) + 60;
-        if (reply.retry_at > *retry) *retry = reply.retry_at;
-        /* A complete rejection can be retried. A lost response or server failure
-           may have created a remote item, so the queue must reconcile first. */
-        const char *code = json_text(json, "error");
+        /* TorBox also sends Retry-After with ordinary responses. Only a request
+         * throttle should delay the next create; account quotas are rejections. */
+        bool throttled = request_throttled(reply.status, code);
+        if (throttled) {
+            if (reply.retry_at <= time(NULL)) reply.retry_at = time(NULL) + 60;
+            if (reply.retry_at > *retry) *retry = reply.retry_at;
+        }
         bool refused = rc == CURLE_OK && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(json, "success"));
-        bool removed = link && refused && strcmp(code, "ENDPOINT_NOT_FOUND") &&
-                       (source_removed(json_text(json, "detail")) || !strcmp(code, "SOURCE_NOT_FOUND") ||
-                        !strcmp(code, "FILE_NOT_FOUND"));
+        bool removed = link && refused && (!strcmp(code, "SOURCE_NOT_FOUND") || !strcmp(code, "FILE_NOT_FOUND") ||
+                       ((!*code || !strcmp(code, "LINK_OFFLINE") || !strcmp(code, "UNKNOWN_ERROR")) &&
+                        source_removed(json_text(json, "detail"))));
+        bool duplicate = link && refused && (!strcmp(code, "DUPLICATE_ITEM") ||
+                         (!strcmp(code, "DIFF_ISSUE") && state_has(json_text(json, "detail"), "already queued")));
         bool invalid_key = rc == CURLE_OK &&
             (reply.status == 401 || !strcmp(code, "BAD_TOKEN") || !strcmp(code, "NO_AUTH"));
         if (invalid_key && job) {
@@ -273,11 +286,13 @@ static cJSON *call(const char *key, const char *path, const char *link, bool bea
         }
         if (outcome) {
             if (removed) *outcome = DEBRID_MISSING;
-            else if (reply.status == 429 || (*retry > time(NULL) && !invalid_key))
-                *outcome = DEBRID_PROCESSING;
-            else if (rc == CURLE_OK && (invalid_key || reply.status == 400 || reply.status == 403 ||
-                     reply.status == 404 || reply.status == 410 || reply.status == 422 ||
-                     (success_status && refused && strcmp(code, "DUPLICATE_ITEM"))))
+            else if (throttled) *outcome = DEBRID_PROCESSING;
+            else if (link && reply.status == 503) {
+                if (refused && !strcmp(code, "AUTH_UNAVAILABLE")) *outcome = DEBRID_RETRY_CREATE;
+                if (reply.retry_at > *retry) *retry = reply.retry_at;
+            }
+            else if (!duplicate && rc == CURLE_OK && ((reply.status >= 400 && reply.status < 500) ||
+                     (refused && (link || success_status)) || invalid_key))
                 *outcome = DEBRID_FAILED;
         }
         if (rc != CURLE_OK) copy_text(err, cap, halted(job) ? "TorBox request stopped." : "Could not reach TorBox. Check your connection and retry.");
@@ -345,11 +360,12 @@ static void check_account(const char *key) {
     bool available[HOST_COUNT] = {0}; int64_t limits[HOST_COUNT] = {0};
     DebridHost *community_hosts = NULL;
     size_t community_count = 0;
-    cJSON *user = call(key, "/user/me?settings=false", NULL, true, NULL, &retry, err, sizeof err, NULL);
+    DebridResult outcome;
+    cJSON *user = call(key, "/user/me?settings=false", NULL, true, NULL, &retry, err, sizeof err, &outcome);
     bool ok = user && account_hash(cJSON_GetObjectItemCaseSensitive(user, "data"), account);
     cJSON_Delete(user);
     if (!ok && !err[0]) copy_text(err, sizeof err, "TorBox returned an invalid account response.");
-    cJSON *hosters = ok ? call(key, "/webdl/hosters", NULL, true, NULL, &retry, err, sizeof err, NULL) : NULL;
+    cJSON *hosters = ok ? call(key, "/webdl/hosters", NULL, true, NULL, &retry, err, sizeof err, &outcome) : NULL;
     const cJSON *hosts = cJSON_GetObjectItemCaseSensitive(hosters, "data"), *host;
     ok = ok && cJSON_IsArray(hosts);
     if (ok) {
@@ -430,8 +446,9 @@ static void check_account(const char *key) {
     }
     copy_text(debrid.error, sizeof debrid.error, err);
     if (retry > debrid.retry_at) debrid.retry_at = retry;
-    debrid.next_check = time(NULL) + (ok ? HOST_TTL - 60 : 60);
-    if (debrid.next_check < debrid.retry_at) debrid.next_check = debrid.retry_at;
+    bool retry_saved = debrid.key[0] && (outcome != DEBRID_FAILED || strcmp(key, debrid.key));
+    debrid.next_check = ok || retry_saved ? time(NULL) + (ok ? HOST_TTL - 60 : 60) : 0;
+    if (debrid.next_check && debrid.next_check < debrid.retry_at) debrid.next_check = debrid.retry_at;
     debrid.busy = false;
     remote_torbox_changed_locked();
     pthread_mutex_unlock(&orbit.mutex);
@@ -441,7 +458,7 @@ static void *worker(void *unused) {
     (void)unused;
     pthread_mutex_lock(&orbit.mutex);
     while (!debrid.stop && !orbit.stop) {
-        if (!debrid.busy && debrid.connected && debrid.key[0] && time(NULL) >= debrid.next_check) {
+        if (!debrid.busy && debrid.next_check && debrid.key[0] && time(NULL) >= debrid.next_check) {
             copy_text(debrid.pending_key, sizeof debrid.pending_key, debrid.key);
             debrid.busy = debrid.check = true;
         }
@@ -585,6 +602,7 @@ unsigned debrid_cache_revision_locked(const Release *r) {
 }
 
 static bool item_ready(const cJSON *item);
+static bool item_failed(const cJSON *item);
 
 static const char *web_filename(const cJSON *file) {
     const char *name = json_text(file, "short_name");
@@ -610,11 +628,52 @@ bool debrid_size_allowed(int64_t size) {
 static int64_t web_file_size(const Release *r, const cJSON *file, const char *name) {
     int64_t size;
     if (!identifier(file, "size", &size) || !size) return 0;
-    if (!debrid_size_allowed(size)) return size;
     if (r->size > 0 && r->size != size) return 0;
     if (r->filename[0] && !release_filename_matches(r, name)) return 0;
     Release candidate = *r;
     return remote_provider_file_format(&candidate, name, NULL) ? 0 : size;
+}
+
+/* Page through summaries so unrelated downloads' file lists cannot overflow the
+ * response limit. Only a matching ready download needs its detailed record. */
+static cJSON *list_page(const char *key, bool queued, size_t offset, bool fresh, Job *job,
+                        time_t *retry, char *err, size_t cap, DebridResult *outcome) {
+    char path[160];
+    snprintf(path, sizeof path, "%s&limit=%u&offset=%zu%s",
+             queued ? QUEUE_PATH "type=webdl" : WEB_LIST_PATH "files=false",
+             (unsigned)PAGE_SIZE, offset, fresh ? "&bypass_cache=true" : "");
+    cJSON *reply = call(key, path, NULL, true, job, retry, err, cap, outcome);
+    if (!reply) return NULL;
+    cJSON *items = cJSON_DetachItemFromObjectCaseSensitive(reply, "data");
+    cJSON_Delete(reply);
+    if (cJSON_IsArray(items)) return items;
+    bool empty = cJSON_IsNull(items);
+    cJSON_Delete(items);
+    return empty ? cJSON_CreateArray() : NULL;
+}
+
+static bool download_by_id(const char *key, int64_t id, Job *job, time_t *retry,
+                           char *err, size_t cap, DebridResult *outcome, cJSON **item) {
+    char path[96];
+    snprintf(path, sizeof path, WEB_LIST_PATH "id=%lld&bypass_cache=true", (long long)id);
+    cJSON *reply = call(key, path, NULL, true, job, retry, err, cap, outcome);
+    *item = NULL;
+    if (!reply) return false;
+    cJSON *data = cJSON_GetObjectItemCaseSensitive(reply, "data");
+    bool valid = cJSON_IsObject(data) || cJSON_IsArray(data) || cJSON_IsNull(data);
+    if (cJSON_IsObject(data)) *item = cJSON_DetachItemViaPointer(reply, data);
+    else if (cJSON_IsArray(data)) {
+        cJSON *entry;
+        cJSON_ArrayForEach(entry, data) {
+            int64_t listed;
+            if (identifier(entry, "id", &listed) && listed == id) {
+                *item = cJSON_DetachItemViaPointer(data, entry);
+                break;
+            }
+        }
+    }
+    cJSON_Delete(reply);
+    return valid;
 }
 
 static int64_t account_web_size(const Release *r, const char *key, unsigned revision, time_t *retry) {
@@ -624,38 +683,67 @@ static int64_t account_web_size(const Release *r, const char *key, unsigned revi
         return 0;
     }
     time_t now = time(NULL);
-    if (web_metadata.revision != revision || now >= web_metadata.expires) {
-        char error[256] = "";
+    char error[256] = "";
+    if (!web_metadata.reply || web_metadata.revision != revision || now >= web_metadata.expires) {
         cJSON_Delete(web_metadata.reply);
-        web_metadata.reply = call(key, WEB_LIST_PATH, NULL, true, NULL, retry, error, sizeof error, NULL);
+        web_metadata.reply = list_page(key, false, 0, false, NULL, retry, error, sizeof error, NULL);
         web_metadata.revision = revision;
         web_metadata.expires = time(NULL) + 60;
     }
-    const cJSON *items = cJSON_GetObjectItemCaseSensitive(web_metadata.reply, "data"), *item;
-    const char *url = provider_torbox_url(r);
+    char canonical[sizeof r->url];
+    const char *url = provider_torbox_url(r, canonical);
     int64_t size = 0;
-    cJSON_ArrayForEach(item, (cJSON_IsArray(items) ? items : NULL)) {
-        if (strcmp(json_text(item, "original_url"), url) || !item_ready(item)) continue;
-        const cJSON *file = single_web_file(item);
-        if ((size = web_file_size(r, file, web_filename(file)))) break;
+    cJSON *items = web_metadata.reply;
+    for (size_t offset = 0; items;) {
+        const cJSON *entry;
+        cJSON_ArrayForEach(entry, items) {
+            if (strcmp(json_text(entry, "original_url"), url) || !item_ready(entry) || item_failed(entry)) continue;
+            cJSON *detail = NULL;
+            const cJSON *item = entry;
+            if (!cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(entry, "files"))) {
+                int64_t id, listed;
+                if (!identifier(entry, "id", &id)) continue;
+                download_by_id(key, id, NULL, retry, error, sizeof error, NULL, &detail);
+                item = detail;
+                if (!identifier(item, "id", &listed) || listed != id || strcmp(json_text(item, "original_url"), url) ||
+                    !item_ready(item) || item_failed(item)) item = NULL;
+            }
+            const cJSON *file = single_web_file(item);
+            size = web_file_size(r, file, web_filename(file));
+            cJSON_Delete(detail);
+            if (size || *retry) break;
+        }
+        int count = cJSON_GetArraySize(items);
+        if (items != web_metadata.reply) cJSON_Delete(items);
+        if (size || *retry || count < PAGE_SIZE) break;
+        offset += (size_t)count;
+        items = list_page(key, false, offset, false, NULL, retry, error, sizeof error, NULL);
     }
     pthread_mutex_unlock(&web_metadata.mutex);
     return size;
 }
 
-bool debrid_web_metadata(const Release *r, unsigned revision, bool check_account_list, int64_t *size) {
-    *size = 0;
-    const char *url = provider_torbox_url(r);
+static bool web_hash(const char *url, char link_hash[33]) {
     unsigned char digest[16];
     unsigned length = 0;
     if (!EVP_Digest(url, strlen(url), digest, &length, EVP_md5(), NULL) || length != sizeof digest)
         return false;
-    char link_hash[33];
     for (size_t i = 0; i < sizeof digest; i++) snprintf(link_hash + 2 * i, 3, "%02x", digest[i]);
+    return true;
+}
+
+bool debrid_web_metadata(const Release *r, unsigned revision, bool check_account_list, int64_t *size, time_t *retry_at) {
+    *size = 0;
+    if (retry_at) *retry_at = 0;
+    char canonical[sizeof r->url], link_hash[33];
+    if (!web_hash(provider_torbox_url(r, canonical), link_hash)) return false;
     char key[KEY_CAP];
     pthread_mutex_lock(&orbit.mutex);
-    bool current = revision && revision == debrid_cache_revision_locked(r) &&
-                   time(NULL) >= debrid.cache_retry_at;
+    bool current = revision && revision == debrid_cache_revision_locked(r);
+    if (current && time(NULL) < debrid.cache_retry_at) {
+        if (retry_at) *retry_at = debrid.cache_retry_at;
+        current = false;
+    }
     if (current) copy_text(key, sizeof key, debrid.key);
     pthread_mutex_unlock(&orbit.mutex);
     if (!current) return false;
@@ -683,15 +771,15 @@ bool debrid_web_metadata(const Release *r, unsigned revision, bool check_account
     cJSON_Delete(reply);
     if (!bytes && check_account_list && retry <= time(NULL)) {
         bytes = account_web_size(r, key, revision, &retry);
-        cached |= bytes > 0;
     }
     OPENSSL_cleanse(key, sizeof key);
     pthread_mutex_lock(&orbit.mutex);
     current = revision == debrid_cache_revision_locked(r);
     if (current && retry > debrid.cache_retry_at) debrid.cache_retry_at = retry;
+    if (current && retry_at) *retry_at = retry;
     pthread_mutex_unlock(&orbit.mutex);
     if (current) *size = bytes;
-    return current && cached;
+    return current && bytes > 0;
 }
 bool debrid_job_account_locked(const Job *job) {
     return debrid.connected && debrid.key[0] && !strcmp(job->debrid_account, debrid.account);
@@ -742,30 +830,71 @@ static bool item_failed(const cJSON *item) {
     const char *state = json_text(item, "download_state");
     return failed_state(state) || source_removed(state) || *json_text(item, "error");
 }
-static cJSON *find_item(cJSON *reply, Job *job, const char *original_url) {
-    cJSON *data = cJSON_GetObjectItemCaseSensitive(reply, "data");
-    if (!cJSON_IsArray(data)) return cJSON_IsObject(data) ? data : NULL;
-    cJSON *item, *match = NULL;
-    cJSON_ArrayForEach(item, data) {
-        int64_t id;
-        if (!identifier(item, "id", &id) || strcmp(json_text(item, "original_url"), original_url)) continue;
-        if (job->debrid_id >= 0) {
-            if (id == job->debrid_id) return item;
-        } else {
-            if (item_ready(item)) return item;
-            if (!match || (item_failed(match) && !item_failed(item))) match = item;
+static bool lookup_download(const char *key, Job *job, const char *url, time_t *retry, char *err,
+                            size_t cap, DebridResult *outcome, cJSON **found) {
+    if (job->debrid_id >= 0)
+        return download_by_id(key, job->debrid_id, job, retry, err, cap, outcome, found);
+    *found = NULL;
+    for (size_t offset = 0;;) {
+        cJSON *items = list_page(key, false, offset, true, job, retry, err, cap, outcome);
+        if (!items) {
+            cJSON_Delete(*found);
+            *found = NULL;
+            return false;
         }
+        int count = cJSON_GetArraySize(items);
+        cJSON *entry, *best = NULL;
+        cJSON_ArrayForEach(entry, items) {
+            int64_t id;
+            if (!identifier(entry, "id", &id) || strcmp(json_text(entry, "original_url"), url)) continue;
+            if (!item_failed(entry) && item_ready(entry)) { best = entry; break; }
+            cJSON *previous = best ? best : *found;
+            if (item_failed(entry)) {
+                if (!previous && job->debrid_submitted) best = entry;
+            } else if (!previous || item_failed(previous)) best = entry;
+        }
+        if (best) {
+            cJSON_Delete(*found);
+            *found = cJSON_DetachItemViaPointer(items, best);
+        }
+        cJSON_Delete(items);
+        if (*found && item_ready(*found) && !item_failed(*found)) return true;
+        if (count < PAGE_SIZE) return true;
+        offset += (size_t)count;
     }
-    return match;
+}
+
+/* A queued ID is distinct from the web ID used by requestdl. Match the URL
+ * hash here, then let mylist supply the web ID once TorBox starts the item. */
+static bool lookup_queue(const char *key, Job *job, const char *url, time_t *retry, char *err,
+                         size_t cap, DebridResult *outcome, bool *queued) {
+    char hash[33];
+    *queued = false;
+    if (!web_hash(url, hash)) { *outcome = DEBRID_TRANSIENT; return false; }
+    for (size_t offset = 0;;) {
+        cJSON *items = list_page(key, true, offset, true, job, retry, err, cap, outcome);
+        if (!items) return false;
+        int count = cJSON_GetArraySize(items);
+        const cJSON *entry;
+        cJSON_ArrayForEach(entry, items) {
+            if (!strcasecmp(json_text(entry, "hash"), hash)) { *queued = true; break; }
+        }
+        cJSON_Delete(items);
+        if (*queued || count < PAGE_SIZE) return true;
+        offset += (size_t)count;
+    }
 }
 DebridResult debrid_resolve(Job *job, const Release *route, Release *resolved, time_t *retry_at, char *err, size_t cap) {
-    const char *original_url = provider_torbox_url(route);
+    char canonical[sizeof route->url];
+    const char *original_url = provider_torbox_url(route, canonical);
     const bool using_mirror = strcmp(route->id, job->release.id) != 0;
     char key[KEY_CAP], path[2048];
+    cJSON *item = NULL;
     DebridResult result = DEBRID_FAILED;
     pthread_mutex_lock(&orbit.mutex);
     bool account = debrid_job_account_locked(job);
-    bool checking = debrid.busy && debrid.key[0] && !strcmp(job->debrid_account, debrid.account);
+    bool checking = (debrid.busy || (!account && debrid.next_check)) &&
+                    debrid.key[0] && !strcmp(job->debrid_account, debrid.account);
     bool allowed_size = debrid_size_allowed(remote_torbox_size_locked(route));
     bool covered = source_enabled_locked(route) && debrid_link_covered_locked(route);
     copy_text(key, sizeof key, account ? debrid.key : "");
@@ -773,33 +902,48 @@ DebridResult debrid_resolve(Job *job, const Release *route, Release *resolved, t
     if (!account && checking) { *retry_at = time(NULL) + 5; result = DEBRID_PROCESSING; goto end; }
     if (!account) { copy_text(err, cap, "Reconnect the original TorBox account before resuming this download."); goto end; }
     if (!allowed_size) { copy_text(err, cap, TORBOX_SMALL_FILE); goto end; }
-    if (!covered) {
+    if (!covered && job->debrid_id < 0 && !job->debrid_submitted) {
         if (checking) { *retry_at = time(NULL) + 5; result = DEBRID_PROCESSING; goto end; }
         copy_text(err, cap, "TorBox is unavailable for this option. Choose the original source or check App settings.");
         goto end;
     }
     if (halted(job)) goto end;
-    snprintf(path, sizeof path, job->debrid_id >= 0 ? "/webdl/mylist?id=%lld&bypass_cache=true" : "/webdl/mylist?limit=1000&bypass_cache=true", (long long)job->debrid_id);
     DebridResult outcome;
-    cJSON *list = call(key, path, NULL, true, job, retry_at, err, cap, &outcome);
-    if (!list) { result = outcome; goto end; }
-    cJSON *item = find_item(list, job, original_url);
-    if (job->direct_missing && job->debrid_fallback == DEBRID_TRANSIENT && !item) {
-        cJSON_Delete(list);
+    if (!lookup_download(key, job, original_url, retry_at, err, cap, &outcome, &item)) { result = outcome; goto end; }
+    if (job->direct_missing && job->debrid_fallback == DEBRID_TRANSIENT &&
+        !job->debrid_submitted && job->debrid_id < 0 && !item) {
         copy_text(err, cap, "TorBox does not have a download for this source.");
         result = DEBRID_TRANSIENT;
         goto end;
     }
     if (job->debrid_id < 0 && item) {
-        int64_t id;
-        if (identifier(item, "id", &id)) {
-            pthread_mutex_lock(&orbit.mutex); job->debrid_id = id; job->debrid_submitted = true;
-            int saved = state_save_locked(); pthread_mutex_unlock(&orbit.mutex);
-            if (saved) { cJSON_Delete(list); copy_text(err, cap, "Could not save the TorBox download identity."); goto end; }
+        int64_t id = -1;
+        if (!identifier(item, "id", &id)) goto end;
+        pthread_mutex_lock(&orbit.mutex);
+        job->debrid_id = id;
+        job->debrid_submitted = true;
+        job->debrid_submitted_at = time(NULL);
+        int saved = state_save_locked();
+        pthread_mutex_unlock(&orbit.mutex);
+        if (saved) { copy_text(err, cap, "Could not save the TorBox download identity."); goto end; }
+        if (item_ready(item) && !item_failed(item) && !cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(item, "files"))) {
+            cJSON_Delete(item);
+            if (!download_by_id(key, id, job, retry_at, err, cap, &outcome, &item)) { result = outcome; goto end; }
         }
     }
     if (job->debrid_id < 0) {
-        cJSON_Delete(list);
+        if (job->debrid_submitted) {
+            bool queued;
+            if (!lookup_queue(key, job, original_url, retry_at, err, cap, &outcome, &queued)) { result = outcome; goto end; }
+            if (queued) {
+                pthread_mutex_lock(&orbit.mutex);
+                job->debrid_submitted_at = time(NULL);
+                pthread_mutex_unlock(&orbit.mutex);
+                *retry_at = time(NULL) + 15;
+                result = DEBRID_PROCESSING;
+                goto end;
+            }
+        }
         pthread_mutex_lock(&orbit.mutex);
         /* An earlier request whose answer was lost: the list above, read past TorBox's
          * cache, would show it if it arrived. TorBox gets SUBMIT_GRACE seconds to list
@@ -808,23 +952,37 @@ DebridResult debrid_resolve(Job *job, const Release *route, Release *resolved, t
         time_t now = time(NULL), listed_by = job->debrid_submitted_at + SUBMIT_GRACE;
         bool listing = job->debrid_submitted && now < listed_by;
         time_t next = orbit.debrid_next_create;
+        bool exhausted = job->debrid_submitted && !listing && job->attempts >= orbit.download_policy.retries;
         bool saved = true;
-        if (!listing && now >= next) {
+        covered = debrid_link_covered_locked(route);
+        if (!listing && !exhausted && covered && now >= next) {
             bool was = job->debrid_submitted;
             time_t was_at = job->debrid_submitted_at;
+            if (was) job->attempts++;
             job->debrid_submitted = true;
             job->debrid_submitted_at = now;
             orbit.debrid_next_create = now + 61;
             saved = !state_save_locked();
             if (!saved) {
+                if (was) job->attempts--;
                 job->debrid_submitted = was;
                 job->debrid_submitted_at = was_at;
+                orbit.debrid_next_create = next;
             }
         }
         pthread_mutex_unlock(&orbit.mutex);
-        if (listing) { *retry_at = listed_by; result = DEBRID_PROCESSING; goto end; }
+        if (listing) { result = DEBRID_PROCESSING; goto end; }
+        if (!covered) {
+            copy_text(err, cap, "TorBox is unavailable for this option. Choose the original source or check App settings.");
+            goto end;
+        }
+        if (exhausted) {
+            copy_text(err, cap, "TorBox did not return a download identity. Retry to check the account.");
+            result = DEBRID_TRANSIENT;
+            goto end;
+        }
         if (!saved) { copy_text(err, cap, "Could not save the TorBox submission state."); goto end; }
-        if (time(NULL) < next) { *retry_at = next; result = DEBRID_PROCESSING; goto end; }
+        if (now < next) { *retry_at = next; result = DEBRID_PROCESSING; goto end; }
         cJSON *created = call(key, "/webdl/createwebdownload", original_url, true, job, retry_at, err, cap, &outcome);
         int64_t id = -1;
         bool valid = created && identifier(cJSON_GetObjectItemCaseSensitive(created, "data"), "webdownload_id", &id);
@@ -833,12 +991,21 @@ DebridResult debrid_resolve(Job *job, const Release *route, Release *resolved, t
             if (outcome != DEBRID_TRANSIENT) {
                 pthread_mutex_lock(&orbit.mutex);
                 job->debrid_submitted = false;
+                if (outcome == DEBRID_RETRY_CREATE) {
+                    if (job->attempts < orbit.download_policy.retries) {
+                        job->attempts++;
+                        outcome = DEBRID_PROCESSING;
+                        if (*retry_at < orbit.debrid_next_create) *retry_at = orbit.debrid_next_create;
+                    } else outcome = DEBRID_FAILED;
+                }
                 if (*retry_at > orbit.debrid_next_create) orbit.debrid_next_create = *retry_at;
                 int saved_rejection = state_save_locked();
                 pthread_mutex_unlock(&orbit.mutex);
                 if (saved_rejection) { copy_text(err, cap, "Could not save the TorBox retry state."); goto end; }
             }
-            result = outcome;
+            /* A lost or incomplete create response (including a duplicate) can
+             * still have an account item. Reconcile it before falling back. */
+            result = outcome == DEBRID_TRANSIENT ? DEBRID_PROCESSING : outcome;
             if (!err[0]) copy_text(err, cap, "TorBox did not return a download identity. Retry to check the account.");
             goto end;
         }
@@ -846,27 +1013,27 @@ DebridResult debrid_resolve(Job *job, const Release *route, Release *resolved, t
         if (rc) { copy_text(err, cap, "Could not save the TorBox download identity."); goto end; }
         *retry_at = time(NULL) + 5; result = DEBRID_PROCESSING; goto end;
     }
-    if (!item && job->debrid_submitted_at && time(NULL) < job->debrid_submitted_at + SUBMIT_GRACE) {
-        cJSON_Delete(list);
-        result = DEBRID_PROCESSING;
+    if (!item) {
+        if (job->debrid_submitted_at && time(NULL) < job->debrid_submitted_at + SUBMIT_GRACE)
+            result = DEBRID_PROCESSING;
+        else
+            copy_text(err, cap, "This download is no longer in your TorBox account.");
         goto end;
     }
     int64_t item_id = -1;
-    if (!item || !identifier(item, "id", &item_id) || item_id != job->debrid_id ||
+    if (!identifier(item, "id", &item_id) || item_id != job->debrid_id ||
         strcmp(json_text(item, "original_url"), original_url)) {
-        cJSON_Delete(list); copy_text(err, cap, "TorBox returned a different download identity."); goto end;
+        copy_text(err, cap, "TorBox returned a different download identity."); goto end;
     }
     const char *state = json_text(item, "download_state");
-    if (!item_ready(item) && item_failed(item)) {
+    if (item_failed(item)) {
         bool removed = source_removed(json_text(item, "error")) || source_removed(state);
-        cJSON_Delete(list);
         copy_text(err, cap, removed ? REMOTE_FILE_REMOVED : "TorBox could not prepare this file. Check its status in your TorBox account.");
         result = removed ? DEBRID_MISSING : DEBRID_FAILED;
         goto end;
     }
     if (!item_ready(item)) {
         bool stuck = stalled(job, item, state);
-        cJSON_Delete(list);
         if (stuck) { copy_text(err, cap, TORBOX_STALLED); goto end; }
         *retry_at = time(NULL) + 5; result = DEBRID_PROCESSING; goto end;
     }
@@ -878,7 +1045,6 @@ DebridResult debrid_resolve(Job *job, const Release *route, Release *resolved, t
     bool match = identifier(file, "id", &file_id) && identifier(file, "size", &size) && size > 0 &&
         (job->debrid_file < 0 || job->debrid_file == file_id);
     if (!debrid_size_allowed(size)) {
-        cJSON_Delete(list);
         copy_text(err, cap, TORBOX_SMALL_FILE);
         goto end;
     }
@@ -892,7 +1058,6 @@ DebridResult debrid_resolve(Job *job, const Release *route, Release *resolved, t
             (!resolved->filename[0] || release_filename_matches(resolved, name)) &&
             (!needs_metadata || !remote_provider_file_format(&selected, name, NULL));
     }
-    cJSON_Delete(list);
     if (!match) { copy_text(err, cap, "TorBox's file does not match the selected single-file download. Nothing was transferred."); goto end; }
     pthread_mutex_lock(&orbit.mutex);
     int64_t previous_file = job->debrid_file;
@@ -925,6 +1090,7 @@ DebridResult debrid_resolve(Job *job, const Release *route, Release *resolved, t
     if (cJSON_IsString(secret)) OPENSSL_cleanse(secret->valuestring, strlen(secret->valuestring));
     cJSON_Delete(download);
 end:
+    cJSON_Delete(item);
     OPENSSL_cleanse(key, sizeof key); OPENSSL_cleanse(path, sizeof path);
     if (result == DEBRID_PROCESSING && *retry_at < time(NULL) + 5) *retry_at = time(NULL) + 5;
     return result;

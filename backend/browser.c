@@ -34,7 +34,7 @@ static struct {
     char pspkg_release_id[sizeof ((Release *)0)->id];
     char pspkg_game[64], pspkg_status[32];
     bool pspkg_torbox;
-    PspkgLink pspkg_links[PSPKG_LINK_LIMIT], pspkg_selected;
+    PspkgLink pspkg_links[PSPKG_CHOICE_LIMIT], pspkg_selected;
     PspkgPage pspkg_pages[PSPKG_LINK_LIMIT];
     size_t pspkg_selected_index;
     size_t pspkg_count, pspkg_page_count;
@@ -483,34 +483,47 @@ static void finish_queued_locked(Job *j, const Release *resolved, bool ok,
 typedef struct {
     char platform[4], game_id[13];
     const char *page;
-    cJSON *fields;
+    cJSON *fields, *public_links;
     bool verified;
-    PspkgLink links[PSPKG_LINK_LIMIT];
+    PspkgLink *links;
     size_t count;
 } PspkgCollection;
 
-static void collect_pspkg_html(PspkgCollection *found, const char *html, const char *edition,
-                               const char *field_id) {
-    cJSON *rows = remote_pspkg_session_links(html, found->page, edition);
+static void collect_pspkg_rows(PspkgCollection *found, const cJSON *rows, const char *field_id) {
     const cJSON *row;
     cJSON_ArrayForEach(row, rows) {
         const char *url = json_text(row, "url");
         if (!*url || strlen(url) >= sizeof found->links[0].url) continue;
-        if (field_id && !pspkg_link_matches(url, found->page, found->platform, found->game_id, field_id))
-            continue;
+        bool intermediate = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "intermediate"));
+        char edition_id[13] = "", link_id[13] = "";
+        bool bound = intermediate && pspkg_link_ids(url, found->page, found->platform, found->game_id,
+                                                   edition_id, link_id);
+        if (field_id && (!bound || strcmp(edition_id, field_id))) continue;
+        if (intermediate && !bound && strstr(url, "game_id=")) continue;
         if (field_id) found->verified = true;
+        const char *kind = json_text(row, "contentKind"), *edition = json_text(row, "edition");
         size_t i = 0;
-        for (; i < found->count; i++)
-            if (!strcmp(found->links[i].url, url) &&
-                (!found->links[i].edition[0] ||
-                 !strcmp(found->links[i].edition, json_text(row, "edition")))) break;
-        if (i == found->count && found->count == PSPKG_LINK_LIMIT) break;
+        for (; i < found->count; i++) {
+            const PspkgLink *existing = &found->links[i];
+            if (strcmp(existing->url, url)) continue;
+            if (existing->edition[0] && *edition && strcmp(existing->edition, edition)) continue;
+            if (existing->content_kind[0] && strcmp(existing->content_kind, "unknown") &&
+                strcmp(kind, "unknown") && strcmp(existing->content_kind, kind)) continue;
+            break;
+        }
+        if (i == found->count && found->count == PSPKG_CHOICE_LIMIT) break;
         PspkgLink *link = &found->links[i];
+        if (i < found->count && rows == found->public_links) {
+            if (!link->content_kind[0] || !strcmp(link->content_kind, "unknown"))
+                copy_text(link->content_kind, sizeof link->content_kind, kind);
+            continue;
+        }
         if (i == found->count) {
             copy_text(link->url, sizeof link->url, url);
             found->count++;
         }
         copy_text(link->label, sizeof link->label, json_text(row, "label"));
+        copy_text(link->content_kind, sizeof link->content_kind, kind);
         copy_text(link->edition, sizeof link->edition, json_text(row, "edition"));
         copy_text(link->group, sizeof link->group, json_text(row, "group"));
         copy_text(link->filename, sizeof link->filename, json_text(row, "filename"));
@@ -522,22 +535,19 @@ static void collect_pspkg_html(PspkgCollection *found, const char *html, const c
         copy_text(link->format, sizeof link->format, json_text(row, "format"));
         copy_text(link->compression, sizeof link->compression, json_text(row, "compression"));
         copy_text(link->reason, sizeof link->reason, json_text(row, "filterReason"));
-        link->intermediate = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "intermediate"));
-        const char *edition_id = link->intermediate ? strstr(url, "&edition_id=") : NULL;
-        if (edition_id) {
-            edition_id += sizeof "&edition_id=" - 1;
-            size_t length = strspn(edition_id, "0123456789");
-            if (length && length < sizeof link->edition_id && edition_id[length] == '&')
-                snprintf(link->edition_id, sizeof link->edition_id, "%.*s", (int)length, edition_id);
-        }
-        const char *id = link->intermediate ? strstr(url, "&link_id=") : NULL;
-        if (id) {
-            id += sizeof "&link_id=" - 1;
-            size_t length = strspn(id, "0123456789");
-            if (length && length < sizeof link->link_id && (!id[length] || id[length] == '&'))
-                snprintf(link->link_id, sizeof link->link_id, "%.*s", (int)length, id);
+        link->intermediate = intermediate;
+        link->external_page = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "externalPage"));
+        if (bound) {
+            copy_text(link->edition_id, sizeof link->edition_id, edition_id);
+            copy_text(link->link_id, sizeof link->link_id, link_id);
         }
     }
+}
+
+static void collect_pspkg_html(PspkgCollection *found, const char *html, const char *edition,
+                               const char *field_id) {
+    cJSON *rows = remote_pspkg_session_links(html, found->page, edition);
+    collect_pspkg_rows(found, rows, field_id);
     cJSON_Delete(rows);
 }
 
@@ -553,7 +563,7 @@ static void collect_pspkg_reveal(PspkgCollection *found, const char *json, size_
         const cJSON *field;
         cJSON_ArrayForEach(field, fields) {
             const char *edition = json_text(found->fields, field->string);
-            if (!cJSON_IsString(field) || (has_labels && !*edition)) continue;
+            if (!cJSON_IsString(field) || (has_labels && !cJSON_HasObjectItem(found->fields, field->string))) continue;
             if (has_labels) found->verified = true;
             collect_pspkg_html(found, field->valuestring, edition, has_labels ? NULL : field->string);
         }
@@ -617,11 +627,14 @@ static bool collect_pspkg(const Release *release, PspkgCollection *found,
     }
     found->page = release->browser_url;
     RemoteMetadataStatus public_status;
-    found->fields = remote_pspkg_public_fields(release->browser_url, &public_status, &session.cancel);
+    found->fields = remote_pspkg_public_fields(release->browser_url, &public_status, &session.cancel,
+                                              &found->public_links);
     if (public_status == REMOTE_METADATA_MISSING) {
         copy_text(error, cap, "missing-page");
         return false;
     }
+    if (cJSON_GetArraySize(found->public_links) && !cJSON_GetArraySize(found->fields) &&
+        public_status != REMOTE_METADATA_INTERACTIVE) return true;
 #ifdef ORBIT_TEST
     const char *html = getenv("ORBIT_TEST_PSPKG_HTML");
     const char *wait = getenv("ORBIT_TEST_PSPKG_DELAY_MS");
@@ -706,6 +719,35 @@ static bool collect_pspkg(const Release *release, PspkgCollection *found,
     return false;
 }
 
+static void prepare_pspkg_choice(Release *route, const PspkgLink *choice, size_t index) {
+    if (!strcmp(choice->content_kind, "addon")) {
+        char title[sizeof route->title + sizeof choice->filename + 16];
+        const char *group_kind = remote_pspkg_content_kind(NULL, NULL, choice->group, NULL);
+        const char *name = !strcmp(group_kind, "addon") ? choice->group : choice->filename[0] ? choice->filename :
+                           choice->label[0] ? choice->label : choice->edition;
+        snprintf(title, sizeof title, "%s · %s", route->title, name);
+        copy_text(route->title, sizeof route->title, title);
+    }
+    if (choice->archive_password[0])
+        copy_text(route->archive_password, sizeof route->archive_password, choice->archive_password);
+    if (choice->format[0]) copy_text(route->format, sizeof route->format, choice->format);
+    if (choice->edition[0]) copy_text(route->remote_edition, sizeof route->remote_edition, choice->edition);
+    if (choice->version[0]) copy_text(route->remote_version, sizeof route->remote_version, choice->version);
+    if (choice->region[0]) copy_text(route->remote_region, sizeof route->remote_region, choice->region);
+    if (choice->compression[0]) {
+        copy_text(route->compression, sizeof route->compression, choice->compression);
+        for (char *p = route->compression; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+    }
+    if (choice->size && !choice->size_exact) route->display_size = choice->size;
+    remote_pspkg_identify_choice(route, choice->url, index);
+}
+
+static void identify_pspkg_option(const Release *listing, PspkgLink *link, size_t index) {
+    Release route = *listing;
+    prepare_pspkg_choice(&route, link, index);
+    copy_text(link->option_id, sizeof link->option_id, route.id);
+}
+
 /* A PSPKG choice is a browser-only handoff. Resolve its actual provider page
  * first, then use TorBox for a covered host or verify the provider's file. */
 static void download_pspkg(void) {
@@ -721,6 +763,8 @@ static void download_pspkg(void) {
     copy_text(locator.source, sizeof locator.source, "pspkg");
     locator.url[0] = 0;
     if (ok && choice.provider[0]) copy_text(locator.url, sizeof locator.url, choice.provider);
+    else if (ok && choice.option_id[0] && !choice.intermediate)
+        copy_text(locator.url, sizeof locator.url, choice.url);
     else if (ok) {
         route_status = remote_pspkg_route(choice.url, choice.intermediate, &session.cancel,
                                           locator.url, sizeof locator.url, NULL);
@@ -747,21 +791,11 @@ static void download_pspkg(void) {
         }
     }
     Release route = selected;
-    if (choice.archive_password[0])
-        copy_text(route.archive_password, sizeof route.archive_password, choice.archive_password);
-    if (choice.format[0]) copy_text(route.format, sizeof route.format, choice.format);
-    if (choice.edition[0]) copy_text(route.remote_edition, sizeof route.remote_edition, choice.edition);
-    if (choice.version[0]) copy_text(route.remote_version, sizeof route.remote_version, choice.version);
-    if (choice.region[0]) copy_text(route.remote_region, sizeof route.remote_region, choice.region);
-    if (choice.compression[0]) {
-        copy_text(route.compression, sizeof route.compression, choice.compression);
-        for (char *p = route.compression; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
-    }
-    if (choice.size && !choice.size_exact) route.display_size = choice.size;
-    remote_pspkg_identify_choice(&route, choice.url, selected_index);
+    prepare_pspkg_choice(&route, &choice, selected_index);
     const char *provider = ok ? remote_browser_provider(locator.url) : "";
+    bool provider_page = *provider || choice.external_page;
     bool prefer_torbox = false;
-    if (*provider) {
+    if (provider_page) {
         copy_text(route.remote_provider_page, sizeof route.remote_provider_page, locator.url);
         route.url[0] = 0;
         pthread_mutex_lock(&orbit.mutex);
@@ -776,7 +810,7 @@ static void download_pspkg(void) {
         copy_text(error, sizeof error, REMOTE_DOWNLOAD_REMOVED);
         ok = false;
     }
-    if (ok && !*provider) {
+    if (ok && !provider_page) {
         pthread_mutex_lock(&orbit.mutex);
         state_locked("validating", "Checking the PSPKG file before adding it to Downloads…");
         pthread_mutex_unlock(&orbit.mutex);
@@ -786,7 +820,7 @@ static void download_pspkg(void) {
         validated = ok;
     }
     pthread_mutex_lock(&orbit.mutex);
-    if (ok && *provider && !session.stop && !atomic_load(&session.cancel) && selected_locked() &&
+    if (ok && provider_page && !session.stop && !atomic_load(&session.cancel) && selected_locked() &&
         prefer_torbox && debrid_link_covered_locked(&route)) {
         Job *job = NULL;
         int code = job_create_pspkg_torbox_locked(&route, &storage, error, sizeof error, &job);
@@ -795,7 +829,11 @@ static void download_pspkg(void) {
             state_locked("queued", "The PSPKG provider has been added to Downloads through TorBox.");
             session.queued_ms = milliseconds() - session.started_ms;
             ok = false; /* Completed; do not also start a direct download. */
-        } else error[0] = 0; /* Provider may still offer a direct file. */
+        } else if (!choice.external_page) error[0] = 0; /* Provider may still offer a direct file. */
+    }
+    if (choice.external_page && ok) {
+        ok = false;
+        if (!error[0]) copy_text(error, sizeof error, "TorBox does not support this PSPKG provider.");
     }
     bool queued = !strcmp(session.state, "queued");
     if (ok && *provider && !queued && !session.stop && !atomic_load(&session.cancel) && selected_locked())
@@ -845,8 +883,13 @@ static void download_pspkg(void) {
 
 static void update_pspkg_metadata(PspkgLink *link, const RemoteFileMetadata *metadata) {
     link->archive_requires_login = metadata->archive_requires_login;
+    if (!link->format[0] && metadata->format[0]) copy_text(link->format, sizeof link->format, metadata->format);
+    if (metadata->compression[0]) copy_text(link->compression, sizeof link->compression, metadata->compression);
     if (metadata->filename[0]) {
         copy_text(link->filename, sizeof link->filename, metadata->filename);
+        const char *kind = remote_pspkg_content_kind(link->label, link->filename, link->group, link->edition);
+        if (*kind && strcmp(link->content_kind, "addon"))
+            copy_text(link->content_kind, sizeof link->content_kind, kind);
         pspkg_version(link->edition, link->filename, link->version, sizeof link->version);
     }
     if (metadata->size) {
@@ -858,19 +901,22 @@ static void update_pspkg_metadata(PspkgLink *link, const RemoteFileMetadata *met
 static void update_pspkg_provider(PspkgLink *link, const char *url) {
     copy_text(link->provider, sizeof link->provider, url);
     Release route = {.remote_page = true};
+    if (link->size_exact) route.size = link->size;
+    copy_text(route.filename, sizeof route.filename, link->filename);
     copy_text(route.remote_provider_page, sizeof route.remote_provider_page, url);
     pthread_mutex_lock(&orbit.mutex);
     unsigned revision = link->archive_requires_login ? 0 : debrid_cache_revision_locked(&route);
     pthread_mutex_unlock(&orbit.mutex);
     link->torbox_size = 0;
     link->torbox_cached_revision = revision &&
-        debrid_web_metadata(&route, revision, !link->size_exact, &link->torbox_size) ? revision : 0;
+        debrid_web_metadata(&route, revision, !link->size_exact, &link->torbox_size, NULL) ? revision : 0;
 }
 
 static void pspkg_choices_ready_locked(void) {
     size_t usable = 0, waiting = 0;
     for (size_t i = 0; i < session.pspkg_count; i++) {
-        usable += !session.pspkg_links[i].reason[0];
+        usable += !!session.pspkg_links[i].option_id[0] &&
+            (!session.pspkg_links[i].reason[0] || !strcmp(session.pspkg_links[i].reason, "verify-required"));
         waiting += !strcmp(session.pspkg_links[i].reason, "verify-required");
     }
     copy_text(session.pspkg_status, sizeof session.pspkg_status, usable
@@ -909,6 +955,7 @@ static void read_pspkg_pages_locked(void) {
             }
             update_pspkg_provider(&link, page.url);
             link.reason[0] = 0;
+            identify_pspkg_option(&session.release, &link, page.index);
         }
         pthread_mutex_lock(&orbit.mutex);
         if ((read || missing || requires_login) && page.index < session.pspkg_count && !session.stop &&
@@ -989,21 +1036,29 @@ static void *worker(void *unused) {
         if (session.pspkg_fetch) {
             Release selected = session.release;
             pthread_mutex_unlock(&orbit.mutex);
-            PspkgCollection found = {0};
+            PspkgCollection found = {.links = calloc(PSPKG_CHOICE_LIMIT, sizeof(PspkgLink))};
 #ifdef ORBIT_TEST
             const int browser_user = 1;
 #else
             const int browser_user = probe_browser_user();
 #endif
             char error[256] = {0};
-            bool ok = active() && collect_pspkg(&selected, &found, error, sizeof error);
+            bool ok = found.links && active() && collect_pspkg(&selected, &found, error, sizeof error);
+            if (!found.links) copy_text(error, sizeof error, "Orbit is short of memory. Try again shortly.");
             CURL *cookies = NULL;
-            if (ok && active() && (found.verified || !cJSON_GetArraySize(found.fields))) {
+            if (ok && found.count && active() && (found.verified || !cJSON_GetArraySize(found.fields))) {
                 cookies = curl_easy_init();
                 if (cookies && !pspkg_apply_browser_cookies(cookies, browser_user, session.native_dialog)) {
                     curl_easy_cleanup(cookies);
                     cookies = NULL;
                 }
+            }
+            if (cJSON_GetArraySize(found.public_links) && active()) {
+                if (!ok) found.count = 0;
+                collect_pspkg_rows(&found, found.public_links, NULL);
+                ok = found.count > 0;
+                /* A public resolver form can issue its own session on GET. */
+                if (!cookies && ok) cookies = curl_easy_init();
             }
             if (ok) {
                 pthread_mutex_lock(&orbit.mutex);
@@ -1020,7 +1075,7 @@ static void *worker(void *unused) {
 #ifndef ORBIT_DESKTOP
                     if (session.return_to_browser && !session.stop) {
                         char home[144];
-                        snprintf(home, sizeof home, "http://127.0.0.1:%d/?game=%s", ORBIT_HTTP_PORT, session.pspkg_game);
+                        snprintf(home, sizeof home, "http://127.0.0.1:%d/?game=%s#pspkg", ORBIT_HTTP_PORT, session.pspkg_game);
                         pthread_mutex_unlock(&orbit.mutex);
                         probe_browser_open(home);
                         pthread_mutex_lock(&orbit.mutex);
@@ -1034,11 +1089,16 @@ static void *worker(void *unused) {
                 if (link->reason[0]) continue;
                 char resolved[2048] = "";
                 RemoteFileMetadata metadata = {0};
-                const char *reason = cookies && link->intermediate
+                const char *reason = link->external_page ? "external-page" : cookies && link->intermediate
                     ? remote_pspkg_verified_provider(found.page, link, cookies, browser_user,
                                                      &session.cancel, resolved, sizeof resolved)
                     : NULL;
-                if (reason && !*reason) {
+                if (reason && !*reason && !*remote_browser_provider(resolved)) {
+                    char file[sizeof resolved];
+                    copy_text(file, sizeof file, resolved);
+                    resolved[0] = 0;
+                    reason = remote_pspkg_route(file, false, &session.cancel, resolved, sizeof resolved, &metadata);
+                } else if (reason && !*reason) {
                     if (!remote_pspkg_provider_metadata(resolved, &session.cancel, &metadata)) {
                         if (metadata.status == REMOTE_METADATA_MISSING) reason = "missing-page";
                         else if (metadata.status == REMOTE_METADATA_ARCHIVE_LOGIN) reason = "archive-login-required";
@@ -1049,13 +1109,28 @@ static void *worker(void *unused) {
                     reason = remote_pspkg_route(link->url, link->intermediate, &session.cancel,
                                                 resolved, sizeof resolved, &metadata);
                 }
+                if (reason && !strcmp(reason, "external-page")) {
+                    if (resolved[0]) copy_text(link->url, sizeof link->url, resolved);
+                    link->external_page = true;
+                    link->intermediate = false;
+                    if (strlen(link->url) < sizeof link->provider) update_pspkg_provider(link, link->url);
+                    identify_pspkg_option(&selected, link, i);
+                    resolved[0] = 0;
+                    reason = "";
+                }
                 copy_text(link->reason, sizeof link->reason, reason);
                 if (resolved[0] && (!*reason || !strcmp(reason, "verify-required"))) {
                     update_pspkg_metadata(link, &metadata);
                     const char *provider = remote_browser_provider(resolved);
-                    if (*provider && strlen(resolved) < sizeof link->provider)
-                        update_pspkg_provider(link, resolved);
-                    else copy_text(link->url, sizeof link->url, resolved);
+                    if (*provider) {
+                        if (strlen(resolved) < sizeof link->provider) update_pspkg_provider(link, resolved);
+                        else copy_text(link->reason, sizeof link->reason, "unsupported-provider");
+                    } else {
+                        copy_text(link->url, sizeof link->url, resolved);
+                        link->intermediate = false;
+                    }
+                    if (link->provider[0] || (!*provider && !*reason))
+                        identify_pspkg_option(&selected, link, i);
                 }
                 pthread_mutex_lock(&orbit.mutex);
                 if (!atomic_load(&session.cancel)) session.pspkg_links[i] = *link;
@@ -1092,6 +1167,8 @@ static void *worker(void *unused) {
                     if (!strcmp(session.pspkg_links[i].reason, "resolving"))
                         copy_text(session.pspkg_links[i].reason, sizeof session.pspkg_links[i].reason, "provider-unavailable");
             cJSON_Delete(found.fields);
+            cJSON_Delete(found.public_links);
+            free(found.links);
             memset(&found, 0, sizeof found);
             memset(&session.release, 0, sizeof session.release);
             session.finished_ms = milliseconds() - session.started_ms;
@@ -1266,7 +1343,7 @@ int browser_pspkg_pages(const cJSON *input, char *error, size_t cap) {
         goto done;
     }
     PspkgPage pages[PSPKG_LINK_LIMIT];
-    bool included[PSPKG_LINK_LIMIT] = {0};
+    bool included[PSPKG_CHOICE_LIMIT] = {0};
     size_t count = 0;
     const cJSON *item;
     cJSON_ArrayForEach(item, items) {
@@ -1388,7 +1465,7 @@ cJSON *browser_status(void) {
     if (session.pspkg_release_id[0]) {
         cJSON_AddStringToObject(o, "pspkgReleaseId", session.pspkg_release_id);
         cJSON_AddStringToObject(o, "pspkgGameId", session.pspkg_game);
-        bool expired = session.pspkg_expires && time(NULL) >= session.pspkg_expires;
+        bool expired = !session.pspkg_fetch && session.pspkg_expires && time(NULL) >= session.pspkg_expires;
         cJSON_AddStringToObject(o, "pspkgStatus", expired ? "expired" : session.pspkg_status);
         if (expired && session.pspkg_count) {
             memset(session.pspkg_links, 0, sizeof session.pspkg_links);
@@ -1396,8 +1473,8 @@ cJSON *browser_status(void) {
         }
         cJSON *choices = cJSON_AddArrayToObject(o, "pspkgLinks");
         /* Keep the original slot IDs stable for downloads and browser handoffs. */
-        size_t order[PSPKG_LINK_LIMIT];
-        char versions[PSPKG_LINK_LIMIT][sizeof session.pspkg_links[0].version];
+        size_t order[PSPKG_CHOICE_LIMIT];
+        char versions[PSPKG_CHOICE_LIMIT][sizeof session.pspkg_links[0].version];
         for (size_t i = 0; i < session.pspkg_count; i++) {
             const PspkgLink *link = &session.pspkg_links[i];
             if (*link->patch_version) copy_text(versions[i], sizeof versions[i], link->patch_version);
@@ -1423,10 +1500,13 @@ cJSON *browser_status(void) {
             char id[24];
             snprintf(id, sizeof id, "%zu", i + 1);
             cJSON_AddStringToObject(choice, "id", id);
+            if (link->option_id[0]) cJSON_AddStringToObject(choice, "optionId", link->option_id);
+            if (link->external_page && link->option_id[0]) cJSON_AddStringToObject(choice, "externalUrl", link->url);
             cJSON_AddNumberToObject(choice, "number", (double)i + 1);
             if (link->link_id[0]) cJSON_AddStringToObject(choice, "handoffId", link->link_id);
             cJSON_AddStringToObject(choice, "label", link->label[0] ? link->label : "PSPKG");
             cJSON_AddStringToObject(choice, "edition", link->edition);
+            cJSON_AddStringToObject(choice, "contentKind", *link->content_kind ? link->content_kind : "unknown");
             if (link->group[0]) cJSON_AddStringToObject(choice, "group", link->group);
             if (link->filename[0]) cJSON_AddStringToObject(choice, "filename", link->filename);
             if (link->size > 0) {
@@ -1441,16 +1521,17 @@ cJSON *browser_status(void) {
             cJSON_AddStringToObject(choice, "format", link->format);
             cJSON_AddStringToObject(choice, "compression", link->compression);
             cJSON_AddStringToObject(choice, "reason", link->reason);
-            if (link->provider[0]) {
-                Release route = {.remote_page = true};
-                copy_text(route.remote_provider_page, sizeof route.remote_provider_page, link->provider);
+            if (link->provider[0] || link->option_id[0]) {
+                Release route = {.remote_page = !!link->provider[0]};
+                if (link->provider[0]) copy_text(route.remote_provider_page, sizeof route.remote_provider_page, link->provider);
+                else copy_text(route.url, sizeof route.url, link->url);
                 char host[254];
                 if (remote_link_host(&route, host, sizeof host)) cJSON_AddStringToObject(choice, "providerHost", host);
                 bool cached = link->torbox_cached_revision &&
                     link->torbox_cached_revision == debrid_cache_revision_locked(&route);
                 bool allowed = !cached || debrid_size_allowed(link->torbox_size);
                 cJSON_AddBoolToObject(choice, "torboxAvailable",
-                                      allowed && !link->archive_requires_login && debrid_link_covered_locked(&route));
+                                      link->provider[0] && allowed && !link->archive_requires_login && debrid_link_covered_locked(&route));
                 if (cached && allowed) {
                     cJSON_AddTrueToObject(choice, "torboxCached");
                     if (link->torbox_size) cJSON_AddNumberToObject(choice, "torboxSizeBytes", (double)link->torbox_size);
@@ -1610,10 +1691,12 @@ static int perform_action(const cJSON *input, const char *action, char *error, s
                 for (size_t i = 0; i < session.pspkg_count; i++) {
                     char id[24];
                     snprintf(id, sizeof id, "%zu", i + 1);
-                    if (!strcmp(id, json_text(input, "linkId")))
+                    if (!strcmp(id, json_text(input, "linkId")) || (session.pspkg_links[i].option_id[0] &&
+                        !strcmp(session.pspkg_links[i].option_id, json_text(input, "linkId"))))
                         choice = &session.pspkg_links[i];
                 }
                 if (!choice || !storage || (choice->archive_requires_login && !archive_account_signed_in()) ||
+                    (choice->external_page && (!choice->provider[0] || strcmp(json_text(input, "delivery"), "torbox"))) ||
                     (choice->reason[0] && strcmp(choice->reason, "verify-required"))) {
                     copy_text(error, cap, "Select a PSPKG link and connected drive."); code = 400;
                     goto done;

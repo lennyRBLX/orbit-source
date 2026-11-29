@@ -76,6 +76,7 @@ typedef struct {
     cJSON *public_links;
     enum MetadataState torbox_state;
     unsigned torbox_revision;
+    time_t torbox_retry_at;
     bool torbox_cached;
     int64_t torbox_size;
 } MetadataRequest;
@@ -490,7 +491,7 @@ static bool rebuild_mirrors_locked(void) {
 
             const char *format = file && file->format[0] ? file->format : r->format;
             const char *compression = file && file->filename[0] ? file->compression : r->compression;
-            const char *url = provider_torbox_url(r);
+            const char *url = provider_link_url(r);
             if (*url) {
                 const char *selector = !strncmp(url, "https://archive.org/details/", 28) &&
                     !r->remote_filename_synthetic ? r->remote_filename : "";
@@ -770,6 +771,16 @@ static TitleOptions *load_title_options_locked(const char *title_id) {
     return slot;
 }
 
+/* Indexes keep representative downloads. The Details cache also holds alternate
+ * builds from each provider's saved per-title records. */
+const Release *remote_library_options_locked(const char *title_id, size_t *count) {
+    TitleOptions *slot = load_title_options_locked(title_id);
+    *count = slot->count;
+    return slot->rows;
+}
+
+unsigned long remote_library_generation_locked(void) { return remote.data_generation; }
+
 static void normalized_title(const char *name, char out[128]) {
     size_t n = 0;
     bool space = false;
@@ -801,6 +812,49 @@ static bool pspkg_matches(const Release *selected, const Release *candidate) {
     snprintf(base, sizeof base, "%.*s", (int)(plus - candidate->title), candidate->title);
     normalized_title(base, listing);
     return !strcmp(name, listing);
+}
+
+/* A name may locate a public listing to inspect. Only a link with an exact
+ * console title ID can become a Library build. Browser gates remain interactive. */
+const cJSON *remote_library_pspkg_links_locked(const Release *listing, const Release *game, bool request) {
+    if (!metadata.count || !pspkg_source(listing->remote_catalog_id) ||
+        strcmp(listing->platform, game->platform) || !source_enabled_locked(listing)) return NULL;
+    time_t now = time(NULL);
+    if (request && pspkg_matches(game, listing)) {
+        MetadataRequest *entry = metadata_request_locked(listing->id, now);
+        return entry && entry->state == META_DONE ? entry->public_links : NULL;
+    }
+    if (!pspkg_matches(game, listing)) return NULL;
+    MetadataRequest *entry = cached_metadata_locked(listing->id, now);
+    return entry ? entry->public_links : NULL;
+}
+
+bool remote_library_pspkg_build(const Release *listing, const cJSON *link, size_t index, Release *out) {
+    const char *id = json_text(link, "titleId"), *url = json_text(link, "url");
+    if (!*id && strlen(listing->title_id) == 9) id = listing->title_id;
+    if (strlen(id) != 9 || pspkg_title_id(id) != id ||
+        (strlen(listing->title_id) == 9 && strcmp(listing->title_id, id)) ||
+        strcmp(json_text(link, "contentKind"), "game") || *json_text(link, "filterReason") ||
+        !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(link, "metadataEligible"))) return false;
+    *out = *listing;
+    if (!remote_pspkg_provider_page(url, out->remote_provider_page, sizeof out->remote_provider_page)) return false;
+    copy_text(out->title_id, sizeof out->title_id, id);
+    pspkg_display_version(json_text(link, "edition"), json_text(link, "filename"), out->remote_version, sizeof out->remote_version);
+    if (!out->remote_version[0]) {
+        const char *version = json_text(link, "version");
+        if (strlen(version) >= sizeof out->remote_version) return false;
+        copy_text(out->remote_version, sizeof out->remote_version, version);
+    }
+    if (strlen(json_text(link, "edition")) >= sizeof out->remote_edition ||
+        strlen(json_text(link, "label")) >= sizeof out->remote_label) return false;
+    copy_text(out->remote_edition, sizeof out->remote_edition, json_text(link, "edition"));
+    copy_text(out->remote_filename, sizeof out->remote_filename, json_text(link, "filename"));
+    copy_text(out->remote_label, sizeof out->remote_label, json_text(link, "label"));
+    copy_text(out->format, sizeof out->format, json_text(link, "format"));
+    out->remote_page = true;
+    out->url[0] = 0;
+    remote_pspkg_identify_choice(out, url, index);
+    return true;
 }
 
 cJSON *remote_title_options_locked(const Release *selected) {
@@ -1375,7 +1429,7 @@ void remote_archive_account_changed_locked(void) {
         MetadataRequest *request = &metadata.requests[i];
         if (request->state == META_EMPTY) continue;
         const Release *r = release_find(request->id);
-        if (!r || !remote_archive_url(provider_torbox_url(r))) continue;
+        if (!r || !remote_archive_url(provider_link_url(r))) continue;
         mirror_sizes |= request->mirror_size > 0;
         bool restricted = request->file.archive_requires_login;
         char id[sizeof request->id];
@@ -1424,7 +1478,7 @@ static bool metadata_missing(const MetadataRequest *request, time_t now) {
 }
 
 static const MetadataRequest *archive_metadata_locked(const Release *r) {
-    if (!remote_archive_url(provider_torbox_url(r))) return NULL;
+    if (!remote_archive_url(provider_link_url(r))) return NULL;
     const Release *live = r->remote_alias[0] ? release_find(r->id) : NULL;
     if (live) r = mirror_route(live);
     for (size_t i = 0; i < METADATA_LIMIT; i++) {
@@ -1532,6 +1586,14 @@ void remote_mark_missing_locked(const Release *release) {
     metadata_done_locked(request, &file);
 }
 
+const char *remote_library_filename_locked(const Release *release, bool request) {
+    if (!remote_metadata_option(release)) return "";
+    time_t now = time(NULL);
+    MetadataRequest *entry = cached_metadata_locked(release->id, now);
+    if (!entry && request && metadata.count) entry = metadata_request_locked(release->id, now);
+    return entry && entry->state == META_DONE ? entry->file.filename : "";
+}
+
 static void metadata_snapshot(cJSON *views, cJSON *record, const Release *r, const MetadataRequest *request,
                               const char *group, bool visible) {
     cJSON *row = cJSON_CreateObject();
@@ -1614,6 +1676,7 @@ cJSON *remote_metadata_json_locked(const char *ids) {
             if (revision) {
                 if (request->torbox_revision != revision) {
                     request->torbox_revision = revision;
+                    request->torbox_retry_at = 0;
                     request->torbox_cached = false;
                     request->torbox_size = 0;
                     request->torbox_state = META_QUEUED;
@@ -1691,13 +1754,18 @@ static void *metadata_worker(void *unused) {
     pthread_mutex_lock(&orbit.mutex);
     while (!orbit.stop) {
         MetadataRequest *request = NULL, *cache = NULL;
+        time_t now = time(NULL), wake = 0;
         for (size_t i = 0; i < METADATA_LIMIT; i++) {
             MetadataRequest *entry = &metadata.requests[i];
             if (entry->state == META_QUEUED) {
                 request = entry;
                 break;
             }
-            if (!cache && entry->state == META_DONE && entry->torbox_state == META_QUEUED) cache = entry;
+            if (entry->state == META_DONE && entry->torbox_state == META_QUEUED) {
+                if (entry->torbox_retry_at > now) {
+                    if (!wake || entry->torbox_retry_at < wake) wake = entry->torbox_retry_at;
+                } else if (!cache) cache = entry;
+            }
         }
         if (!request && cache) {
             cache->torbox_state = META_LOADING;
@@ -1705,15 +1773,20 @@ static void *metadata_worker(void *unused) {
             const Release *release = release_find(cache->id);
             bool cached = false;
             int64_t size = 0;
+            time_t retry_at = 0;
             if (cache->expires > time(NULL) && source_enabled_locked(release)) {
                 Release candidate = *release;
                 bool check_account_list = !candidate.size && !cache->file.exact;
+                if (!candidate.size && cache->file.exact) candidate.size = cache->file.size;
+                if (!candidate.filename[0])
+                    copy_text(candidate.filename, sizeof candidate.filename, cache->file.filename);
                 pthread_mutex_unlock(&orbit.mutex);
-                cached = debrid_web_metadata(&candidate, revision, check_account_list, &size);
+                cached = debrid_web_metadata(&candidate, revision, check_account_list, &size, &retry_at);
                 pthread_mutex_lock(&orbit.mutex);
             }
             if (cache->sequence == sequence && cache->torbox_revision == revision) {
-                cache->torbox_state = META_DONE;
+                cache->torbox_retry_at = retry_at;
+                cache->torbox_state = retry_at ? META_QUEUED : META_DONE;
                 cache->torbox_cached = cached;
                 cache->torbox_size = size;
                 if (!debrid_size_allowed(size) && metadata_missing(cache, time(NULL))) invalidate_locked();
@@ -1721,7 +1794,10 @@ static void *metadata_worker(void *unused) {
             continue;
         }
         if (!request) {
-            pthread_cond_wait(&metadata.changed, &orbit.mutex);
+            if (wake) {
+                struct timespec until = {.tv_sec = wake};
+                pthread_cond_timedwait(&metadata.changed, &orbit.mutex, &until);
+            } else pthread_cond_wait(&metadata.changed, &orbit.mutex);
             continue;
         }
         request->state = META_LOADING;

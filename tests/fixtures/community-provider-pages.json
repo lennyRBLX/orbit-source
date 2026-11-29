@@ -63,6 +63,10 @@
     [
       "PSPKG PS5",
       "https://pspkg.com/ps5/download-cyberpunk-fixture-321.html?id=321"
+    ],
+    [
+      "VikingFile",
+      "https://v1kingf1le.online/f/a1b2c3d4e5"
     ]
   ],
   "sources": {
@@ -84,7 +88,8 @@
       6,
       8,
       12,
-      13
+      13,
+      16
     ],
     "pspkg-ps4": [
       14

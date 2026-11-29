@@ -10,10 +10,8 @@ extern "C" {
 #endif
 int unrar_inspect(int fd, const char *password, const SevenCallbacks *callbacks, void *context,
                   char *error, size_t error_cap);
-int unrar_extract(int fd, const char *password, unsigned threads, const SevenCallbacks *callbacks,
+int unrar_extract(int fd, const char *password, const SevenCallbacks *callbacks,
                   void *context, char *error, size_t error_cap);
-/* Threads to unpack with: the online CPUs, at most 4, at least 1. */
-unsigned unrar_threads(void);
 #ifdef __cplusplus
 }
 #endif

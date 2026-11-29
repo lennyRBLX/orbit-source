@@ -7,11 +7,11 @@ import { fileURLToPath } from "node:url";
 const { outputFiles } = await build({
   stdin: {
     contents: `
-      export { groupGames } from "./src/catalog";
-      export { releaseMatches } from "./src/browse";
+      export { groupBrowseGames, groupGames } from "./src/catalog";
+      export { browseGames, choiceCounts, defaultFilters, releaseMatches } from "./src/browse";
       export { releaseState } from "./src/collection";
       export { formatLabel, releaseSize, releaseVersion } from "./src/types";
-      export { downloadArchiveLabel, downloadFormatLabel, preferredRelease, sortDownloadLinks } from "./src/downloadChoice";
+      export { downloadArchiveLabel, downloadFormatLabel, downloadSections, preferredRelease, pspkgDownloadOptions, sortDownloadLinks } from "./src/downloadChoice";
     `,
     resolveDir: fileURLToPath(new URL("..", import.meta.url)),
   },
@@ -20,8 +20,8 @@ const { outputFiles } = await build({
   format: "esm",
   platform: "node",
 });
-const { groupGames, releaseMatches, releaseState, formatLabel, releaseSize, releaseVersion,
-  downloadArchiveLabel, downloadFormatLabel, preferredRelease, sortDownloadLinks } = await import(
+const { groupBrowseGames, groupGames, browseGames, choiceCounts, defaultFilters, releaseMatches, releaseState, formatLabel, releaseSize, releaseVersion,
+  downloadArchiveLabel, downloadFormatLabel, downloadSections, preferredRelease, pspkgDownloadOptions, sortDownloadLinks } = await import(
   `data:text/javascript;base64,${Buffer.from(outputFiles[0].text).toString("base64")}`
 );
 
@@ -36,6 +36,50 @@ const homebrew = {
   sourceId: "remote", homebrew: true, sizeBytes: 0,
 };
 const filters = { platform: "", source: [], format: [], region: "", size: "" };
+
+test("Browse orders released games by the best date across files and regional cards", () => {
+  const row = (title, releaseDate, releaseDateSource, gameId = title) =>
+    ({ ...curated, title, releaseDate, releaseDateSource, gameId });
+  const rows = [
+    row("Regional", "2024-12-01"), row("Regional", "2021-02-01", "padrino"),
+    row("Regional", "2020-05-02", "atlas", "regional-eu"),
+    row("Regional", "2020-05-01", "atlas", "regional-jp"),
+    row("Newer", "2022-01-01"), row("Alpha", "2022-01-01", "padrino"),
+    row("Undated", null), row("Upcoming", "2999-01-01"), row("Later", "2999-02-01"),
+  ];
+  for (const releases of [rows, [...rows].reverse()]) {
+    const { games, byId } = groupBrowseGames(groupGames(releases));
+    assert.equal(byId.get("Regional").releaseDate, "2020-05-01");
+    assert.equal(byId.get("Regional").releaseDateSource, "atlas");
+    assert.deepEqual(browseGames(games, defaultFilters, new Set()).map(g => g.title),
+      ["Alpha", "Newer", "Regional", "Upcoming", "Later", "Undated"]);
+  }
+});
+
+test("Browse shows one card for regional copies and keeps every matching option", () => {
+  const us = { ...curated, region: "USA", title: "My Game",
+    cover: "/api/v1/art/us/cover", thumbnail: "/api/v1/art/us/thumbnail" };
+  const eu = { ...mirror, gameId: "regional", titleId: "PPSA22222", title: " MY  GAME™ ", region: "EUR",
+    cover: "https://example.org/poster.jpg", thumbnail: "https://example.org/preview.jpg" };
+  const ps4 = { ...us, id: "ps4-option", gameId: "ps4", platform: "ps4", titleId: "CUSA33333" };
+  const deluxe = { ...us, id: "deluxe-option", gameId: "deluxe", title: "My Game Deluxe", titleId: "PPSA44444" };
+  const catalogue = groupGames([us, eu, ps4, deluxe]);
+  const { games, byId } = groupBrowseGames(catalogue);
+  assert.deepEqual(games.map((g) => g.id), [us.gameId, ps4.gameId, deluxe.gameId]);
+  const card = byId.get(eu.gameId);
+  assert.equal(card, byId.get(us.gameId));
+  assert.equal(card.cover, eu.cover);
+  assert.equal(card.thumbnail, eu.thumbnail);
+  assert.deepEqual(card.releases, [us, eu]);
+  assert.deepEqual(catalogue[0].releases, [us]);
+
+  const filters = { ...defaultFilters, source: ["remote"], query: eu.titleId };
+  assert.deepEqual(browseGames(games, filters, new Set()), [card]);
+  assert.equal(preferredRelease(card.releases, filters, null), eu);
+  assert.deepEqual(browseGames(games, { ...filters, region: "USA" }, new Set()), []);
+  const counts = choiceCounts(games, defaultFilters, new Set(), new Set(), "platform", ["", "ps4", "ps5"]);
+  assert.deepEqual([...counts.values()], [3, 1, 2]);
+});
 
 test("community options join the curated game and standalone titles have a Homebrew filter", () => {
   const [game, standalone] = groupGames([curated, mirror, homebrew]);
@@ -143,6 +187,34 @@ test("PSPKG download links use their own TorBox status and preserve link IDs", (
   ];
   assert.deepEqual(sortDownloadLinks(links, (link) => link.torboxAvailable).map(({ id }) => id),
     ["4", "5", "2", "1", "3"]);
+});
+
+test("resolved PSPKG providers share catalogue ordering, filters and queue identity", () => {
+  const game = groupGames([curated])[0];
+  const link = { id: "1", optionId: "provider-1", titleId: curated.titleId, label: "Mirror", edition: "Base",
+    region: "EUR", version: "1.5", format: "", compression: "", reason: "", filename: "game.7z",
+    contentKind: "addon", group: "Backports", providerHost: "files.example", torboxAvailable: true, torboxCached: true, sizeBytes: 1e9, sizeExact: true };
+  const fetched = pspkgDownloadOptions(game, "pspkg-listing", [
+    link, { ...link, id: "2", optionId: "provider-2", version: "1.0", torboxAvailable: false, reason: "verify-required" },
+    { ...link, id: "3", optionId: undefined, reason: "verify-required" },
+    { ...link, id: "4", optionId: undefined, reason: "multipart" },
+  ]);
+  assert.deepEqual(fetched.map(r => r.id), ["provider-1", "provider-2"]);
+  assert.equal(fetched[0].pspkgListingId, "pspkg-listing");
+  assert.equal(fetched[0].pspkgGroup, "Backports");
+  const hosts = new Set(["files.example"]);
+  const filter = { ...defaultFilters, source: ["torbox"], format: ["7z"], region: "EUR" };
+  assert.deepEqual(fetched.filter(r => releaseMatches(r, filter, hosts)), [fetched[0]]);
+  const options = [{ ...curated, version: "1.2" }, ...fetched];
+  assert.deepEqual(sortDownloadLinks(options, r => !!r.torboxCached).map(r => r.id),
+    ["provider-1", curated.id, "provider-2"]);
+  const job = { releaseId: "provider-1", titleId: "listing-id", filename: "verified.7z", status: "queued" };
+  assert.equal(releaseState(fetched[0], [job], []).job, job);
+  assert.equal(releaseState(fetched[0], [], [{ titleId: curated.titleId, platform: "ps5", installed: true }]), undefined);
+  const [unknown] = pspkgDownloadOptions(game, "pspkg-listing", [{ ...link, optionId: "unknown", contentKind: "unknown" }]);
+  assert.deepEqual(downloadSections(sortDownloadLinks([...options, unknown], r => !!r.torboxCached))
+    .map(s => [s.kind, s.options.map(r => r.id)]),
+    [["game", [curated.id]], ["addon", ["provider-1", "provider-2"]], ["unknown", ["unknown"]]]);
 });
 
 test("package filename extensions outrank archive extensions in both download lists", () => {

@@ -277,7 +277,34 @@ static int publish(Extraction *x, int stage, const char *staging, const char *to
     snprintf(x->output, sizeof x->output, "%s", name);
     return 0;
 }
-static int extract_file(Extraction *x, struct archive *a, int stage, char *path, int64_t size,
+/* A private staging directory can receive many sibling files. Sync each file
+ * as it closes, and its directory once after the last consecutive sibling.
+ * One pinned descriptor identifies the directory until the sync completes. */
+typedef struct { int fd; dev_t device; ino_t inode; } PendingDirectory;
+static int flush_directory(PendingDirectory *dir) {
+    if (dir->fd < 0) return 0;
+    int err = fsync(dir->fd) ? errno : 0;
+    if (close(dir->fd) && !err) err = errno;
+    dir->fd = -1;
+    if (err) { errno = err; return -1; }
+    return 0;
+}
+/* Takes ownership of parent even on failure. */
+static int finish_directory(PendingDirectory *dir, int parent) {
+    struct stat st;
+    if (fstat(parent, &st)) {
+        int err = errno;
+        close(parent); errno = err; return -1;
+    }
+    if (dir->fd >= 0 && dir->device == st.st_dev && dir->inode == st.st_ino) return close(parent);
+    if (flush_directory(dir)) {
+        int err = errno;
+        close(parent); errno = err; return -1;
+    }
+    *dir = (PendingDirectory){parent, st.st_dev, st.st_ino};
+    return 0;
+}
+static int extract_file(Extraction *x, struct archive *a, int stage, PendingDirectory *dir, char *path, int64_t size,
                         int64_t *done, int64_t *reported, char *error, size_t cap) {
     struct statvfs fs;
     if (fstatvfs(stage, &fs) ||
@@ -339,11 +366,11 @@ static int extract_file(Extraction *x, struct archive *a, int stage, char *path,
         snprintf(error, cap, "Could not write %s.", path);
         rc = -1;
     }
-    if (!rc && fsync(parent)) {
+    if (rc) close(parent);
+    else if (finish_directory(dir, parent)) {
         snprintf(error, cap, "Could not save the extracted file's directory.");
         rc = -1;
     }
-    close(parent);
     if (!rc) *done += size > end ? size : end;
     return rc;
 }
@@ -385,6 +412,7 @@ static int extract_unencrypted(Extraction *x, char *error, size_t cap) {
             failure(a, "Could not read the archive. It may be damaged.", error, cap);
         goto done;
     }
+    PendingDirectory pending = {.fd = -1};
     int64_t done_bytes = 0, reported = 0;
     unsigned count = 0;
     bool several = false;
@@ -451,7 +479,11 @@ static int extract_unencrypted(Extraction *x, char *error, size_t cap) {
             rc = -1;
             break;
         }
-        rc = extract_file(x, a, stage, path, size, &done_bytes, &reported, error, cap);
+        rc = extract_file(x, a, stage, &pending, path, size, &done_bytes, &reported, error, cap);
+    }
+    if (flush_directory(&pending) && !rc) {
+        snprintf(error, cap, "Could not save the extracted file's directory.");
+        rc = -1;
     }
     if (!rc && !top[0]) {
         snprintf(error, cap, "The archive is empty.");
@@ -502,12 +534,13 @@ typedef struct {
     WriteOp queue[WRITE_QUEUE];
     size_t head, count;
     unsigned char *pool, *spare[WRITE_BLOCKS];
-    size_t spares;
+    size_t spares, block_size;
     int failed; /* errno of the first failure, or 0 without one */
     char failed_path[MAX_PATH_BYTES + 2];
 } Writer;
 static void *writer_main(void *p) {
     Writer *w = p;
+    PendingDirectory pending = {.fd = -1};
     pthread_mutex_lock(&w->lock);
     for (;;) {
         while (!w->count && !w->closing) pthread_cond_wait(&w->changed, &w->lock);
@@ -520,9 +553,14 @@ static void *writer_main(void *p) {
             if (!failed && write_all(op.fd, op.data, op.used, op.offset)) problem = errno ? errno : EIO;
         } else {
             /* After a failure nothing is published: just release the descriptors. */
-            if (op.fd >= 0 && ((!failed && fsync(op.fd)) | close(op.fd)) && !failed) problem = errno ? errno : EIO;
-            if (op.parent >= 0 && ((!failed && fsync(op.parent)) | close(op.parent)) && !failed && !problem)
-                problem = errno ? errno : EIO;
+            if (op.fd >= 0) {
+                if (!failed && fsync(op.fd)) problem = errno;
+                if (close(op.fd) && !problem) problem = errno;
+            }
+            if (op.parent >= 0) {
+                if (failed || problem) close(op.parent);
+                else if (finish_directory(&pending, op.parent)) problem = errno;
+            }
         }
         pthread_mutex_lock(&w->lock);
         if (problem && !w->failed) {
@@ -534,16 +572,23 @@ static void *writer_main(void *p) {
         w->count--;
         pthread_cond_broadcast(&w->changed);
     }
+    if (flush_directory(&pending) && !w->failed) {
+        w->failed = errno;
+        snprintf(w->failed_path, sizeof w->failed_path, ".");
+    }
     pthread_mutex_unlock(&w->lock);
     return NULL;
 }
-static int writer_start(Writer *w) {
+static int writer_start(Writer *w, int64_t expected) {
     memset(w, 0, sizeof *w);
     pthread_mutex_init(&w->lock, NULL);
     pthread_cond_init(&w->changed, NULL);
-    w->pool = malloc((size_t)WRITE_BLOCK * WRITE_BLOCKS);
+    w->block_size = WRITE_BLOCK;
+    if (expected > 0 && expected < (int64_t)WRITE_BLOCK * WRITE_BLOCKS)
+        w->block_size = ((size_t)expected + WRITE_BLOCKS - 1) / WRITE_BLOCKS;
+    w->pool = malloc(w->block_size * WRITE_BLOCKS);
     if (!w->pool) return -1;
-    for (size_t i = 0; i < WRITE_BLOCKS; i++) w->spare[w->spares++] = w->pool + (size_t)WRITE_BLOCK * i;
+    for (size_t i = 0; i < WRITE_BLOCKS; i++) w->spare[w->spares++] = w->pool + w->block_size * i;
     w->started = !pthread_create(&w->thread, NULL, writer_main, w);
     return w->started ? 0 : -1;
 }
@@ -680,11 +725,11 @@ static int encrypted_write(void *p, const void *data, size_t size) {
     }
     for (size_t at = 0; at < size;) {
         if (!s->block && !(s->block = writer_block(s->writer))) return writer_failed(s);
-        size_t part = size - at < WRITE_BLOCK - s->used ? size - at : WRITE_BLOCK - s->used;
+        size_t part = size - at < s->writer->block_size - s->used ? size - at : s->writer->block_size - s->used;
         memcpy(s->block + s->used, (const unsigned char *)data + at, part);
         s->used += part;
         at += part;
-        if (s->used == WRITE_BLOCK && encrypted_flush(s)) return -1;
+        if (s->used == s->writer->block_size && encrypted_flush(s)) return -1;
     }
     s->written += (int64_t)size;
     if (s->x->progress && s->done + s->written - s->reported >= REPORT_BYTES) {
@@ -716,14 +761,14 @@ static int extract_password(Extraction *x, const char *password, char *error, si
     int input = openat(x->dir, x->archive, O_RDONLY | O_NOFOLLOW), rc = -1;
     struct stat st;
     error[0] = 0;
-    if (writer_start(&writer)) {
+    if (writer_start(&writer, x->expected)) {
         writer_close(&writer);
         snprintf(error, cap, "Not enough memory to extract this archive on the PS5. Use Orbit Zero to extract it on a computer.");
         goto done;
     }
     if (s.stage < 0 || input < 0 || fstat(input, &st) || !S_ISREG(st.st_mode)) { writer_close(&writer); goto done; }
     SevenCallbacks cb = {encrypted_check, encrypted_begin, encrypted_write, encrypted_end, encrypted_stopped};
-    rc = !strcmp(x->compression, "rar") ? unrar_extract(input, password, 0, &cb, &s, error, cap)
+    rc = !strcmp(x->compression, "rar") ? unrar_extract(input, password, &cb, &s, error, cap)
                                         : seven_extract(input, x->compression, password, &cb, &s, error, cap);
     /* Everything handed over is on the drive (or failed) before anything else. */
     int failed = writer_close(&writer);

@@ -6,6 +6,7 @@ import {
   type LibraryTarget,
   type Storage,
 } from "./types";
+import { ReplacementProgress } from "./LibraryVersions";
 import type { LibraryModel } from "./useLibrary";
 import {
   GameActions,
@@ -53,7 +54,8 @@ export function Library({
   consoleBrowser: boolean;
 }) {
   return paired ? (
-    <Inventory model={model} target={target} drives={drives} consoleBrowser={consoleBrowser} />
+    <><ReplacementProgress model={model} />
+      <Inventory model={model} target={target} drives={drives} consoleBrowser={consoleBrowser} /></>
   ) : (
     <section className="page library">
       <h1>{t("Library")}</h1>
@@ -75,6 +77,7 @@ export function Library({
 function StatusLabels({ game, compact = false }: { game: LibraryGame; compact?: boolean }) {
   return (
     <span className="library-labels">
+      {game.availableVersion && <span className="library-label available">{t("Update available")} · {game.version} → {game.availableVersion}</span>}
       {(!compact || game.installed) && <span className={`library-label ${game.installed ? "installed" : ""}`}>
         {game.installed ? t("Installed") : t("Not installed")}
       </span>}
@@ -157,7 +160,7 @@ function Inventory({
     [games, view, location, query],
   );
   const list = useInfiniteList(rows.length, 48, `${view}\n${location}\n${query}`);
-  const current = games.find((g) => g.titleId === selected);
+  const current = games.find((g) => g.sourceKey === selected);
   const stale = model.stale;
   const busy = (!snapshot && !error) || (!error && !!snapshot?.busy);
   const ready = !!snapshot?.updatedAt;
@@ -179,7 +182,7 @@ function Inventory({
         (lookup.path ? g.path === lookup.path : g.titleId === lookup.titleId),
     );
     if (found) {
-      setSelected(found.titleId);
+      setSelected(found.sourceKey);
       setLookup(null);
     }
   }, [games, lookup]);
@@ -414,17 +417,17 @@ function Inventory({
                     .slice(0, list.visible)
                     .map((g) => (
                       <button
-                        key={g.titleId}
+                        key={g.sourceKey}
                         className={`library-card ${!g.onDrive ? "unavailable" : ""}`}
-                        onClick={() => setSelected(g.titleId)}
+                        onClick={() => setSelected(g.sourceKey)}
                         aria-label={t("View library details for {title}", {
                           title: g.title,
                         })}
                       >
                         <span className="library-cover">
                           <Artwork
-                            key={g.cover || "mark"}
-                            src={g.cover || "/orbit.svg"}
+                            game={g}
+                            src={g.cover}
                             fallbackSrc={g.coverFallback}
                             alt=""
                             decoding="async"
@@ -509,7 +512,7 @@ function Inventory({
               )}
             </p>
           )}
-          <GameActions game={current} model={model} />
+          <GameActions drives={drives} game={current} model={model} />
           <dl className="library-facts">
             <div>
               <dt>{t("Installation")}</dt>

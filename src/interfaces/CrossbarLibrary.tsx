@@ -125,26 +125,22 @@ export function CrossbarLibrary({
     );
   }
   const gameRows: XbRow[] = rows.map((g) => ({
-    key: `game-${g.titleId}`,
+    key: `game-${g.sourceKey}`,
     disabled: !g.onDrive,
     render: () => (
       <>
         <span className="xb-row-art">
-          {g.cover ? (
-            <Artwork src={g.cover} fallbackSrc={g.coverFallback || undefined} alt="" decoding="async" referrerPolicy="no-referrer" />
-          ) : (
-            <Glyph name="box" size={22} />
-          )}
+          <Artwork game={g} src={g.cover} fallbackSrc={g.coverFallback} alt="" decoding="async" referrerPolicy="no-referrer" />
         </span>
         <span className="xb-row-text">
           <span className="xb-row-title"><bdi>{g.title}</bdi></span>
           <span className={`xb-row-sub${!g.onDrive ? " warn" : ""}`}>
-            {statusOf(g)} · {g.onDrive ? placeName(g.location) : t("Drive disconnected")}
+            {g.availableVersion && `${t("Update available")} · ${g.version} → ${g.availableVersion} · `}{statusOf(g)} · {g.onDrive ? placeName(g.location) : t("Drive disconnected")}
           </span>
         </span>
       </>
     ),
-    actions: <GameActions game={g} model={model} driveCards />,
+    actions: <GameActions drives={drives} game={g} model={model} driveCards />,
   }));
   const allRows: XbRow[] = [
     ...gameRows,
@@ -173,13 +169,13 @@ export function CrossbarLibrary({
   ];
   // Scan for games and Free up space aren't games: beside them, the drives' free space.
   const onGame = !current || !allRows.some((row) => row.key === current) || current.startsWith("game-");
-  const focusedGame = onGame ? rows.find((g) => `game-${g.titleId}` === current) || rows[0] : undefined;
+  const focusedGame = onGame ? rows.find((g) => `game-${g.sourceKey}` === current) || rows[0] : undefined;
   return (
     <section className="xb-page xb-library">
       <div className="library-controls">{sections}{filters}</div>
       <div className="xb-split">
         <div className="xb-column">
-          <CrossbarList rows={allRows} current={allRows.some(row => row.key === current) ? current : (focusedGame ? `game-${focusedGame.titleId}` : undefined)} setCurrent={setCurrent} back={leave} ariaLabel={t("Library")} />
+          <CrossbarList rows={allRows} current={allRows.some(row => row.key === current) ? current : (focusedGame ? `game-${focusedGame.sourceKey}` : undefined)} setCurrent={setCurrent} back={leave} ariaLabel={t("Library")} />
         </div>
         {focusedGame && (
           <aside className="xb-aside xb-card" aria-live="polite">

@@ -129,12 +129,14 @@ static bool read_range(CURL *curl, const char *url, int64_t offset, int64_t tota
 
 /* ShadowMountPlus requests ranges from Orbit Zero's existing peer-bound HTTP
  * stream. The payload relays them over the documented JSON/binary range API. */
-void package_platform_stream(const char *url, int64_t total, const char token[33]) {
+bool package_platform_stream(const char *url, int64_t total, const char token[33]) {
     int port = shadowmount_port();
-    if (!port || !*token || total <= 0) return;
+    if (!port || !*token || total <= 0) return false;
     CURL *curl = curl_easy_init();
-    char *buffer = malloc(STREAM_CHUNK_LIMIT);
-    if (!curl || !buffer) goto done;
+    CURL *local = curl_easy_init();
+    char *buffer = NULL;
+    bool full_turn = false;
+    if (!curl || !local) goto done;
     curl_easy_setopt(curl, CURLOPT_PROXY, "");
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
@@ -148,23 +150,27 @@ void package_platform_stream(const char *url, int64_t total, const char token[33
     clock_gettime(CLOCK_MONOTONIC, &now);
     time_t until = now.tv_sec + 2;
     do {
-        cJSON *request = shadowmount_request(port, "packages/stream/request", body, 0, NULL, 0);
+        cJSON *request = shadowmount_request_with_handle(local, port, "packages/stream/request", body, 0, NULL, 0);
         int64_t id = json_int(request, "id"), offset = json_int(request, "offset"), size = json_int(request, "size");
         cJSON_Delete(request);
         if (id <= 0) break;
         if (offset < 0 || size <= 0 || size > STREAM_CHUNK_LIMIT || size > total || offset > total - size) break;
+        if (!buffer && !(buffer = malloc(STREAM_CHUNK_LIMIT))) break;
         Range range = {buffer, (size_t)size, 0};
         if (!read_range(curl, url, offset, total, &range)) break;
         char route[120];
         snprintf(route, sizeof route, "packages/stream/chunk?token=%s&id=%lld", token, (long long)id);
-        cJSON *reply = shadowmount_request(port, route, buffer, range.size, NULL, 0);
+        cJSON *reply = shadowmount_request_with_handle(local, port, route, buffer, range.size, NULL, 0);
         const cJSON *status = cJSON_GetObjectItemCaseSensitive(reply, "status");
         bool accepted = cJSON_IsNumber(status) && status->valuedouble == 0;
         cJSON_Delete(reply);
         if (!accepted) break;
         clock_gettime(CLOCK_MONOTONIC, &now);
-    } while (now.tv_sec < until && !orbit_is_stopping());
+        full_turn = now.tv_sec >= until;
+    } while (!full_turn && !orbit_is_stopping());
 done:
     if (curl) curl_easy_cleanup(curl);
+    if (local) curl_easy_cleanup(local);
     free(buffer);
+    return full_turn;
 }

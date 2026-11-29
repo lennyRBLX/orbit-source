@@ -170,6 +170,18 @@ static cJSON *job_json(const Job *j, bool private_fields) {
     if (!private_fields && !strcmp(j->status, "complete"))
         cJSON_AddItemToObject(o, "installation", packages_for_download(j->id));
     if (private_fields) {
+        if (j->replacement.phase[0]) {
+            const struct LibraryReplacement *plan = &j->replacement;
+            cJSON *p = cJSON_AddObjectToObject(o, "libraryReplacement");
+            cJSON_AddStringToObject(p, "phase", plan->phase);
+            cJSON_AddStringToObject(p, "path", plan->path);
+            cJSON_AddStringToObject(p, "parent", plan->parent);
+            cJSON_AddStringToObject(p, "parentIdentity", plan->parent_identity);
+            cJSON_AddStringToObject(p, "from", plan->from);
+            cJSON_AddStringToObject(p, "target", plan->target);
+            cJSON_AddStringToObject(p, "edition", plan->edition);
+            cJSON_AddBoolToObject(p, "native", plan->native);
+        }
         cJSON_AddNumberToObject(o, "extractedFirmware", j->extracted_firmware);
         if (j->extracted_backport) cJSON_AddTrueToObject(o, "extractedBackport");
         if (!strcmp(j->delivery, "torbox")) {
@@ -274,6 +286,8 @@ static cJSON *state_json_locked(void) {
     /* Older builds can't read a download from a pasted link and would drop the queue. */
     for (size_t i = 0; i < orbit.job_count; i++)
         if (orbit.jobs[i].id[0] && !strcmp(orbit.jobs[i].release.source, "link")) schema = 8;
+    for (size_t i = 0; i < orbit.job_count; i++)
+        if (orbit.jobs[i].replacement.phase[0]) schema = 9;
     cJSON_AddNumberToObject(o, "schema", schema);
     cJSON_AddStringToObject(o, "preferredStorage", orbit.preferred_storage);
     cJSON_AddBoolToObject(o, "deleteArchives", orbit.delete_archives);
@@ -392,7 +406,7 @@ int state_load(void) {
     if (!cJSON_IsNumber(schema_value) ||
         (schema_value->valuedouble != 1 && schema_value->valuedouble != 2 && schema_value->valuedouble != 3 &&
          schema_value->valuedouble != 4 && schema_value->valuedouble != 5 && schema_value->valuedouble != 6 &&
-         schema_value->valuedouble != 7 && schema_value->valuedouble != 8)) {
+         schema_value->valuedouble != 7 && schema_value->valuedouble != 8 && schema_value->valuedouble != 9)) {
         free(s);
         cJSON_Delete(o);
         return -1;
@@ -535,6 +549,21 @@ int state_load(void) {
         R("removalError", removal_error);
         R("verification", verification);
         R("output", output);
+        const cJSON *plan = cJSON_GetObjectItemCaseSensitive(x, "libraryReplacement");
+        if (plan) {
+            struct LibraryReplacement *p = &j->replacement;
+            const char *phase = json_text(plan, "phase");
+            if (schema != 9 || (strcmp(phase, "removal") && strcmp(phase, "removed") && strcmp(phase, "transfer") &&
+                strcmp(phase, "install") && strcmp(phase, "verify"))) { cJSON_Delete(o); return -1; }
+            copy_text(p->phase, sizeof p->phase, phase);
+            copy_text(p->path, sizeof p->path, json_text(plan, "path"));
+            copy_text(p->parent, sizeof p->parent, json_text(plan, "parent"));
+            copy_text(p->parent_identity, sizeof p->parent_identity, json_text(plan, "parentIdentity"));
+            copy_text(p->from, sizeof p->from, json_text(plan, "from"));
+            copy_text(p->target, sizeof p->target, json_text(plan, "target"));
+            copy_text(p->edition, sizeof p->edition, json_text(plan, "edition"));
+            p->native = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(plan, "native"));
+        }
         j->extracted_firmware = (uint32_t)json_int(x, "extractedFirmware");
         if (!firmware_known(j->extracted_firmware)) j->extracted_firmware = 0;
         j->extracted_backport = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(x, "extractedBackport"));
@@ -592,7 +621,7 @@ int state_load(void) {
             const cJSON *web = cJSON_GetObjectItemCaseSensitive(x, "debridId"),
                         *file = cJSON_GetObjectItemCaseSensitive(x, "debridFile");
             const char *account = json_text(x, "debridAccount");
-            if ((schema != 3 && schema != 5 && schema != 6 && schema != 7 && schema != 8) || strlen(account) != 64 || strspn(account, "0123456789abcdef") != 64 ||
+            if ((schema != 3 && schema != 5 && schema != 6 && schema != 7 && schema != 8 && schema != 9) || strlen(account) != 64 || strspn(account, "0123456789abcdef") != 64 ||
                 !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(x, "debridSubmitted")) ||
                 !cJSON_IsNumber(web) || !cJSON_IsNumber(file) ||
                 !(web->valuedouble >= -1 && web->valuedouble <= 9007199254740991.0) ||
@@ -657,6 +686,10 @@ int state_load(void) {
         if (job_active(j)) {
             copy_text(j->status, sizeof j->status, "paused");
             copy_text(j->error, sizeof j->error, "Interrupted. Resume to continue.");
+            if (!strcmp(j->replacement.phase, "transfer") && source_enabled_locked(r)) {
+                copy_text(j->status, sizeof j->status, "queued");
+                j->error[0] = 0;
+            }
         }
         /* Downloads Orbit paused to restart itself continue where they were. */
         if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(x, "resumeAfterRestart")) &&

@@ -8,6 +8,7 @@
 #include <openssl/crypto.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1243,18 +1244,34 @@ static void rootz_metadata(const Response *page, const Release *r, RemoteFileMet
     free(api.body);
 }
 
-enum { PSPKG_GAME_LABEL = 1, PSPKG_OTHER_LABEL = 2, PSPKG_CONTEXT_CHARS = 350 };
+enum { PSPKG_CONTEXT_CHARS = 350 };
 
-static unsigned pspkg_link_labels(const char *text) {
-    unsigned labels = 0;
-    if (phrase(text, "game") || phrase(text, "pkg") || phrase(text, "fpkg") ||
-        strstr(text, "اللعبة") || strstr(text, "العبة"))
-        labels |= PSPKG_GAME_LABEL;
-    if (phrase(text, "update") || phrase(text, "updates") || phrase(text, "patch") ||
-        phrase(text, "backport") || phrase(text, "dlc") || phrase(text, "dlcs") ||
-        strstr(text, "تحديث") || strstr(text, "إضافات") || strstr(text, "الاضافات"))
-        labels |= PSPKG_OTHER_LABEL;
-    return labels;
+static const char *pspkg_named_kind(const char *text) {
+    if (!text || !*text) return "";
+    /* A complete game bundled with an update or DLC still contains the game. */
+    if (find_text(text, "game +") || find_text(text, "game+") || find_text(text, "game with "))
+        return "game";
+    const char *extras[] = {"dlc", "dlcs", "add-on", "add-ons", "addon", "addons", "backport", "backports",
+                            "update", "updates", "patch", "patches", "expansion", "expansions", "unlocker"};
+    for (size_t i = 0; i < sizeof extras / sizeof *extras; i++) {
+        size_t length = strlen(extras[i]);
+        for (const char *p = text; (p = find_text(p, extras[i])); p += length)
+            if ((p == text || !isalnum((unsigned char)p[-1])) && !isalpha((unsigned char)p[length]))
+                return "addon";
+    }
+    if (strstr(text, "تحديث") || strstr(text, "إضافات") || strstr(text, "الاضافات")) return "addon";
+    if (phrase(text, "game") || phrase(text, "base") || strstr(text, "اللعبة") || strstr(text, "العبة")) return "game";
+    return "";
+}
+
+const char *remote_pspkg_content_kind(const char *label, const char *filename, const char *group,
+                                      const char *edition) {
+    const char *anchor = pspkg_named_kind(label), *file = pspkg_named_kind(filename);
+    if (!strcmp(anchor, "addon") || !strcmp(file, "addon")) return "addon";
+    const char *section = pspkg_named_kind(group);
+    if (*section) return section;
+    const char *title = pspkg_named_kind(edition);
+    return *title ? title : *anchor ? anchor : file;
 }
 
 typedef struct { const char *tag, *end; } PspkgParent;
@@ -1267,8 +1284,8 @@ static bool pspkg_void_element(const char *name) {
     return false;
 }
 
-static unsigned pspkg_nearby_labels(const PspkgParent *parents, size_t depth) {
-    unsigned labels = 0;
+static bool pspkg_nearby_labels(const PspkgParent *parents, size_t depth, const char **kind) {
+    bool eligible = false;
     /* Match the PSPKG sync script's short, local text windows. */
     for (unsigned i = 0; depth && i < 3; i++) {
         const PspkgParent *parent = &parents[--depth];
@@ -1278,9 +1295,20 @@ static unsigned pspkg_nearby_labels(const PspkgParent *parents, size_t depth) {
         unsigned characters = 0;
         for (const unsigned char *p = (const unsigned char *)text; *p; p++)
             characters += (*p & 0xc0) != 0x80;
-        if (characters <= PSPKG_CONTEXT_CHARS) labels |= pspkg_link_labels(text);
+        if (characters > PSPKG_CONTEXT_CHARS) continue;
+        const char *local = pspkg_named_kind(text);
+        eligible |= *local || phrase(text, "pkg") || phrase(text, "fpkg");
+        /* Text shared by sibling links does not classify an individual file. */
+        if (!**kind && *local) {
+            const char *end = element_end(parent->tag, parent->end);
+            unsigned anchors = 0;
+            for (const char *p = parent->end; end && (p = memchr(p, '<', (size_t)(end - p))); p++) {
+                if (tag_is(p + 1, "a") && ++anchors > 1) break;
+            }
+            if (anchors == 1) *kind = local;
+        }
     }
-    return labels;
+    return eligible;
 }
 
 static cJSON *pspkg_page_links(const char *html, const char *page, const char *heading, bool public_page) {
@@ -1294,9 +1322,11 @@ static cJSON *pspkg_page_links(const char *html, const char *page, const char *h
     const Release locator = {.source = "pspkg"};
     const char *last_slash = strrchr(page, '/');
     size_t directory = last_slash ? (size_t)(last_slash + 1 - page) : 0;
+    char platform[4], game_id[13];
+    bool listing = pspkg_page_identity(page, platform, sizeof platform, game_id, sizeof game_id);
     PspkgParent parents[64];
-    size_t depth = 0, edition_depth = 0;
-    for (const char *tag = html; (tag = strchr(tag, '<')) && cJSON_GetArraySize(links) < PSPKG_LINK_LIMIT;) {
+    size_t depth = 0, edition_container = 0, edition_depth = 0, group_depth = 0, body_depth = 0, count = 0;
+    for (const char *tag = html; (tag = strchr(tag, '<')) && count < PSPKG_CHOICE_LIMIT;) {
         const char *next = skip_markup(tag);
         if (next != tag) { tag = next; continue; }
         const char *end = strchr(tag, '>');
@@ -1316,6 +1346,13 @@ static cJSON *pspkg_page_links(const char *html, const char *page, const char *h
                 copy_text(edition, sizeof edition, heading ? heading : "");
                 edition_depth = 0;
             }
+            if (depth < group_depth) { group[0] = 0; group_depth = 0; }
+            if (depth < body_depth) body_depth = 0;
+            if (depth < edition_container) {
+                edition_container = 0;
+                edition_size = (SizeChoice){0};
+                password[0] = 0;
+            }
             continue;
         }
         bool anchor = tag_is(name, "a");
@@ -1323,13 +1360,15 @@ static cJSON *pspkg_page_links(const char *html, const char *page, const char *h
             if (depth == sizeof parents / sizeof *parents) break;
             parents[depth++] = (PspkgParent){current, end};
         }
-        char classes[128];
-        if (heading && tag_value(current, end, "class", classes, sizeof classes)) {
-            if (has_label(classes, "dpx-meta-size")) {
+        char classes[128] = "";
+        if (tag_value(current, end, "class", classes, sizeof classes)) {
+            if (has_label(classes, "dpx-edition")) edition_container = depth;
+            if (has_label(classes, "dpx-edition-body")) body_depth = depth;
+            if ((heading || edition_container) && has_label(classes, "dpx-meta-size")) {
                 char text[128];
                 if (element_text(current, end, text, sizeof text))
                     offer_size(&edition_size, &candidates, text, 3, false, false);
-            } else if (has_label(classes, "dpx-password")) {
+            } else if ((heading || edition_container) && has_label(classes, "dpx-password")) {
                 const char *close = element_end(current, end);
                 if (!close || memchr(end + 1, '<', (size_t)(close - end - 1)) ||
                     !html_text(end + 1, (size_t)(close - end - 1), password, sizeof password) ||
@@ -1337,32 +1376,46 @@ static cJSON *pspkg_page_links(const char *html, const char *page, const char *h
             } else if (has_label(classes, "dpx-group-label")) {
                 group[0] = 0;
                 element_text(current, end, group, sizeof group);
+                group_depth = depth ? depth - 1 : 0;
             }
         }
-        if (tag_is(current + 1, "h2") || tag_is(current + 1, "h3") || tag_is(current + 1, "h4")) {
+        if (!has_label(classes, "dpx-group-label") &&
+            (has_label(classes, "dpx-edition-title") || tag_is(name, "h2") || tag_is(name, "h3") || tag_is(name, "h4"))) {
             edition[0] = 0;
+            group[0] = 0;
             element_text(current, end, edition, sizeof edition);
-            edition_depth = depth ? depth - 1 : 0;
+            edition_depth = edition_container ? edition_container : depth ? depth - 1 : 0;
             continue;
         }
         if (!anchor) continue;
         char raw[2048], href[2048], label[128] = "";
-        if (!tag_value(current, end, "href", raw, sizeof raw) ||
-            !resolve_href(page, raw, href, sizeof href)) continue;
+        if (!tag_value(current, end, "href", raw, sizeof raw)) continue;
+        if (!resolve_href(page, raw, href, sizeof href)) {
+            /* Some file hosts put the key in a client-side fragment. */
+            if (!body_depth || !strchr(raw, '#') || !remote_pspkg_external_page(raw)) continue;
+            copy_text(href, sizeof href, raw);
+        }
         element_text(current, end, label, sizeof label);
         const char *provider = remote_browser_provider(href);
-        bool intermediate = !public_page && directory && !strncmp(href, page, directory) &&
+        bool intermediate = directory && !strncmp(href, page, directory) &&
             !strncmp(href + directory, "download.php?", sizeof "download.php?" - 1);
-        unsigned labels = pspkg_link_labels(edition);
-        if (!intermediate) {
-            if (!provider_capture_url(&locator, href)) continue;
-            unsigned local = pspkg_link_labels(label) | pspkg_nearby_labels(parents, depth);
-            if (heading) local |= pspkg_link_labels(heading);
-            if (!local) continue;
-            labels |= local;
+        if (public_page && intermediate) {
+            char edition_id[13], link_id[13];
+            if (!body_depth || !listing || !pspkg_link_ids(href, page, platform, game_id, edition_id, link_id)) continue;
         }
-        bool base = !(labels & PSPKG_OTHER_LABEL);
+        const char *nearby_kind = "";
+        bool external_page = false;
+        if (!intermediate) {
+            if (!provider_capture_url(&locator, href)) {
+                if (!body_depth || !remote_pspkg_external_page(href)) continue;
+                external_page = true;
+            }
+            bool nearby = pspkg_nearby_labels(parents, depth, &nearby_kind);
+            if (!heading && !body_depth && !*group && !nearby && !*pspkg_named_kind(edition) && !phrase(edition, "pkg") &&
+                !*pspkg_named_kind(label) && !phrase(label, "pkg") && !phrase(label, "fpkg")) continue;
+        }
         cJSON *item = cJSON_CreateObject();
+        if (external_page) cJSON_AddTrueToObject(item, "externalPage");
         cJSON_AddStringToObject(item, "url", href);
         cJSON_AddStringToObject(item, "name", provider);
         cJSON_AddStringToObject(item, "label", label);
@@ -1377,10 +1430,17 @@ static cJSON *pspkg_page_links(const char *html, const char *page, const char *h
         if (safe_page_name(filename) && !remote_provider_file_format(&detected, filename, NULL))
             cJSON_AddStringToObject(item, "filename", filename);
         else filename[0] = 0;
+        /* A single-link wrapper may be the only place a DLC is labelled. */
+        const char *scope = !*group && !strcmp(nearby_kind, "addon") ? nearby_kind : group;
+        const char *kind = remote_pspkg_content_kind(label, filename, scope, edition);
+        if (!*kind) kind = nearby_kind;
+        cJSON_AddStringToObject(item, "contentKind", *kind ? kind : "unknown");
         bool unsupported = phrase(edition, "zstd") || phrase(edition, "lz4") ||
                            phrase(label, "zstd") || phrase(label, "lz4");
-        bool multipart = phrase(edition, "part") || phrase(edition, "multipart") ||
-                         phrase(label, "part") || phrase(label, "volume");
+        const char *part = remote_multipart_number(label);
+        if (!part) part = remote_multipart_number(filename);
+        if (!part) part = remote_multipart_number(edition);
+        bool multipart = part || phrase(edition, "multipart") || phrase(label, "multipart");
         const char *format = remote_label_format(edition);
         if (!*format || !strcmp(format, "Game folder")) format = remote_label_format(group);
         if (!*format || !strcmp(format, "Game folder")) format = remote_label_format(label);
@@ -1401,19 +1461,12 @@ static cJSON *pspkg_page_links(const char *html, const char *page, const char *h
         char version[sizeof ((PspkgLink *)0)->version];
         pspkg_version(edition, filename, version, sizeof version);
         if (version[0]) cJSON_AddStringToObject(item, "version", version);
-        const char *part = find_text(label, "part");
-        if (!part) part = find_text(edition, "part");
-        if (part && multipart) {
-            part += 4;
-            part += strspn(part, " #._-");
-            if (isdigit((unsigned char)*part)) cJSON_AddNumberToObject(item, "part", strtol(part, NULL, 10));
-        }
+        if (part) cJSON_AddNumberToObject(item, "part", strtol(part, NULL, 10));
         if (intermediate) cJSON_AddTrueToObject(item, "intermediate");
         if (unsupported) cJSON_AddStringToObject(item, "filterReason", "unsupported-format");
         else if (multipart) cJSON_AddStringToObject(item, "filterReason", "multipart");
-        else if (!base) cJSON_AddStringToObject(item, "filterReason", "unsupported-category");
         else cJSON_AddStringToObject(item, "filterReason", "");
-        cJSON_AddBoolToObject(item, "metadataEligible", base && !unsupported && !multipart);
+        cJSON_AddBoolToObject(item, "metadataEligible", !unsupported && !multipart && !external_page && !intermediate);
         SizeChoice size = edition_size;
         RemoteFileMetadata text_candidates = {0};
         offer_size(&size, &text_candidates, edition, 2, false, false);
@@ -1425,7 +1478,15 @@ static cJSON *pspkg_page_links(const char *html, const char *page, const char *h
             snprintf(id, sizeof id, "%.9s", title_id);
             cJSON_AddStringToObject(item, "titleId", id);
         }
+        const cJSON *previous;
+        cJSON_ArrayForEach(previous, links) {
+            if (!strcmp(href, json_text(previous, "url")) && !strcmp(edition, json_text(previous, "edition")) &&
+                !strcmp(json_text(item, "contentKind"), json_text(previous, "contentKind")) &&
+                !strcmp(json_text(item, "filterReason"), json_text(previous, "filterReason"))) break;
+        }
+        if (previous) { cJSON_Delete(item); continue; }
         cJSON_AddItemToArray(links, item);
+        count++;
     }
     return links;
 }
@@ -1441,7 +1502,7 @@ cJSON *remote_pspkg_session_links(const char *html, const char *page, const char
 static cJSON *pspkg_field_labels(const char *html) {
     cJSON *fields = cJSON_CreateObject();
     char edition[128] = "";
-    for (const char *tag = html; (tag = strchr(tag, '<')) && cJSON_GetArraySize(fields) < PSPKG_LINK_LIMIT;) {
+    for (const char *tag = html; (tag = strchr(tag, '<')) && cJSON_GetArraySize(fields) < PSPKG_CHOICE_LIMIT;) {
         const char *next = skip_markup(tag);
         if (next != tag) { tag = next; continue; }
         const char *end = strchr(tag, '>');
@@ -1449,8 +1510,8 @@ static cJSON *pspkg_field_labels(const char *html) {
         char label[96], id[32];
         if (tag_value(tag, end, "class", label, sizeof label)) {
             if (has_label(label, "dpx-edition-title")) element_text(tag, end, edition, sizeof edition);
-            else if (has_label(label, "dpx-gate") && *edition &&
-                     tag_value(tag, end, "data-field-id", id, sizeof id) &&
+            else if (has_label(label, "dpx-gate") &&
+                     tag_value(tag, end, "data-field-id", id, sizeof id) && *id &&
                      strspn(id, "0123456789") == strlen(id) &&
                      !cJSON_HasObjectItem(fields, id)) cJSON_AddStringToObject(fields, id, edition);
         }
@@ -1461,7 +1522,8 @@ static cJSON *pspkg_field_labels(const char *html) {
 
 static bool response_interactive(const Response *page);
 
-cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status, atomic_bool *cancel) {
+cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status, atomic_bool *cancel,
+                                 cJSON **public_links) {
     Response page = {.cancel = cancel, .collect_page = true, .metadata_only = true};
     bool ok = fetch(url, &page);
     *status = REMOTE_METADATA_NETWORK;
@@ -1473,6 +1535,8 @@ cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status,
     path = path ? strchr(path + 3, '/') : NULL;
     cJSON *fields = ok && page.body && !page.truncated && path && strncmp(path, "/ar/", 4)
         ? pspkg_field_labels(page.body) : NULL;
+    *public_links = fields && pspkg_page_redirect(url, page.url) && !response_challenge(&page)
+        ? remote_pspkg_links(page.body, url) : NULL;
     free(page.body);
     return fields;
 }
@@ -1531,9 +1595,65 @@ static cJSON *patch_json(const char *url, const char *post, const char *referer,
     return NULL;
 }
 
-static void patch_search(const char *url, const char *id, atomic_bool *cancel, char *name, size_t cap,
+static const char *patch_origin(bool ps5) {
+#ifdef ORBIT_TEST
+    const char *origin = getenv(ps5 ? "ORBIT_TEST_PROSPEROPATCHES_URL" : "ORBIT_TEST_ORBISPATCHES_URL");
+    return origin && !strncmp(origin, "http://127.0.0.1:", 17) ? origin : NULL;
+#else
+    return ps5 ? "https://prosperopatches.com" : "https://orbispatches.com";
+#endif
+}
+
+static cJSON *patch_search_results(const char *term, bool ps5, atomic_bool *cancel) {
+    const char *origin = patch_origin(ps5);
+    if (!origin || !*term) return NULL;
+    char url[768];
+    char *escaped = curl_easy_escape(NULL, term, 0);
+    if (!escaped) return NULL;
+    int n = snprintf(url, sizeof url, "%s/api/internal/search?term=%s", origin, escaped);
+    curl_free(escaped);
+    return n > 0 && (size_t)n < sizeof url ? patch_json(url, NULL, NULL, cancel) : NULL;
+}
+
+static bool patch_title_id(const char *id, bool ps5) {
+    return !strncmp(id, ps5 ? "PPSA" : "CUSA", 4) && strlen(id) == 9 &&
+           strspn(id + 4, "0123456789") == 5;
+}
+
+const char *remote_patch_artwork_term(const Release *r) {
+    if (!r) return "";
+    if (patch_title_id(r->title_id, !strcmp(r->platform, "ps5"))) return r->title_id;
+    /* PSPKG's index supplies a name and an internal ID until a game is opened. */
+    if (!strcmp(r->remote_catalog_id, PSPKG_PS5_SOURCE) || !strcmp(r->remote_catalog_id, PSPKG_PS4_SOURCE))
+        return r->title;
+    return "";
+}
+
+bool remote_patch_icon(const char *term, bool ps5, char *out, size_t cap) {
+    bool by_id = patch_title_id(term, ps5), found = false;
+    cJSON *reply = patch_search_results(term, ps5, NULL);
+    const cJSON *result;
+    cJSON_ArrayForEach(result, cJSON_GetObjectItemCaseSensitive(reply, "results")) {
+        const char *id = json_text(result, "titleid");
+        if (!patch_title_id(id, ps5) ||
+            (by_id ? strcmp(term, id) : strcasecmp(term, json_text(result, "name")))) continue;
+        const char *icon = json_text(result, "icon");
+        char prefix[96];
+        snprintf(prefix, sizeof prefix, "https://cdn.%s.com/titles/%s_", ps5 ? "prosperopatches" : "orbispatches", id);
+        size_t n = strlen(prefix);
+        if (strncmp(icon, prefix, n) || strspn(icon + n, "0123456789abcdefABCDEF") != 64 ||
+            strcmp(icon + n + 64, "/icon0.webp") || strlen(icon) >= cap) continue;
+        copy_text(out, cap, icon);
+        found = true;
+        break;
+    }
+    cJSON_Delete(reply);
+    return found;
+}
+
+static void patch_search(bool ps5, const char *id, atomic_bool *cancel, char *name, size_t cap,
                          char region[5]) {
-    cJSON *reply = patch_json(url, NULL, NULL, cancel);
+    cJSON *reply = patch_search_results(id, ps5, cancel);
     const cJSON *result;
     cJSON_ArrayForEach(result, cJSON_GetObjectItemCaseSensitive(reply, "results")) {
         if (strcmp(json_text(result, "titleid"), id)) continue;
@@ -1553,16 +1673,11 @@ static void patch_search(const char *url, const char *id, atomic_bool *cancel, c
 }
 
 static cJSON *patch_title(const char *id, bool ps5, atomic_bool *cancel, char *name, size_t cap, char region[5]) {
-    const char *origin = ps5 ? "https://prosperopatches.com" : "https://orbispatches.com";
-#ifdef ORBIT_TEST
-    origin = getenv(ps5 ? "ORBIT_TEST_PROSPEROPATCHES_URL" : "ORBIT_TEST_ORBISPATCHES_URL");
-    if (!origin || strncmp(origin, "http://127.0.0.1:", 17)) return NULL;
-#endif
+    const char *origin = patch_origin(ps5);
     char url[256], api[256], key[65] = "", post[128];
-    if (snprintf(url, sizeof url, "%s/%s", origin, id) >= (int)sizeof url ||
-        snprintf(api, sizeof api, "%s/api/internal/search?term=%s", origin, id) >= (int)sizeof api)
+    if (!origin || snprintf(url, sizeof url, "%s/%s", origin, id) >= (int)sizeof url)
         return NULL;
-    patch_search(api, id, cancel, name, cap, region);
+    patch_search(ps5, id, cancel, name, cap, region);
 
     Response page = {.cancel = cancel, .collect_page = true, .metadata_only = true,
                      .html_only = true, .timeout = 4};
@@ -1581,8 +1696,8 @@ static cJSON *patch_title(const char *id, bool ps5, atomic_bool *cancel, char *n
 }
 
 void remote_pspkg_patch_metadata(PspkgLink *links, size_t count, bool ps5, atomic_bool *cancel) {
-    if (count > PSPKG_LINK_LIMIT) return;
-    char ids[PSPKG_LINK_LIMIT][10] = {{0}};
+    if (count > PSPKG_CHOICE_LIMIT) return;
+    char ids[PSPKG_CHOICE_LIMIT][10] = {{0}};
     const char *prefix = ps5 ? "PPSA" : "CUSA";
     for (size_t i = 0; i < count; i++) {
         PspkgLink *link = &links[i];
@@ -1612,7 +1727,7 @@ void remote_pspkg_patch_metadata(PspkgLink *links, size_t count, bool ps5, atomi
             if (*region) copy_text(link->patch_region, sizeof link->patch_region, region);
             copy_text(link->patch_title_id, sizeof link->patch_title_id, ids[i]);
             char version[sizeof link->version];
-            if (!strcmp(link->reason, "unsupported-category")) continue;
+            if (!strcmp(link->content_kind, "addon")) continue;
             pspkg_display_version(link->edition, link->filename, version, sizeof version);
             const cJSON *patch;
             const char *match = NULL;
@@ -1688,23 +1803,6 @@ bool remote_pspkg_provider_metadata(const char *url, atomic_bool *cancel, Remote
     return ok;
 }
 
-static bool pspkg_resolve_form(const char *html, char *form, size_t cap) {
-    const char marker[] = "var CSRF_TOKEN";
-    const char *value = strstr(html, marker);
-    if (!value) return false;
-    value += sizeof marker - 1;
-    value += strspn(value, " \t");
-    if (*value != '=') return false;
-    value += 1 + strspn(value + 1, " \t");
-    char quote = *value;
-    if (quote != '\'' && quote != '"') return false;
-    value++;
-    size_t length = strspn(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
-    if (!length || length > 96 || value[length] != quote) return false;
-    int written = snprintf(form, cap, "csrf=%.*s&dl_action=resolve", (int)length, value);
-    return written > 0 && (size_t)written < cap;
-}
-
 /* The authenticated handoff returns only the provider URL. Its cookies and
  * CSRF value stay on the exact PSPKG endpoint and are never sent to the host. */
 const char *remote_pspkg_verified_provider(const char *page, const PspkgLink *link, CURL *cookies, int user,
@@ -1718,13 +1816,25 @@ const char *remote_pspkg_verified_provider(const char *page, const PspkgLink *li
         !pspkg_link_matches(link->url, page, platform, game, link->edition_id))
         return NULL;
 
+    char endpoint[sizeof link->url];
+    int n = snprintf(endpoint, sizeof endpoint, "%s%s", link->url,
+                     strstr(link->url, "&browser_type=") || strstr(link->url, "?browser_type=") ? "" : "&browser_type=other");
+    if (n < 0 || (size_t)n >= sizeof endpoint) return NULL;
     Response response = {.cancel = cancel, .collect_page = true, .metadata_only = true, .html_only = true,
-        .pspkg_session = cookies, .referer = page, .timeout = 5};
-    char post[128] = "";
-    bool ready = fetch(link->url, &response) && response.body && !response.truncated &&
-        !response_challenge(&response) && pspkg_resolve_form(response.body, post, sizeof post);
+        .pspkg_session = cookies, .referer = page, .timeout = 20};
+    char post[160] = "";
+    unsigned wait_ms = 0;
+    bool ready = fetch(endpoint, &response) && response.body && !response.truncated &&
+        !response_challenge(&response) && pspkg_resolve_form(response.body, post, sizeof post, &wait_ms);
     if (response.body) OPENSSL_cleanse(response.body, response.used);
     free(response.body);
+    while (ready && wait_ms && !cancelled(&response)) {
+        unsigned step = wait_ms < 100 ? wait_ms : 100;
+        struct timespec remaining = {.tv_nsec = step * 1000000L};
+        while (nanosleep(&remaining, &remaining) && errno == EINTR && !cancelled(&response)) {}
+        wait_ms -= step;
+    }
+    ready = ready && !cancelled(&response);
 #ifndef ORBIT_TEST
     ready = ready && user == probe_browser_user();
 #endif
@@ -1733,16 +1843,25 @@ const char *remote_pspkg_verified_provider(const char *page, const PspkgLink *li
         return NULL;
     }
     Response reply = {.cancel = cancel, .collect_page = true, .metadata_only = true, .html_only = true,
-        .pspkg_session = cookies, .json_post = post, .referer = link->url, .timeout = 5};
-    cJSON *result = fetch(link->url, &reply) && reply.json && reply.body && !reply.truncated
+        .pspkg_session = cookies, .json_post = post, .referer = endpoint, .timeout = 20};
+    cJSON *result = fetch(endpoint, &reply) && reply.json && reply.body && !reply.truncated
         ? cJSON_ParseWithOpts(reply.body, NULL, true) : NULL;
     OPENSSL_cleanse(post, sizeof post);
     free(reply.body);
 
     const char *status = NULL;
     const char *target = json_text(result, "url");
-    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result, "success")) && *target)
-        status = remote_pspkg_provider_page(target, out, cap) ? "" : "unsupported-provider";
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result, "success")) && *target) {
+        const Release locator = {.source = "pspkg"};
+        if (remote_pspkg_provider_page(target, out, cap)) status = "";
+        else if (!*remote_browser_provider(target) && strlen(target) < cap && provider_capture_url(&locator, target)) {
+            copy_text(out, cap, target);
+            status = "";
+        } else if (strlen(target) < cap && remote_pspkg_external_page(target)) {
+            copy_text(out, cap, target);
+            status = "external-page";
+        } else status = "unsupported-provider";
+    }
     cJSON_Delete(result);
     return status;
 }
@@ -1771,7 +1890,12 @@ const char *remote_pspkg_route(const char *url, bool intermediate, atomic_bool *
                (intermediate && (response.status == 401 || response.status == 403 ||
                 strstr(response.url, "/download.php?")))) status = "verify-required";
     else if (!ok || !response.url[0] || strlen(response.url) >= cap) status = "provider-unavailable";
-    else if (response.page && !*remote_browser_provider(response.url)) status = "unsupported-provider";
+    else if (response.page && !*remote_browser_provider(response.url)) {
+        if (intermediate && remote_pspkg_external_page(response.url)) {
+            copy_text(out, cap, response.url);
+            status = "external-page";
+        } else status = "unsupported-provider";
+    }
     else copy_text(out, cap, response.url);
     if (metadata && ok && !*status && !response_challenge(&response)) {
         Release file = {.remote_page = true};
@@ -1781,6 +1905,7 @@ const char *remote_pspkg_route(const char *url, bool intermediate, atomic_bool *
             if (remote_archive_url(response.url)) archive_metadata(&response, &file, metadata);
             if (metadata->status == REMOTE_METADATA_MISSING) status = "missing-page";
             else if (metadata->status == REMOTE_METADATA_ARCHIVE_LOGIN) status = "archive-login-required";
+            else if (metadata->status == REMOTE_METADATA_UNSUPPORTED) status = "unsupported-format";
         } else if (!response.page && !file_from_response(&file, &response, url, NULL)) {
             file_metadata(&file, metadata);
             metadata->size = file.size;
@@ -1890,7 +2015,7 @@ bool remote_download_metadata(const Release *r, RemoteFileMetadata *metadata, cJ
     memset(metadata, 0, sizeof *metadata);
     if (!remote_metadata_option(r)) return false;
     bool direct = !remote_page_pending(r);
-    const char *url = provider_torbox_url(r);
+    const char *url = provider_link_url(r);
     bool archive = remote_archive_url(url);
     Response page = {.collect_page = true, .metadata_only = !direct, .range = direct};
     bool ok = archive ? fetch_with_archive_login(url, &page, &metadata->archive_requires_login)
@@ -2070,7 +2195,7 @@ static void archive_metadata(const Response *page, const Release *r, RemoteFileM
 int remote_download_resolve(Release *r, Release *locator, atomic_bool *cancel, char *error, size_t cap) {
     Response page = {.cancel = cancel, .collect_page = true};
     int result = -1;
-    const char *selected_page = provider_torbox_url(r);
+    const char *selected_page = provider_link_url(r);
     page.archive_session = remote_archive_url(selected_page);
     bool ok = fetch(selected_page, &page);
     if (archive_login_required(&page)) { archive_account_refusal(selected_page, error, cap); goto done; }

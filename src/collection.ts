@@ -85,19 +85,19 @@ export function releaseState(
   // A page option has a stable ID before its filename and format are known.
   const pageOption = release.sourceId === "remote" && !release.filename;
   // Identify direct options by their file as well as their catalogue ID.
-  const job = jobs
-    .filter(
-      (j) =>
-        j.releaseId === release.id &&
-        j.titleId === release.titleId &&
-        (pageOption || (j.format === release.format && j.filename === release.filename)) &&
-        (j.total === release.sizeBytes || (release.sourceId === "remote" && !release.sizeBytes)) &&
-        j.status !== "cancelled",
-    )
-    .sort((a, b) => rank[a.status] - rank[b.status])[0];
+  let job: Job | undefined;
+  for (const candidate of jobs) {
+    if (candidate.status === "cancelled" || candidate.releaseId !== release.id) continue;
+    // A PSPKG option ID already identifies the provider choice as queued.
+    const matchesFile = candidate.titleId === release.titleId &&
+        (pageOption || (candidate.format === release.format && candidate.filename === release.filename)) &&
+        (candidate.total === release.sizeBytes || (release.sourceId === "remote" && !release.sizeBytes));
+    if ((release.pspkgListingId || matchesFile) && (!job || rank[candidate.status] < rank[job.status])) job = candidate;
+  }
   if (job && job.status !== "complete")
     return { label: labels[job.status], kind: "download", job };
-  const candidates = (release.addonId ? [] : games).filter(
+  const baseGame = !release.addonId && (!release.pspkgContentKind || release.pspkgContentKind === "game");
+  const candidates = (baseGame ? games : []).filter(
     (g) =>
       g.titleId === release.titleId &&
       g.platform === gamePlatform(release) &&
@@ -129,25 +129,43 @@ export function releaseState(
 }
 // A copy of the game installed on the PS5 or on one of its drives, as Library
 // lists it: the same title ID and platform as one of its options. Add-ons don't count.
-export function inLibrary(game: Game, games: LibraryGame[]): boolean {
-  return game.releases.some(
-    (release) =>
-      !release.addonId &&
-      games.some((g) => g.titleId === release.titleId && g.platform === gamePlatform(release) && (g.onDrive || g.installed)),
-  );
+export function installedGameIds(catalogue: Game[], library: LibraryGame[]): Set<string> {
+  const titles = { ps4: new Set<string>(), ps5: new Set<string>() };
+  for (const entry of library) {
+    if ((entry.platform === "ps4" || entry.platform === "ps5") && (entry.onDrive || entry.installed))
+      titles[entry.platform].add(entry.titleId);
+  }
+  const installed = new Set<string>();
+  if (!titles.ps4.size && !titles.ps5.size) return installed;
+  for (const game of catalogue) {
+    if (game.releases.some((r) => !r.addonId && titles[gamePlatform(r)].has(r.titleId)))
+      installed.add(game.id);
+  }
+  return installed;
 }
+export function groupById<T>(items: readonly T[], id: (item: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const key = id(item);
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return groups;
+}
+
 export function gameState(
   game: Game,
-  jobs: Job[],
-  library: LibraryGame[],
+  jobsByRelease: ReadonlyMap<string, Job[]>,
+  libraryByTitle: ReadonlyMap<string, LibraryGame[]>,
 ): CollectionState | undefined {
-  const states = game.releases
-    .map((r) => releaseState(r, jobs, library))
-    .filter((s): s is CollectionState => !!s);
-  return (
-    states.find((s) => s.job && s.job.status !== "complete") ||
-    states.find((s) => s.kind === "library") ||
-    states.find((s) => s.kind === "download") ||
-    states[0]
-  );
+  let best: CollectionState | undefined;
+  for (const release of game.releases) {
+    const state = releaseState(release, jobsByRelease.get(release.id) || [], libraryByTitle.get(release.titleId) || []);
+    if (!state) continue;
+    if (state.job && state.job.status !== "complete") return state;
+    if (!best || (state.kind === "library" && best.kind !== "library") ||
+        (state.kind === "download" && best.kind === "related")) best = state;
+  }
+  return best;
 }

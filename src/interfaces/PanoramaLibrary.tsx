@@ -122,7 +122,7 @@ export function PanoramaLibrary({
       </section>
     );
   }
-  const current = rows.find((g) => g.titleId === selected) || rows[0];
+  const current = rows.find((g) => g.sourceKey === selected) || rows[0];
   const updated = model.snapshot?.scanning
     ? t("Looking for new games…")
     : stale && model.snapshot?.updatedAt
@@ -172,18 +172,18 @@ export function PanoramaLibrary({
           {rows.length ? (
             rows.map((g, i) => (
               <PnTile
-                key={g.titleId}
+                key={g.sourceKey}
                 size={i === 0 ? "large" : "small"}
                 art={g.cover || undefined}
+                game={g}
                 fallback={g.coverFallback || undefined}
-                glyph={g.cover ? undefined : "box"}
                 title={g.title}
-                sub={`${statusOf(g)} · ${g.onDrive ? placeName(g.location) : t("Drive disconnected")}`}
+                sub={`${g.availableVersion ? `${t("Update available")} · ${g.version} → ${g.availableVersion} · ` : ""}${statusOf(g)} · ${g.onDrive ? placeName(g.location) : t("Drive disconnected")}`}
                 label={t("View library details for {title}", { title: g.title })}
                 className="pn-game-tile"
-                current={current?.titleId === g.titleId}
-                onClick={() => setSelected(g.titleId)}
-                onFocus={() => setSelected(g.titleId)}
+                current={current?.sourceKey === g.sourceKey}
+                onClick={() => setSelected(g.sourceKey)}
+                onFocus={() => setSelected(g.sourceKey)}
               />
             ))
           ) : (
@@ -196,7 +196,7 @@ export function PanoramaLibrary({
         </PnGroup>
         {current && (
           <PnGroup title={current.title} className="pn-game-group">
-            <GameActions
+            <GameActions drives={orbitDrives}
               game={current}
               model={model}
               driveCards

@@ -446,7 +446,8 @@ static CURL *request(Transfer *t) {
     if (!c)
         return NULL;
     t->handle = c;
-    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_COPY};
+    /* The embedded trust store outlives every easy handle. */
+    struct curl_blob ca = {(void *)orbit_ca, sizeof orbit_ca - 1, CURL_BLOB_NOCOPY};
     /* Once a piece has been redirected, later pieces ask the storage server
      * directly instead of hitting the provider's link for every piece. */
     const Transfer *o = t->owner ? t->owner : t;
@@ -663,28 +664,42 @@ static void forget_storage(Transfer *owner) {
     owner->direct = NULL;
 }
 static CURLcode perform_ranges(Transfer *owner, Transfer *parts, CURL **handles,
-                               CURLM *multi, unsigned count, struct curl_slist *conditions) {
+                               CURLM *multi, unsigned count, unsigned connections, bool *added,
+                               struct curl_slist *conditions) {
     CURLcode result = CURLE_OK;
     time_t again[ORBIT_MAX_RANGES] = {0};
     unsigned attempts[ORBIT_MAX_RANGES];
+    unsigned next = 0, occupied = 0;
     for (unsigned i = 0; i < count; i++) attempts[i] = owner->job->attempts;
     for (;;) {
         if (controlled(owner) || owner->error[0]) {
             result = CURLE_ABORTED_BY_CALLBACK;
             break;
         }
+        /* Fill a freed connection immediately. A range waiting for its retry
+         * keeps its slot, and queued handles only start their timeout on admission. */
+        while (next < count && occupied < connections) {
+            unsigned i = next++;
+            if (!handles[i]) continue; /* Already durable on resume. */
+            if (curl_multi_add_handle(multi, handles[i]) != CURLM_OK) return CURLE_FAILED_INIT;
+            added[i] = true;
+            occupied++;
+        }
+        if (!occupied) break;
         bool waiting = false;
         for (unsigned i = 0; i < count; i++) if (again[i]) {
             waiting = true;
             if (time(NULL) < again[i]) continue;
             Transfer *part = &parts[i];
-            curl_multi_remove_handle(multi, handles[i]);
+            if (curl_multi_remove_handle(multi, handles[i]) != CURLM_OK) return CURLE_FAILED_INIT;
+            added[i] = false;
             /* USB windows commit only after every response validates. Other
              * ranges continue after the bytes already handed to the writer. */
             if (!part->window_buffer) part->offset += part->written;
             part->written = 0; part->accepted = false; part->error[0] = 0;
             set_range(handles[i], part->offset, part->limit, conditions);
             if (curl_multi_add_handle(multi, handles[i]) != CURLM_OK) return CURLE_FAILED_INIT;
+            added[i] = true;
             again[i] = 0;
         }
         int running = 0;
@@ -750,12 +765,16 @@ static CURLcode perform_ranges(Transfer *owner, Transfer *parts, CURL **handles,
                                      "Transfer failed (HTTP %ld, %s).", part->status,
                                      curl_easy_strerror(result));
                     }
-                } else if (!part->via_direct)
-                    remember_storage(owner, handles[i]);
+                } else {
+                    if (!part->via_direct) remember_storage(owner, handles[i]);
+                    curl_multi_remove_handle(multi, handles[i]);
+                    added[i] = false;
+                    occupied--;
+                }
             }
         }
-        if (result != CURLE_OK || (!running && !waiting))
-            break;
+        if (result != CURLE_OK) break;
+        if (!occupied || (next < count && occupied < connections)) continue;
         if (!running && waiting) owner->health = (DownloadHealth){seconds(), owner->network_bytes};
         if (curl_multi_poll(multi, NULL, 0, 200, NULL) != CURLM_OK) {
             result = CURLE_FAILED_INIT;
@@ -800,23 +819,7 @@ static CURLcode run_ranges(Transfer *owner, struct curl_slist *conditions) {
         }
         set_range(handles[i], parts[i].offset, limit, conditions);
     }
-    for (unsigned first = 0; first < count; first += connections) {
-        unsigned end = first + connections < count ? first + connections : count;
-        for (unsigned i = first; i < end; i++) {
-            if (!handles[i]) continue;
-            if (curl_multi_add_handle(multi, handles[i]) != CURLM_OK) {
-                result = CURLE_FAILED_INIT;
-                goto cleanup;
-            }
-            added[i] = true;
-        }
-        result = perform_ranges(owner, parts, handles, multi, count, conditions);
-        for (unsigned i = first; i < end; i++) {
-            if (added[i]) curl_multi_remove_handle(multi, handles[i]);
-            added[i] = false;
-        }
-        if (result != CURLE_OK) break;
-    }
+    result = perform_ranges(owner, parts, handles, multi, count, connections, added, conditions);
 cleanup:
     for (unsigned i = 0; i < count; i++) {
 #ifdef ORBIT_BENCHMARK
@@ -881,7 +884,7 @@ static CURLcode run_usb_ranges(Transfer *owner, struct curl_slist *conditions) {
     const unsigned most = owner->connections > connections ? owner->connections : connections;
     const unsigned share = most > owner->job->range_count ? most : owner->job->range_count;
     const size_t chunk = TRANSFER_BUFFER_BYTES / share;
-    unsigned char *memory = malloc(TRANSFER_BUFFER_BYTES);
+    unsigned char *memory = malloc(chunk * connections);
     CURLM *multi = curl_multi_init();
     CURLcode result = CURLE_OK;
     if (!memory || !multi) { result = CURLE_OUT_OF_MEMORY; goto done; }
@@ -909,14 +912,10 @@ static CURLcode run_usb_ranges(Transfer *owner, struct curl_slist *conditions) {
                 handles[count] = request(&parts[count]);
                 if (!handles[count]) { result = CURLE_FAILED_INIT; break; }
                 set_range(handles[count], next, end, conditions);
-                if (curl_multi_add_handle(multi, handles[count]) != CURLM_OK) {
-                    result = CURLE_FAILED_INIT; break;
-                }
-                added[count] = true;
                 next = end;
             }
             if (result == CURLE_OK)
-                result = perform_ranges(owner, parts, handles, multi, count, conditions);
+                result = perform_ranges(owner, parts, handles, multi, count, connections, added, conditions);
             for (unsigned i = 0; i < ORBIT_MAX_RANGES; i++) {
                 if (added[i]) curl_multi_remove_handle(multi, handles[i]);
                 if (handles[i]) curl_easy_cleanup(handles[i]);
@@ -1271,7 +1270,9 @@ static DebridResult prepare_torbox(Transfer *t, const Release *route) {
     copy_text(j->delivery_phase, sizeof j->delivery_phase, "Preparing with TorBox");
     pthread_mutex_unlock(&orbit.mutex);
     DebridResult result = debrid_resolve(j, route, t->release, &t->retry_at, t->error, sizeof t->error);
-    if (result == DEBRID_TRANSIENT && j->debrid_id >= 0 && j->debrid_retries < t->policy.retries) {
+    pthread_mutex_lock(&orbit.mutex);
+    if (result == DEBRID_TRANSIENT && (j->debrid_id >= 0 || j->debrid_submitted) &&
+        j->debrid_retries < t->policy.retries) {
         j->debrid_retries++;
         t->retry_at = time(NULL) + (t->policy.delay > 5 ? t->policy.delay : 5);
         result = DEBRID_PROCESSING;
@@ -1281,14 +1282,18 @@ static DebridResult prepare_torbox(Transfer *t, const Release *route) {
     if (result == DEBRID_READY) {
         t->limit = t->release->size;
         j->debrid_retries = 0;
-        pthread_mutex_lock(&orbit.mutex);
         copy_text(j->delivery_phase, sizeof j->delivery_phase, "Downloading via TorBox");
-        pthread_mutex_unlock(&orbit.mutex);
+    } else if (result == DEBRID_PROCESSING) {
+        bool processing = !t->error[0] && (j->debrid_submitted || j->debrid_id >= 0);
+        copy_text(j->delivery_phase, sizeof j->delivery_phase, processing ? "Processing on TorBox" : "Waiting to retry…");
     }
+    pthread_mutex_unlock(&orbit.mutex);
     return result;
 }
 
 static bool fall_back_to_provider_locked(Job *j, const Release *route, DebridResult result) {
+    /* External PSPKG pages have a user-opened link, but no native direct route. */
+    if (route->remote_provider_page[0] && !*remote_browser_provider(route->remote_provider_page)) return false;
     if (j->direct_missing || orbit.state_failed || !source_enabled_locked(route) ||
         (!job_needs_browser(route) && !provider_supported(route)) ||
         job_delete_partial_locked(j, j->error, sizeof j->error)) return false;
@@ -1434,7 +1439,8 @@ static void run_job(Job *j) {
     /* A drive the console remounted is recognised; an unmarked one gets its mark. */
     if (storage_rebind_locked(j) && storage_mark_locked(j)) (void)state_save_locked();
     pthread_mutex_unlock(&orbit.mutex);
-    if ((j->mirror_id[0] || j->mirror_first[0]) && !j->archive_ready) {
+    if ((j->mirror_id[0] || j->mirror_first[0] ||
+         (j->replacement.phase[0] && j->release.remote_page)) && !j->archive_ready) {
         if (!prepare_mirror(&t, &mirror, &source_failed, &direct_missing)) {
             if (direct_missing) route = &mirror;
             goto finish;
@@ -2040,7 +2046,7 @@ void *download_worker(void *unused) {
         if (active < orbit.concurrent_downloads && reserved < ORBIT_MAX_RANGES && !orbit.state_failed)
             for (size_t i = 0; i < orbit.job_count; i++) {
                 Job *j = &orbit.jobs[i];
-                if (j->retry_worker || storage_hold_conflict_locked(j)) continue;
+                if (j->retry_worker || job_awaits_replacement(j) || storage_hold_conflict_locked(j)) continue;
                 if (!strcmp(j->status, "retrying") && j->attempts > orbit.download_policy.retries) {
                     fail_waiting_locked(j, notices, &notice_count);
                     j->retry_at = 0;

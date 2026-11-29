@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, libraryAction } from "./api";
 import { t } from "./i18n";
 import { useSnapshot } from "./useSnapshot";
 import { refreshDeadline } from "./snapshot";
@@ -111,12 +111,10 @@ export function useLibrary(paired: boolean, includeStorage: boolean) {
       setSubmitting(true);
       try {
         const generation = epoch.current;
-        const next = await api<LibrarySnapshot>("/library/actions", {
-          ...fields,
-          action,
-          requestId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
-        });
+        const requestId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+        const next = await libraryAction<LibrarySnapshot>(action, fields, requestId);
         if (generation === epoch.current) setSnapshot(next);
+        return requestId;
       } finally {
         setSubmitting(false);
       }

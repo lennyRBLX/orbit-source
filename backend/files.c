@@ -671,6 +671,31 @@ static int remove_tree(int parent, const char *name, dev_t device, unsigned dept
     if (rc == -1 && !*error) copy_text(error, cap, "Some files couldn't be deleted. Check the drive and try again.");
     return rc;
 }
+bool files_game_source_allowed(const char *path) {
+    Storage drives[ORBIT_MAX_STORAGE];
+    size_t count = storage_list(drives);
+    for (size_t i = 0; i < count; i++) {
+        size_t n = strlen(drives[i].root);
+        if (strncmp(path, drives[i].root, n) || path[n] != '/') continue;
+        const char *relative = path + n + 1;
+        return path_ok(&drives[i], relative) && *relative &&
+            strcasecmp(relative, "homebrew") && strcasecmp(relative, "savedata") &&
+            strncasecmp(relative, "savedata/", 9);
+    }
+    return false;
+}
+
+/* The Library worker owns HOLD_LIBRARY and opened this parent beneath the selected drive. */
+int files_remove_game_at(int parent, const char *name, const struct stat *expected, char *error, size_t cap) {
+    struct stat current;
+    if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) || current.st_dev != expected->st_dev ||
+        current.st_ino != expected->st_ino || current.st_mode != expected->st_mode ||
+        current.st_ctim.tv_sec != expected->st_ctim.tv_sec || current.st_ctim.tv_nsec != expected->st_ctim.tv_nsec) {
+        copy_text(error, cap, "This game's source changed. Select it again."); return -1;
+    }
+    return remove_tree(parent, name, expected->st_dev, 0, 0, error, cap) || fsync(parent) ? -1 : 0;
+}
+
 /* Leftovers from an operation Orbit stopped (a crash or a lost drive): its own
  * hidden staging names in a folder about to get a new one. */
 static void sweep(int dir, const char *prefix, dev_t device) {

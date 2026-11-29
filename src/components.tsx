@@ -218,7 +218,7 @@ export const GameTile = memo(function GameTile({
     >
       <span className="cover">
         <Artwork
-          key={game.cover}
+          game={game}
           src={game.cover}
           fallbackSrc={game.coverFallback}
           alt=""

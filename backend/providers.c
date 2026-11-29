@@ -82,7 +82,8 @@ static bool browser_page(const Release *r, const char *url) {
         }
         return false;
     }
-    const char *prefixes[] = {"https://vik1ngfile.site/f/", "https://vikingfile.com/f/", "https://vik1ngf1le.online/f/"};
+    const char *prefixes[] = {"https://vik1ngfile.site/f/", "https://vikingfile.com/f/",
+                              "https://vik1ngf1le.online/f/", "https://v1kingf1le.online/f/"};
     for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
         size_t n = strlen(prefixes[i]);
         if (strncmp(url, prefixes[i], n) || strlen(url + n) != 10) continue;
@@ -524,11 +525,24 @@ bool provider_capture_url(const Release *release, const char *candidate) {
     return provider_supported(&resolved);
 }
 
-const char *provider_torbox_url(const Release *r) {
+const char *provider_link_url(const Release *r) {
     /* Submit the stable provider page, including after browser capture. */
     if (r->remote_page && r->remote_provider_page[0]) return r->remote_provider_page;
     if (r->remote_page || ((!strcmp(r->source, "datanodes") || !strcmp(r->source, "1fichier") ||
         !strcmp(r->source, "akirabox") || !strcmp(r->source, "vikingfile")) &&
         provider_browser_supported(r))) return r->browser_url;
     return r->url;
+}
+
+const char *provider_torbox_url(const Release *r, char canonical[sizeof r->url]) {
+    const char *url = provider_link_url(r);
+    const char *aliases[] = {"https://v1kingf1le.online/", "https://vik1ngf1le.online/"};
+    for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++) {
+        size_t n = strlen(aliases[i]);
+        if (!strncasecmp(url, aliases[i], n)) {
+            snprintf(canonical, sizeof r->url, "https://vikingfile.com/%s", url + n);
+            return canonical;
+        }
+    }
+    return url;
 }

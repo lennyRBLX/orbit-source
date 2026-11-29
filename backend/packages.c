@@ -294,6 +294,11 @@ void packages_completed(const Job *pin, const char *origin, const char *output, 
     /* Get everything: install once checked, after install_after's download is in place,
      * and add the game to the home screen without waiting for Scan. */
     cJSON_AddBoolToObject(r, "autoScan", scan || pin->auto_install);
+    if (pin->replacement.phase[0]) {
+        text(r, "replacementTitleId", pin->release.title_id);
+        text(r, "replacementPlatform", pin->release.platform);
+        cJSON_AddBoolToObject(r, "replacementPackage", !strcmp(pin->release.format, "PKG") || !strcmp(pin->release.format, "FPKG"));
+    }
     if (pin->auto_install) {
         cJSON_AddBoolToObject(r, "autoInstall", true);
         if (pin->install_after[0]) text(r, "installAfter", pin->install_after);
@@ -354,6 +359,18 @@ static int examine(int fd, cJSON *p, struct stat *st) {
         uint64_t declared = 0; for (int i = 0; i < 8; i++) declared = (declared << 8) | header[0x430 + i];
         if (declared && declared != (uint64_t)st->st_size) return -1;
         if (!strncmp(cid + 7, "PPSA", 4)) ps5 = true;
+    }
+    if (ps5 && !cid[0]) {
+        /* The FIH points to a CNT metadata container. Older variants without
+         * a readable identity remain usable for ordinary manual installs. */
+        uint64_t at = 0;
+        for (unsigned i = 0; i < 8; i++) at |= (uint64_t)header[0x58 + i] << (8 * i);
+        unsigned char meta[0x70];
+        if (at >= sizeof header && at <= (uint64_t)st->st_size - sizeof meta &&
+            pread(fd, meta, sizeof meta, (off_t)at) == sizeof meta && !memcmp(meta, "\x7f" "CNT", 4)) {
+            memcpy(cid, meta + 0x40, 36);
+            if (!content_id_ok(cid)) cid[0] = 0;
+        }
     }
     text(p, "contentId", cid); text(p, "platform", ps5 ? "ps5" : "ps4");
     return 0;
@@ -458,6 +475,21 @@ static int walk(int parent, const char *name, const char *prefix, cJSON *r, unsi
     if (fd >= 0) close(fd);
     cJSON_AddItemToArray(list, p); return 0;
 }
+static bool replacement_contents(const cJSON *r) {
+    const char *id = json_text(r, "replacementTitleId");
+    if (!*id) return true;
+    const cJSON *packages = cJSON_GetObjectItemCaseSensitive(r, "packages");
+    int roots = cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(r, "mountTargets"));
+    if (!yes(r, "replacementPackage")) return roots == 1 && !cJSON_GetArraySize(packages);
+    if (roots || !cJSON_GetArraySize(packages)) return false;
+    const cJSON *pkg;
+    cJSON_ArrayForEach(pkg, packages) {
+        const char *cid = json_text(pkg, "contentId");
+        if (!content_id_ok(cid) || strncmp(cid + 7, id, 9) || strcmp(json_text(pkg, "state"), "ready") ||
+            strcmp(json_text(pkg, "platform"), json_text(r, "replacementPlatform"))) return false;
+    }
+    return true;
+}
 static void inspect(cJSON *r) {
     Job pin; pin_from(r, &pin);
     if (!pin.device && !pin.inode) {
@@ -474,8 +506,11 @@ static void inspect(cJSON *r) {
     unsigned visited = 0; bool mountable = false;
     int code = root < 0 ? -1 : walk(root, json_text(r, "output"), "", r, 0, &visited, &mountable, false);
     if (root >= 0) close(root);
+    bool mismatch = !code && !replacement_contents(r);
+    if (mismatch) code = -1;
     text(r, "state", code ? "error" : "ready");
-    text(r, "message", code ? "Could not check the downloaded files. Reconnect the original drive and try again." : "");
+    text(r, "message", mismatch ? "Choose a complete build for this game's edition." :
+         code ? "Could not check the downloaded files. Reconnect the original drive and try again." : "");
     if (code) {
         cJSON_DeleteItemFromObjectCaseSensitive(r, "packages"); cJSON_AddArrayToObject(r, "packages");
         cJSON_DeleteItemFromObjectCaseSensitive(r, "mountTargets"); cJSON_AddArrayToObject(r, "mountTargets");
@@ -517,6 +552,19 @@ void packages_verification_changed(const char *path, const cJSON *report) {
     }
     pthread_mutex_unlock(&lock);
 }
+bool packages_registered_source(const char *origin, const char *source) {
+    pthread_mutex_lock(&lock);
+    const cJSON *r = find_origin(origin), *target;
+    bool found = false;
+    cJSON_ArrayForEach(target, cJSON_GetObjectItemCaseSensitive(r, "mountTargets")) {
+        char path[1900];
+        receipt_path(r, json_text(target, "path"), path, sizeof path);
+        if (!strcmp(path, source) && !strcmp(json_text(target, "state"), "registered")) { found = true; break; }
+    }
+    pthread_mutex_unlock(&lock);
+    return found;
+}
+
 cJSON *packages_for_download(const char *origin) {
     pthread_mutex_lock(&lock); cJSON *out = public_record(find_origin(origin)); pthread_mutex_unlock(&lock); return out;
 }
@@ -869,14 +917,15 @@ static bool delete_installed(const cJSON *r, const cJSON *p) {
     bool deleted = same && !unlinkat(parent, leaf, 0);
     close(parent); return deleted;
 }
-static void poll(cJSON *r, cJSON *p) {
+static bool poll(cJSON *r, cJSON *p) {
+    bool full_turn = false;
     PackageProgress progress;
     bool stream = yes(r, "stream");
     char source[2400] = "";
     if (stream) {
         copy_text(source, sizeof source, json_text(p, "filename"));
         if (!strcmp(stream_receipt, json_text(r, "id")))
-            package_platform_stream(json_text(r, "streamUrl"), json_int(p, "sizeBytes"), stream_token);
+            full_turn = package_platform_stream(json_text(r, "streamUrl"), json_int(p, "sizeBytes"), stream_token);
     } else receipt_path(r, json_text(p, "filename"), source, sizeof source);
     int rc = package_platform_poll(json_int(p, "installJob"), stream, source, &progress);
     const char *state = "installing", *message = stream ? "Installing from your computer. Keep Orbit Zero open." : "Installing on PS5…"; char error[360];
@@ -886,7 +935,7 @@ static void poll(cJSON *r, cJSON *p) {
         int errors = (int)json_int(live, "pollErrors") + 1;
         if (live) number(live, "pollErrors", errors);
         pthread_mutex_unlock(&lock);
-        if (errors < 5) return;
+        if (errors < 5) return false;
         state = "unconfirmed"; message = "Orbit could not confirm installation progress. Check the PS5 home screen, then select Check installation. The package was kept.";
     } else if (progress.error || !strcmp(progress.state, "error") || !strcmp(progress.state, "failed") || !strcmp(progress.state, "cancelled") || !strcmp(progress.state, "stopped")) {
         snprintf(error, sizeof error, "ShadowMountPlus installation failed (0x%08x). %s", (unsigned)progress.error, progress.message);
@@ -904,6 +953,7 @@ static void poll(cJSON *r, cJSON *p) {
     if (stream && strcmp(state, "installing")) stream_receipt[0] = stream_token[0] = 0;
     if (!strcmp(state, "installed") || !strcmp(state, "error"))
         notify_install(json_text(r, "title"), !strcmp(state, "installed"), cleanup);
+    return !strcmp(state, "installed") || (full_turn && !rc && !strcmp(state, "installing"));
 }
 /* Library's bounded loopback calls. No package/queue lock is held while they run.
  * Add nested roots and games outside homebrew by their actual path. */
@@ -1094,9 +1144,11 @@ static void *run(void *unused) {
         }
         if (dirty) persist();
         cJSON *copy = record ? cJSON_Duplicate(record, true) : NULL;
-        cJSON *copy_package = package ? cJSON_Duplicate(package, true) : NULL;
+        cJSON *copy_package = copy && package ? find_package(copy, json_text(package, "id")) : NULL;
+        bool have_work = copy && (!package || copy_package);
+        bool continue_work = false;
         pthread_mutex_unlock(&lock);
-        if (copy) {
+        if (have_work) {
             if (!strcmp(action, "inspect")) {
                 inspect(copy);
                 pthread_mutex_lock(&lock); cJSON *live = find(json_text(copy, "id"));
@@ -1111,10 +1163,11 @@ static void *run(void *unused) {
                     const cJSON *checks=cJSON_GetObjectItemCaseSensitive(copy,"verifications");
                     if(checks)cJSON_AddItemToObject(live,"verifications",cJSON_Duplicate(checks,true));
                     install_checked(live); dirty = true;
+                    continue_work = strcmp(json_text(live, "state"), "checking") != 0;
                 }
                 pthread_mutex_unlock(&lock);
             } else if (!strcmp(action, "submit")) submit(copy, copy_package);
-            else if (!strcmp(action, "poll")) poll(copy, copy_package);
+            else if (!strcmp(action, "poll")) continue_work = poll(copy, copy_package);
             else {
                 scan_receipt(copy);
                 pthread_mutex_lock(&lock); cJSON *live = find(json_text(copy, "id"));
@@ -1130,10 +1183,10 @@ static void *run(void *unused) {
                 pthread_mutex_unlock(&lock);
             }
         }
-        cJSON_Delete(copy); cJSON_Delete(copy_package);
+        cJSON_Delete(copy);
         pthread_mutex_lock(&lock);
         if (dirty) persist();
-        if (!stopping) { struct timespec deadline = {.tv_sec = time(NULL) + 1}; pthread_cond_timedwait(&changed, &lock, &deadline); }
+        if (!stopping && !continue_work) { struct timespec deadline = {.tv_sec = time(NULL) + 1}; pthread_cond_timedwait(&changed, &lock, &deadline); }
         pthread_mutex_unlock(&lock);
     }
     stream_receipt[0] = stream_token[0] = 0;

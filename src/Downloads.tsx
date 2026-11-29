@@ -106,18 +106,22 @@ export function Downloads({
       ?.querySelector<HTMLButtonElement>("button")
       ?.focus({ preventScroll: true });
   }, [targetId, view]);
-  const gameByRelease = useMemo(
-    () =>
-      new Map(games.flatMap((g) => g.releases.map((r) => [r.id, g] as const))),
-    [games],
-  );
-  const groups = {
-    Active: jobs.filter((j) => !inactive(j) && j.status !== "error"),
-    Finished: jobs.filter((j) => j.status === "complete"),
-    Failed: jobs.filter((j) => j.status === "error"),
-    Cancelled: jobs.filter((j) => j.status === "cancelled"),
-  };
-  const queued = jobs.filter(waiting);
+  const gameByRelease = useMemo(() => {
+    const byRelease = new Map<string, Game>();
+    for (const game of games) for (const r of game.releases) byRelease.set(r.id, game);
+    return byRelease;
+  }, [games]);
+  const { groups, queuePositions } = useMemo(() => {
+    const groups: Record<DownloadView, Job[]> = { Active: [], Finished: [], Failed: [], Cancelled: [] };
+    const queuePositions = new Map<string, number>();
+    for (const job of jobs) {
+      const view = job.status === "complete" ? "Finished" : job.status === "cancelled" ? "Cancelled" :
+        job.status === "error" ? "Failed" : "Active";
+      groups[view].push(job);
+      if (waiting(job)) queuePositions.set(job.id, queuePositions.size);
+    }
+    return { groups, queuePositions };
+  }, [jobs]);
   function restoreFocus() {
     requestAnimationFrame(() => {
       if (document.activeElement === document.body && !document.querySelector(".queue-row, .xb-row, .pn-tile[data-queue-key]"))
@@ -266,7 +270,7 @@ export function Downloads({
     return (
       <CrossbarDownloads
         groups={groups}
-        queued={queued}
+        queuePositions={queuePositions}
         view={view}
         setView={(v) => {
           setView(v);
@@ -301,7 +305,7 @@ export function Downloads({
     return (
       <QueuePosition resetKey={iface}><PanoramaDownloads
         groups={groups}
-        queued={queued}
+        queuePositions={queuePositions}
         targetId={targetId}
         gameByRelease={gameByRelease}
         drives={drives}
@@ -452,7 +456,7 @@ export function Downloads({
               total > 0
                 ? Math.min(100, Math.max(0, (100 * done) / total))
                 : 0;
-            const position = queued.findIndex((q) => q.id === j.id);
+            const position = queuePositions.get(j.id) ?? -1;
             const seconds = Math.max(
               0,
               Math.ceil(j.retryAt - Date.now() / 1000),
@@ -468,8 +472,8 @@ export function Downloads({
                 aria-label={title}
               >
                 <Artwork
-                  key={g?.cover || "/orbit.svg"}
-                  src={g?.cover || "/orbit.svg"}
+                  game={j}
+                  src={g?.cover}
                   fallbackSrc={g?.coverFallback}
                   className={g ? undefined : "queue-placeholder"}
                   alt=""
@@ -617,7 +621,7 @@ export function Downloads({
                           {t("↑ Move up")}
                         </button>
                         <button
-                          disabled={!!busy || position === queued.length - 1}
+                          disabled={!!busy || position === queuePositions.size - 1}
                           aria-label={t("Move {title} down", { title })}
                           onClick={() => void run(j, "move-down")}
                         >

@@ -16,7 +16,10 @@ export const TAGS: Record<string, string> = {
 };
 // The labelled tags the given games carry, in TAGS order.
 export function catalogueTags(games: Game[]): string[] {
-  const present = new Set(games.flatMap((g) => g.releases.flatMap((r) => r.tags || [])));
+  const present = new Set<string>();
+  for (const game of games)
+    for (const release of game.releases)
+      for (const tag of release.tags || []) present.add(tag);
   return Object.keys(TAGS).filter((tag) => present.has(tag));
 }
 // Split only the catalogue's separator: Driving/Racing and Music/Rhythm are single genres.
@@ -40,7 +43,7 @@ export function catalogueGenres(games: Game[]): string[] {
   return [...counts].filter(([, count]) => count >= 10).map(([genre]) => genre).sort();
 }
 // Tiles mounted per step of an infinitely scrolling catalogue grid.
-export const CATALOG_STEP = 96;
+export const CATALOG_STEP = 32;
 export interface BrowseFilters {
   query: string;
   addonType?: string;
@@ -100,29 +103,51 @@ export const defaultFilters: BrowseFilters = {
   sort: "release",
   minimumScore: "", playtimeRange: "", playStyle: "main",
 };
-// Explicit catalogue picks take priority over Latest releases.
-export function newOnOrbitPicks(games: Game[]): Game[] {
-  return games
-    .filter((game) => Number.isInteger(game.newOnOrbitRank) && game.newOnOrbitRank! > 0 && game.newOnOrbitRank! <= 100)
-    .sort((a, b) => a.newOnOrbitRank! - b.newOnOrbitRank! || a.title.localeCompare(b.title))
-    .slice(0, 40);
+// Insert after existing ties so a cutoff preserves catalogue order.
+function keepFirst<T>(list: T[], item: T, limit: number, compare: (a: T, b: T) => number) {
+  if (list.length === limit) {
+    if (compare(item, list[limit - 1]) >= 0) return;
+    list.pop();
+  }
+  let left = 0, right = list.length;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    if (compare(item, list[mid]) < 0) right = mid;
+    else left = mid + 1;
+  }
+  list.splice(left, 0, item);
 }
-// Catalogue picks lead the row; fill the remaining places with recent additions.
-export function newlyAddedGames(games: Game[], latest: Game[] = []): Game[] {
-  const latestIds = new Set(latest.map((game) => game.id));
-  const eligible = games.filter((game) => !latestIds.has(game.id));
-  const pinned = newOnOrbitPicks(eligible);
-  const pinnedIds = new Set(pinned.map((game) => game.id));
-  const recent = eligible
-    .filter((game) => !pinnedIds.has(game.id))
-    .map((game) => ({ game, added: Date.parse(game.addedAt || "") }))
-    .filter(({ added }) => Number.isFinite(added))
-    .sort((a, b) => b.added - a.added ||
-      (b.game.releaseDate || "").localeCompare(a.game.releaseDate || "") || a.game.title.localeCompare(b.game.title))
-    .slice(0, 40 - pinned.length)
-    .map(({ game }) => game)
-    .sort((a, b) => (b.releaseDate || "").localeCompare(a.releaseDate || "") || a.title.localeCompare(b.title));
-  return [...pinned, ...recent];
+
+const byReleaseDate = (a: Game, b: Game) =>
+  (b.releaseDate || "").localeCompare(a.releaseDate || "") || a.title.localeCompare(b.title);
+const byRank = (a: Game, b: Game) =>
+  a.newOnOrbitRank! - b.newOnOrbitRank! || a.title.localeCompare(b.title);
+type RecentGame = { game: Game; added: number };
+const byAdded = (a: RecentGame, b: RecentGame) => b.added - a.added || byReleaseDate(a.game, b.game);
+
+export function discoverRows(games: Game[], today: string) {
+  const pinned: Game[] = [];
+  for (const game of games) {
+    if (Number.isInteger(game.newOnOrbitRank) && game.newOnOrbitRank! > 0 && game.newOnOrbitRank! <= 100)
+      keepFirst(pinned, game, 40, byRank);
+  }
+  const selected = new Set(pinned.map((game) => game.id));
+  const latestGames: Game[] = [];
+  for (const game of games) {
+    if (game.releaseDate && game.releaseDate <= today && !selected.has(game.id))
+      keepFirst(latestGames, game, 20, byReleaseDate);
+  }
+  for (const game of latestGames) selected.add(game.id);
+  const recent: RecentGame[] = [];
+  const remaining = 40 - pinned.length;
+  if (remaining) {
+    for (const game of games) {
+      if (!game.addedAt || selected.has(game.id)) continue;
+      const added = Date.parse(game.addedAt);
+      if (Number.isFinite(added)) keepFirst(recent, {game, added}, remaining, byAdded);
+    }
+  }
+  return { latestGames, newlyAdded: pinned.concat(recent.map(({game}) => game).sort(byReleaseDate)) };
 }
 // Source's "TorBox available" choice: options from the sources TorBox can download right now,
 // as a game page shows them (torbox: those sourceIds; none while TorBox isn't connected).
@@ -138,26 +163,16 @@ export function releaseHasTorboxHost(r: Release, hosts: ReadonlySet<string>) {
 // installed: the IDs of games in the PS5's Library, for hideInstalled.
 // A download option matches when it passes every filter that applies to options; a game shows
 // in Browse when one of its options does.
-export function releaseMatches(r: Release, filters: BrowseFilters, torbox: ReadonlySet<string> = new Set()) {
+const noHosts: ReadonlySet<string> = new Set();
+export function releaseMatches(r: Release, filters: BrowseFilters, torbox = noHosts, formats = downloadFormats(filters.format)) {
   if (filters.platform && (r.homebrew ? "homebrew" : gamePlatform(r)) !== filters.platform) return false;
   if (filters.source.length && !filters.source.includes(r.sourceId) &&
       !(filters.source.includes(TORBOX_SOURCE) &&
         releaseHasTorboxHost(r, torbox)))
     return false;
-  const formats = downloadFormats(filters.format);
   if (formats.length && !formats.some(format => matchesDownloadFormat(r, format))) return false;
   if (filters.region && (r.region || "unknown") !== filters.region) return false;
-  const gb = r.sizeBytes / 1e9;
-  return (
-    !filters.size ||
-    (r.sizeBytes > 0 && (filters.size === "small"
-      ? gb < 10
-      : filters.size === "medium"
-        ? gb >= 10 && gb < 50
-        : filters.size === "large"
-          ? gb >= 50 && gb < 100
-          : gb >= 100))
-  );
+  return !filters.size || (r.sizeBytes > 0 && sizeBucket(r.sizeBytes) === filters.size);
 }
 export const releaseFormat = (r: Release) =>
   r.assetCompression === "ZSTD" ? "ZSTD" : r.contentFormat === "LZ4" ? "LZ4" : r.format;
@@ -179,8 +194,10 @@ export const DOWNLOAD_FORMATS: Record<string, string> = {
 // A saved filter can name a format or archive type Orbit no longer offers: ignore it.
 export const matchesDownloadFormat = (release: Release, format: string) =>
   releaseFormat(release) === format || release.compression?.toUpperCase() === format.toUpperCase();
+const knownFormats = new Set(Object.keys(DOWNLOAD_FORMATS));
+const compressionFormats = new Map([...knownFormats].map((format) => [format.toUpperCase(), format]));
 export const downloadFormats = (values: readonly string[] = []) =>
-  values.filter((value) => Object.keys(DOWNLOAD_FORMATS).includes(value));
+  values.filter((value) => knownFormats.has(value));
 // Any filter that narrows the options, not just the games.
 export const filtersOptions = (filters: BrowseFilters) =>
   !!(filters.platform || filters.source.length || downloadFormats(filters.format).length || filters.region || filters.size);
@@ -196,75 +213,152 @@ export function choiceCounts(
   installed: ReadonlySet<string>,
   key: CountedFilter,
   values: string[],
-  torbox: ReadonlySet<string> = new Set(),
+  torbox: ReadonlySet<string> = noHosts,
 ): Map<string, number> {
   const multiple = key === "source" || key === "format" || key === "tags" || key === "genres";
-  return new Map(values.map((value) => {
-    const choice = key === "hideInstalled" ? value === "hide" : multiple ? (value ? [value] : []) : value;
-    return [value, matchGames(games, { ...filters, [key]: choice }, favorites, installed, torbox).length];
-  }));
+  const base = { ...filters, [key]: multiple ? [] : key === "hideInstalled" ? false : "" };
+  const matchesGame = gameMatcher(base, favorites, installed);
+  const matchesOption = releaseMatcher(base, torbox);
+  const counts = new Map(values.map((value) => [value, 0]));
+  const seen = new Set<string>();
+  const count = (value: string) => {
+    if (!seen.has(value) && counts.has(value)) {
+      seen.add(value);
+      counts.set(value, counts.get(value)! + 1);
+    }
+  };
+
+  for (const game of games) {
+    if (!matchesGame(game)) continue;
+    seen.clear();
+    let eligible = false;
+    for (const r of game.releases) {
+      if (matchesOption && !matchesOption(r)) continue;
+      eligible = true;
+      if (key === "platform") count(r.homebrew ? "homebrew" : gamePlatform(r));
+      else if (key === "region") count(r.region || "unknown");
+      else if (key === "source") {
+        count(r.sourceId);
+        if (counts.has(TORBOX_SOURCE) && releaseHasTorboxHost(r, torbox)) count(TORBOX_SOURCE);
+      } else if (key === "size") {
+        if (r.sizeBytes > 0) count(sizeBucket(r.sizeBytes));
+      } else if (key === "format") {
+        count(releaseFormat(r));
+        const compression = r.compression && compressionFormats.get(r.compression.toUpperCase());
+        if (compression) count(compression);
+      } else break; // Game-level choices only need one eligible release.
+    }
+    if (!eligible) continue;
+    count("");
+    if (key === "tags") {
+      for (const r of game.releases) for (const tag of r.tags || []) count(tag);
+    } else if (key === "genres") {
+      for (const genre of gameGenres(game.genre)) count(genre);
+    } else if (key === "addonType") {
+      if (game.addonType) count(game.addonType);
+    } else if (key === "hideInstalled") {
+      if (!installed.has(game.id)) count("hide");
+    } else if (key === "minimumScore" || key === "playtimeRange") {
+      for (const value of values) {
+        if (matchesInsights(game.insights, key === "minimumScore" ? value : "",
+            key === "playtimeRange" ? value : "", filters.playStyle)) count(value);
+      }
+    }
+  }
+  return counts;
 }
 
-// The games with an option matching every filter, each with its smallest matching option, in
-// catalogue order.
-function matchGames(
-  games: Game[],
-  filters: BrowseFilters,
-  favorites: ReadonlySet<string>,
-  installed: ReadonlySet<string>,
-  torbox: ReadonlySet<string>,
-) {
-  const query = filters.query.trim().toLowerCase();
-  return games.flatMap((game) => {
-    if (
-      query &&
-      !`${game.title} ${game.baseGameTitle || ""} ${game.releases.map((r) => r.titleId).join(" ")}`
-        .toLowerCase()
-        .includes(query)
-    )
-      return [];
-    if (!matchesInsights(game.insights, filters.minimumScore, filters.playtimeRange, filters.playStyle)) return [];
-    if (filters.collection === "favorites" && !favorites.has(game.id))
-      return [];
-    if (filters.hideInstalled && installed.has(game.id)) return [];
-    if (filters.tags.length && !game.releases.some((r) => r.tags?.some((tag) => filters.tags.includes(tag)))) return [];
-    if (filters.genres?.length && !gameGenres(game.genre).some((genre) => filters.genres.includes(genre))) return [];
-    if (filters.addonType && game.addonType !== filters.addonType) return [];
-    const releases = game.releases.filter((r) => releaseMatches(r, filters, torbox));
-    return releases.length
-      ? [{ game, size: Math.min(...releases.map((r) => r.sizeBytes)) }]
-      : [];
-  });
+function sizeBucket(bytes: number) {
+  return bytes < 10e9 ? "small" : bytes < 50e9 ? "medium" : bytes < 100e9 ? "large" : "huge";
 }
+
+// groupGames replaces game objects on catalogue refresh. Keep at most one
+// search string per live game, built only once the catalogue is searched.
+const searchText = new WeakMap<Game, string>();
+function searchableText(game: Game) {
+  let text = searchText.get(game);
+  if (text === undefined) {
+    const titles = new Set(game.releases.map((r) => r.title));
+    text = `${game.title} ${game.baseGameTitle || ""} ${game.releases.map((r) => r.titleId).join(" ")} ${[...titles].join(" ")}`.toLowerCase();
+    searchText.set(game, text);
+  }
+  return text;
+}
+
+export function searchGames(games: Game[], text: string): Game[] {
+  const query = text.trim().toLowerCase();
+  return query ? games.filter((game) => searchableText(game).includes(query)) : games;
+}
+
+function gameMatcher(filters: BrowseFilters, favorites: ReadonlySet<string>, installed: ReadonlySet<string>) {
+  const query = filters.query.trim().toLowerCase();
+  return (game: Game) => {
+    if (query && !searchableText(game).includes(query)) return false;
+    if (filters.collection === "favorites" && !favorites.has(game.id)) return false;
+    if (filters.hideInstalled && installed.has(game.id)) return false;
+    if (filters.addonType && game.addonType !== filters.addonType) return false;
+    if ((filters.minimumScore || filters.playtimeRange) &&
+        !matchesInsights(game.insights, filters.minimumScore, filters.playtimeRange, filters.playStyle)) return false;
+    if (filters.tags.length && !game.releases.some((r) => r.tags?.some((tag) => filters.tags.includes(tag)))) return false;
+    return !filters.genres?.length || gameGenres(game.genre).some((genre) => filters.genres.includes(genre));
+  };
+}
+
+function releaseMatcher(filters: BrowseFilters, torbox: ReadonlySet<string>) {
+  const formats = downloadFormats(filters.format);
+  if (!filters.platform && !filters.source.length && !formats.length && !filters.region && !filters.size)
+    return undefined;
+  return (release: Release) => releaseMatches(release, filters, torbox, formats);
+}
+
 export function browseGames(
   games: Game[],
   filters: BrowseFilters,
   favorites: ReadonlySet<string>,
   installed: ReadonlySet<string> = new Set(),
-  torbox: ReadonlySet<string> = new Set(),
+  torbox: ReadonlySet<string> = noHosts,
 ): Game[] {
-  const matches = matchGames(games, filters, favorites, installed, torbox);
-  matches.sort((a, b) => {
-    const title = a.game.title.localeCompare(b.game.title);
+  const matchesGame = gameMatcher(filters, favorites, installed);
+  const matchesOption = releaseMatcher(filters, torbox);
+  const sizes = filters.sort === "size" || filters.sort === "size-desc" ? new Map<Game, number>() : null;
+  const matches: Game[] = [];
+  for (const game of games) {
+    if (!game.releases.length || !matchesGame(game)) continue;
+    if (sizes) {
+      let smallest: number | undefined;
+      for (const r of game.releases) {
+        if (!matchesOption || matchesOption(r))
+          smallest = smallest === undefined ? r.sizeBytes : Math.min(smallest, r.sizeBytes);
+      }
+      if (smallest === undefined) continue;
+      sizes.set(game, smallest);
+    } else if (matchesOption && !game.releases.some(matchesOption)) continue;
+    matches.push(game);
+  }
+
+  const today = filters.sort === "release" ? new Date().toISOString().slice(0, 10) : "";
+  return matches.sort((a, b) => {
+    let order = 0;
     switch (filters.sort) {
-      case "score": case "score-desc": return compareKnown(a.game.insights?.metacritic?.score, b.game.insights?.metacritic?.score, filters.sort === "score-desc") || title;
-      case "time": case "time-desc": return compareKnown(playtime(a.game.insights,filters.playStyle),playtime(b.game.insights,filters.playStyle),filters.sort === "time-desc") || title;
-      case "added":
-        return (b.game.addedAt || "").localeCompare(a.game.addedAt || "") || title;
-      case "title-desc":
-        return -title;
-      case "release":
-        return (
-          (b.game.releaseDate || "").localeCompare(a.game.releaseDate || "") ||
-          title
-        );
-      case "size":
-        return a.size - b.size || title;
-      case "size-desc":
-        return b.size - a.size || title;
-      default:
-        return title;
+      case "score": case "score-desc":
+        order = compareKnown(a.insights?.metacritic?.score, b.insights?.metacritic?.score, filters.sort === "score-desc");
+        break;
+      case "time": case "time-desc":
+        order = compareKnown(playtime(a.insights, filters.playStyle), playtime(b.insights, filters.playStyle), filters.sort === "time-desc");
+        break;
+      case "added": order = (b.addedAt || "").localeCompare(a.addedAt || ""); break;
+      case "release": {
+        const left = a.releaseDate || "", right = b.releaseDate || "";
+        if (!left || !right) order = Number(Boolean(right)) - Number(Boolean(left));
+        else if (left > today && right > today) order = left.localeCompare(right);
+        else if (left > today || right > today) order = left > today ? 1 : -1;
+        else order = right.localeCompare(left);
+        break;
+      }
+      case "size": order = sizes!.get(a)! - sizes!.get(b)!; break;
+      case "size-desc": order = sizes!.get(b)! - sizes!.get(a)!; break;
+      case "title-desc": return b.title.localeCompare(a.title);
     }
+    return order || a.title.localeCompare(b.title);
   });
-  return matches.map((x) => x.game);
 }

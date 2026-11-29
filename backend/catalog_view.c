@@ -185,6 +185,23 @@ cJSON *catalog_remote_choice_locked(const Release *r, const Release *const *grou
     return entry;
 }
 
+static bool add_game_artwork(cJSON *entry, const cJSON *game, const Release *r) {
+    const char *fields[] = {"cover", "hero", "coverFallback", "heroFallback", "thumbnail"};
+    for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+        if (*json_text(entry, fields[i])) continue;
+        const char *url = padrino_artwork(entry, game, fields[i]);
+        char route[128];
+        if (!*url && (!strcmp(fields[i], "cover") || !strcmp(fields[i], "thumbnail")) && *remote_patch_artwork_term(r)) {
+            snprintf(route, sizeof route, "/api/v1/art/%s/%s", r->game_id, fields[i]);
+            url = route;
+        }
+        if (!*url) continue;
+        cJSON_DeleteItemFromObjectCaseSensitive(entry, fields[i]);
+        if (!cJSON_AddStringToObject(entry, fields[i], url)) return false;
+    }
+    return true;
+}
+
 static bool append_remote_locked(cJSON *out) {
     if (!orbit.remote_release_count) return true;
     size_t count = (size_t)cJSON_GetArraySize(orbit.catalog), i = 0;
@@ -226,9 +243,10 @@ static bool append_remote_locked(cJSON *out) {
         cJSON *entry = catalog_remote_choice_locked(r, mirrors + begin, end - begin);
         if (!entry) { ok = false; break; }
         const cJSON *match = match_title(titles, count, r->title_id);
+        const cJSON *game = padrino_game(r->title_id);
         if (match) {
             const char *const keys[] = {"gameId", "title", "genre", "tagline", "description", "cover", "hero",
-                "coverFallback", "heroFallback", "artworkLayout", "publisher", "releaseDate", "addedAt",
+                "coverFallback", "heroFallback", "thumbnail", "artworkLayout", "publisher", "releaseDate", "addedAt",
                 "newOnOrbitRank", "insights", "tags"};
             for (size_t k = 0; k < sizeof keys / sizeof *keys; k++) {
                 const cJSON *value = cJSON_GetObjectItemCaseSensitive(match, keys[k]);
@@ -241,21 +259,21 @@ static bool append_remote_locked(cJSON *out) {
                     break;
                 }
             }
-        } else if (!strcmp(r->remote_catalog_id, PADRINO_SOURCE)) {
-            const cJSON *game = padrino_game(r->title_id);
+        } else if (game) {
             ok = cJSON_AddStringToObject(entry, "cover", json_text(game, "cover")) &&
                  cJSON_AddStringToObject(entry, "hero", json_text(game, "hero")) &&
+                 cJSON_AddStringToObject(entry, "description", json_text(game, "description")) &&
                  cJSON_AddStringToObject(entry, "genre", json_text(game, "genre")) &&
                  cJSON_AddStringToObject(entry, "publisher", json_text(game, "publisher")) &&
-                 cJSON_AddStringToObject(entry, "releaseDate", json_text(game, "releaseDate")) &&
-                 cJSON_AddStringToObject(entry, "artworkLayout", "ambient");
+                 cJSON_AddStringToObject(entry, "artworkLayout", *json_text(game, "hero") ? "wide" : "ambient");
         } else {
             ok = cJSON_AddBoolToObject(entry, "homebrew", true) &&
                  cJSON_AddStringToObject(entry, "cover", "") &&
                  cJSON_AddStringToObject(entry, "hero", "") &&
                  cJSON_AddStringToObject(entry, "artworkLayout", "ambient");
         }
-        if (ok) ok = cJSON_AddItemToArray(out, entry);
+        if (ok) ok = catalog_apply_release_day(entry, r->title_id) && add_game_artwork(entry, game, r) &&
+                     cJSON_AddItemToArray(out, entry);
         if (!ok) cJSON_Delete(entry);
     }
     free(titles);
@@ -280,7 +298,9 @@ static cJSON *snapshot_locked(bool addons) {
         slot++;
         if (!source_enabled_locked(r) || !remote_link_listed_locked(r)) continue;
         cJSON *entry = cJSON_Duplicate(x, true);
-        if (!entry) {
+        if (!entry || (!addons && (!catalog_apply_release_day(entry, r->title_id) ||
+                                   !add_game_artwork(entry, padrino_game(r->title_id), r)))) {
+            cJSON_Delete(entry);
             cJSON_Delete(a);
             return NULL;
         }

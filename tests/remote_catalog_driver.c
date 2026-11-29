@@ -17,6 +17,10 @@
 /* The fixture uses the real catalogue, URL policies and queue
  * snapshots. Console firmware, receipts and browser sessions are absent. */
 bool orbit_is_stopping(void) { return orbit.stop; }
+bool library_icon_url(const char *id, char *out, size_t cap) {
+    (void)id; (void)out; (void)cap;
+    return false;
+}
 bool firmware_known(uint32_t raw) { return raw != 0; }
 void firmware_describe(cJSON *row, uint32_t raw) { (void)row; (void)raw; }
 void firmware_describe_download(cJSON *row, const Job *job, uint32_t raw) {
@@ -35,8 +39,8 @@ bool job_can_replace_link(const Job *j) { (void)j; return false; }
 bool debrid_size_allowed(int64_t size) { return size <= 0 || size >= INT64_C(500000000); }
 bool debrid_link_covered_locked(const Release *r) { (void)r; return false; }
 unsigned debrid_cache_revision_locked(const Release *r) { (void)r; return 0; }
-bool debrid_web_metadata(const Release *r, unsigned revision, bool check_account_list, int64_t *size) {
-    (void)r; (void)revision; (void)check_account_list; *size = 0; return false;
+bool debrid_web_metadata(const Release *r, unsigned revision, bool check_account_list, int64_t *size, time_t *retry_at) {
+    (void)r; (void)revision; (void)check_account_list; *size = 0; if (retry_at) *retry_at = 0; return false;
 }
 
 static atomic_llong scheduler_clock;
@@ -71,6 +75,10 @@ int main(int argc, char **argv) {
     assert(!catalog_init());
     assert(!remote_sources_load());
     assert(!state_load());
+    if (getenv("ORBIT_TEST_ART_ORIGIN")) {
+        copy_text(orbit.state_dir, sizeof orbit.state_dir, argv[1]);
+        assert(!art_start());
+    }
 
     CatalogBody *base = view(false), *base_addons = view(true);
     const cJSON *first = cJSON_GetArrayItem(orbit.catalog, 0);
@@ -101,6 +109,21 @@ int main(int argc, char **argv) {
             cJSON_Delete(catalogue);
             catalog_body_release(addons);
             catalog_body_release(body);
+        } else if (!strcmp(op, "catalogue")) {
+            CatalogBody *body = view(false);
+            fwrite(catalog_body_data(body), 1, catalog_body_size(body), stdout);
+            putchar('\n');
+            catalog_body_release(body);
+        } else if (!strcmp(op, "art")) {
+            unsigned char *data = NULL;
+            size_t size = 0;
+            char mime[32];
+            const char *game = json_text(request, "gameId"), *kind = json_text(request, "kind");
+            int code = *game ? art_get(game, kind, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(request, "catalogueOnly")),
+                                       &data, &size, mime, sizeof mime) :
+                art_get_urls(json_text(request, "url"), json_text(request, "fallback"), kind, &data, &size, mime, sizeof mime);
+            free(data);
+            printf("%d\n", code);
         } else if (!strcmp(op, "start")) {
             printf("%d\n", remote_sources_start());
         } else if (!strcmp(op, "advance")) {
@@ -148,7 +171,11 @@ int main(int argc, char **argv) {
             cJSON *snapshot = release_json(&release);
             bool valid = !remote_release_parse(snapshot, &saved);
             cJSON_AddBoolToObject(snapshot, "valid", valid);
-            if (valid) cJSON_AddStringToObject(snapshot, "torboxUrl", provider_torbox_url(&saved));
+            if (valid) {
+                char canonical[sizeof saved.url], host[254];
+                cJSON_AddStringToObject(snapshot, "torboxUrl", provider_torbox_url(&saved, canonical));
+                if (remote_link_host(&saved, host, sizeof host)) cJSON_AddStringToObject(snapshot, "torboxHost", host);
+            }
             print_json(snapshot);
         } else if (!strcmp(op, "pspkg-candidate")) {
             Release release = {0};
@@ -196,9 +223,14 @@ int main(int argc, char **argv) {
                 }
                 print_json(snapshot);
             }
-        } else if (!strcmp(op, "save-job")) {
+        } else if (!strcmp(op, "resave-state")) {
             pthread_mutex_lock(&orbit.mutex);
-            const Release *release = release_find(json_text(request, "id"));
+            printf("%d\n", state_save_locked());
+            pthread_mutex_unlock(&orbit.mutex);
+        } else if (!strcmp(op, "save-job") || !strcmp(op, "save-replacement")) {
+            pthread_mutex_lock(&orbit.mutex);
+            bool replacement = !strcmp(op, "save-replacement");
+            const Release *release = replacement ? &orbit.releases[1] : release_find(json_text(request, "id"));
             assert(release);
             Job *j = &orbit.jobs[orbit.job_count++];
             j->release = *release;
@@ -207,8 +239,19 @@ int main(int argc, char **argv) {
             copy_text(j->status, sizeof j->status, "paused");
             copy_text(j->delivery, sizeof j->delivery, "direct");
             copy_text(j->filename, sizeof j->filename, release->filename);
-            j->inspected_size = 41;
-            copy_text(j->inspected_format, sizeof j->inspected_format, "Game folder");
+            if (replacement) {
+                j->auto_install = true;
+                copy_text(j->replacement.phase, sizeof j->replacement.phase, "removal");
+                copy_text(j->replacement.path, sizeof j->replacement.path, "/fixture/game");
+                copy_text(j->replacement.parent, sizeof j->replacement.parent, "/fixture");
+                copy_text(j->replacement.parent_identity, sizeof j->replacement.parent_identity, "1:2");
+                copy_text(j->replacement.from, sizeof j->replacement.from, "1.10");
+                copy_text(j->replacement.target, sizeof j->replacement.target, "1.9");
+                copy_text(j->replacement.edition, sizeof j->replacement.edition, "Standard");
+            } else {
+                j->inspected_size = 41;
+                copy_text(j->inspected_format, sizeof j->inspected_format, "Game folder");
+            }
             printf("%d\n", state_save_locked());
             pthread_mutex_unlock(&orbit.mutex);
         } else {
@@ -247,6 +290,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     orbit.stop = true;
+    if (getenv("ORBIT_TEST_ART_ORIGIN")) art_stop();
     remote_sources_stop();
     catalog_body_release(base);
     catalog_body_release(base_addons);

@@ -35,7 +35,7 @@ static struct {
     Choice items[SPACE_MAX_ITEMS];
 } run = {.state = "idle"};
 
-static bool drive(const char *id, Storage *out) {
+bool space_find_drive(const char *id, Storage *out) {
     Storage drives[ORBIT_MAX_STORAGE];
     size_t count = storage_list(drives);
     for (size_t i = 0; i < count; i++)
@@ -84,7 +84,7 @@ static int64_t partial_size(const Job *job) {
 }
 cJSON *space_list(const char *storage_id, int *code, char *error, size_t cap) {
     Storage d;
-    if (!storage_id || !*storage_id || !drive(storage_id, &d)) {
+    if (!storage_id || !*storage_id || !space_find_drive(storage_id, &d)) {
         *code = 404; copy_text(error, cap, "Reconnect the selected drive first."); return NULL;
     }
     cJSON *o = cJSON_CreateObject();

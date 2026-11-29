@@ -72,8 +72,6 @@ export function UpdateNotice({
     status.latestVersion === dismissed
   )
     return null;
-  const saved =
-    status.savedVersion === status.latestVersion && status.restartRequired;
   return (
     <aside
       className="update-notice"
@@ -82,15 +80,8 @@ export function UpdateNotice({
     >
       <div>
         <strong>
-          {saved
-            ? t("Orbit {version} is ready to start", {
-                version: status.latestVersion,
-              })
-            : t("Orbit {version} is available", {
-                version: status.latestVersion,
-              })}
+          {t("Orbit {version} is available", { version: status.latestVersion })}
         </strong>
-        {saved && <p>{t("Your update is saved. Choose when to restart Orbit.")}</p>}
       </div>
       <div className="update-notice-actions">
         <button onClick={onViewUpdate}>{t("View update")}</button>

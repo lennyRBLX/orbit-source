@@ -1,6 +1,12 @@
 #include "orbit.h"
 #include "packages.h"
+#include "remote_sources.h"
 #include "library_verify.h"
+#include "library_versions.h"
+#include "library_replacement.h"
+#include "space.h"
+#include "files.h"
+#include "viking_session.h"
 #include <ctype.h>
 #include <curl/curl.h>
 #include <dirent.h>
@@ -67,7 +73,7 @@ static time_t monotonic_seconds(void) {
     return t.tv_sec;
 }
 
-typedef struct { char *data; size_t length; } Buffer;
+typedef struct { char *data; size_t length, capacity; } Buffer;
 static bool is_stopping(void) {
     pthread_mutex_lock(&lock);
     bool stop = stopping;
@@ -85,19 +91,24 @@ static size_t receive(void *data, size_t size, size_t count, void *context) {
     if (size && count > LIBRARY_LIMIT / size) return 0;
     size_t n = size * count;
     if (n > LIBRARY_LIMIT - b->length) return 0;
-    char *next = realloc(b->data, b->length + n + 1);
-    if (!next) return 0;
-    b->data = next;
+    size_t needed = b->length + n + 1;
+    if (needed > b->capacity) {
+        size_t capacity = b->capacity ? b->capacity * 2 : needed;
+        if (capacity < needed) capacity = needed;
+        if (capacity > LIBRARY_LIMIT + 1) capacity = LIBRARY_LIMIT + 1;
+        char *next = realloc(b->data, capacity);
+        if (!next) return 0;
+        b->data = next;
+        b->capacity = capacity;
+    }
     memcpy(b->data + b->length, data, n);
     b->length += n;
     b->data[b->length] = 0;
     return n;
 }
-cJSON *shadowmount_request(int port, const char *route, const char *body, size_t bytes,
-                           char *error, size_t cap) {
+cJSON *shadowmount_request_with_handle(CURL *c, int port, const char *route, const char *body,
+                                      size_t bytes, char *error, size_t cap) {
     if (!port || is_stopping()) return NULL;
-    CURL *c = curl_easy_init();
-    if (!c) return NULL;
     char url[192];
     snprintf(url, sizeof url, "http://127.0.0.1:%d/api/v1/%s", port, route);
     struct curl_slist *headers = curl_slist_append(NULL, bytes ? "Content-Type: application/octet-stream" : "Content-Type: application/json");
@@ -142,8 +153,16 @@ cJSON *shadowmount_request(int port, const char *route, const char *body, size_t
         }
         else copy_text(error, cap, "ShadowMount returned invalid inventory JSON.");
     }
+    curl_easy_reset(c); /* Drop request-local pointers, keep reusable connections. */
     free(buffer.data);
     curl_slist_free_all(headers);
+    return result;
+}
+cJSON *shadowmount_request(int port, const char *route, const char *body, size_t bytes,
+                           char *error, size_t cap) {
+    CURL *c = curl_easy_init();
+    if (!c) return NULL;
+    cJSON *result = shadowmount_request_with_handle(c, port, route, body, bytes, error, cap);
     curl_easy_cleanup(c);
     return result;
 }
@@ -263,21 +282,65 @@ static void location(const char *path, char *out, size_t cap) {
     else copy_text(out, cap, "Other location");
 }
 /* Catalogue artwork is optional enrichment, independent of source selection.
- * Never trust/forward ShadowMount's supplied icon URL to a browser. An empty
- * title, when given, takes the catalogue's name. */
+ * An empty title, when given, takes the catalogue's name. */
 static void add_artwork(cJSON *item, const char *id, char *title, size_t cap) {
+    const char *icon = json_text(item, "icon");
     pthread_mutex_lock(&orbit.mutex);
     cJSON *release;
     cJSON_ArrayForEach(release, orbit.catalog)
-        if (!strcmp(json_text(release, "titleId"), id)) {
-            cJSON_AddStringToObject(item, "cover", json_text(release, "cover"));
-            const char *fallback = json_text(release, "coverFallback");
-            if (*fallback) cJSON_AddStringToObject(item, "coverFallback", fallback);
-            if (title && !*title) copy_text(title, cap, json_text(release, "title"));
-            break;
-        }
+        if (!strcmp(json_text(release, "titleId"), id)) break;
+    const cJSON *game = padrino_game(id);
+    const char *cover = padrino_artwork(release, game, "cover");
+    const char *fallback = padrino_artwork(release, game, "coverFallback");
+    if (release && title && !*title) copy_text(title, cap, json_text(release, "title"));
+    if (!*cover) { cover = fallback; fallback = ""; }
+    if (!*cover) cover = *icon ? icon : "/orbit.svg";
+    else if (!*fallback) fallback = icon;
+    cJSON_AddStringToObject(item, "cover", cover);
+    if (*fallback) cJSON_AddStringToObject(item, "coverFallback", fallback);
     pthread_mutex_unlock(&orbit.mutex);
 }
+
+/* Publish an Orbit route for the icon reported for this exact title. The
+ * provider URL (including its revision) identifies the artwork, but is never
+ * a fetch destination supplied to either Orbit or the browser. */
+static void add_library_icon(cJSON *item, const cJSON *game, const char *id) {
+    char expected[64], revision[65], route[128];
+    snprintf(expected, sizeof expected, "/api/v1/games/icon?title_id=%s", id);
+    const char *url = json_text(game, "icon_url");
+    size_t n = strlen(expected);
+    if (strncmp(url, expected, n) || (url[n] && url[n] != '&') || !text_field(game, "icon_url", 512)) return;
+    identity(url, "", "", revision);
+    snprintf(route, sizeof route, "/api/v1/art/%s/icon?v=%.16s", id, revision);
+    cJSON_AddStringToObject(item, "icon", route);
+}
+
+bool library_icon_url(const char *id, char *out, size_t cap) {
+    if (!title_id(id)) return false;
+    char icon[128] = "";
+    pthread_mutex_lock(&lock);
+    const cJSON *game;
+    if (started && !stopping && !strcmp(status, "ready")) {
+        cJSON_ArrayForEach(game, games) {
+            if (!strcmp(json_text(game, "titleId"), id)) {
+                copy_text(icon, sizeof icon, json_text(game, "icon"));
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    const char *revision = strchr(icon, '=');
+    int port = revision ? shadowmount_port() : 0;
+    if (!port) return false;
+    /* The fragment versions Orbit's cache key without changing the provider request. */
+    int n = snprintf(out, cap, "http://127.0.0.1:%d/api/v1/games/icon?title_id=%s&size=cover#%s",
+                     port, id, revision + 1);
+    return n > 0 && (size_t)n < cap;
+}
+
+static void add_build_identity(cJSON *row, const cJSON *raw);
+static bool boot_versions_requested;
+
 static cJSON *normalize(const cJSON *response, char *error, size_t cap) {
     const cJSON *list = cJSON_GetObjectItemCaseSensitive(response, "games");
     const cJSON *count = cJSON_GetObjectItemCaseSensitive(response, "count");
@@ -313,10 +376,15 @@ static cJSON *normalize(const cJSON *response, char *error, size_t cap) {
             field = flags[i];
             if (!cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(g, flags[i]))) goto invalid;
         }
-        field = "duplicate title ID";
         cJSON *prior;
         cJSON_ArrayForEach(prior, out)
-            if (!strcmp(json_text(prior, "titleId"), id)) goto invalid;
+            if (!strcmp(json_text(prior, "titleId"), id) && !strcasecmp(json_text(prior, "path"), path)) break;
+        if (prior) {
+            cJSON_DeleteItemFromObjectCaseSensitive(prior, "version");
+            cJSON_ReplaceItemInObjectCaseSensitive(prior, "managed", cJSON_CreateFalse());
+            cJSON_ReplaceItemInObjectCaseSensitive(prior, "canManageSource", cJSON_CreateFalse());
+            continue;
+        }
         cJSON *item = cJSON_CreateObject();
         cJSON_AddStringToObject(item, "titleId", id);
         cJSON_AddStringToObject(item, "title", *json_text(g, "title_name") ? json_text(g, "title_name") : id);
@@ -343,6 +411,8 @@ static cJSON *normalize(const cJSON *response, char *error, size_t cap) {
         if (cJSON_IsNumber(size) && size->valuedouble > 0 && size->valuedouble <= 9007199254740991.0)
             cJSON_AddNumberToObject(item, "installedSizeBytes", size->valuedouble);
         else cJSON_AddNullToObject(item, "installedSizeBytes");
+        add_build_identity(item, g);
+        add_library_icon(item, g, id);
         add_artwork(item, id, NULL, 0);
         cJSON_AddItemToArray(out, item);
     }
@@ -370,7 +440,7 @@ static uint32_t le32(const unsigned char *p) {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 /* TITLE from a PS4 param.sfo. */
-static bool sfo_title(const unsigned char *d, size_t n, char *out, size_t cap) {
+static bool sfo_string(const unsigned char *d, size_t n, const char *field, char *out, size_t cap) {
     if (n < 20 || memcmp(d, "\0PSF", 4)) return false;
     size_t keys = le32(d + 8), data = le32(d + 12), count = le32(d + 16);
     if (keys > n || data > n || count > (n - 20) / 16) return false;
@@ -378,15 +448,70 @@ static bool sfo_title(const unsigned char *d, size_t n, char *out, size_t cap) {
         const unsigned char *e = d + 20 + i * 16;
         size_t key = keys + le16(e), length = le32(e + 4), at = data + (size_t)le32(e + 12);
         if (le16(e + 2) != 0x0204 || key >= n || !memchr(d + key, 0, n - key) ||
-            strcmp((const char *)d + key, "TITLE") || at > n || length > n - at) continue;
+            strcmp((const char *)d + key, field) || at > n || length > n - at) continue;
         size_t used = strnlen((const char *)d + at, length);
-        if (used >= cap) used = cap - 1;
+        if (used >= cap) return false;
         memcpy(out, d + at, used);
         out[used] = 0;
         return true;
     }
     return false;
 }
+static bool native_app_path(const char *path, const char *id) {
+    char expected[256];
+    for (size_t i = 0; i < sizeof app_roots / sizeof *app_roots; i++) {
+        snprintf(expected, sizeof expected, "%s/%s", app_roots[i], id);
+        size_t n = strlen(expected);
+        if (!strncmp(path, expected, n) && (!path[n] || !strcmp(path + n, "/app.pkg"))) return true;
+    }
+    return false;
+}
+
+static void add_build_identity(cJSON *row, const cJSON *raw) {
+    const char *id = json_text(row, "titleId"), *path = json_text(row, "path");
+    const char *reported = "";
+    const char *keys[] = {"app_version", "app_ver", "content_version", "version"};
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+        const char *value = json_text(raw, keys[i]);
+        if (!*value) continue;
+        if (*value == 'v' || *value == 'V') value++;
+        if (!library_numeric_version(value) || (*reported && pspkg_compare_versions(reported, value))) return;
+        reported = value;
+    }
+    const char *edition = json_text(raw, "edition");
+    cJSON_AddStringToObject(row, "edition", edition);
+    const char *prefix = app_prefix();
+    char folder[4096] = "", manifest[4352], local[32] = "";
+    if (prefix && native_app_path(path, id))
+        snprintf(folder, sizeof folder, "%s/user/appmeta/%s", prefix, id);
+    else if (prefix && *path && !strcmp(json_text(row, "format"), "Folder") && !strstr(path, "/../"))
+        snprintf(folder, sizeof folder, "%s%s/sce_sys", prefix, path);
+    else if (prefix && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "mounted")) &&
+             !strncmp(json_text(row, "runtimePath"), "/mnt/", 5) && !strstr(json_text(row, "runtimePath"), "/../"))
+        snprintf(folder, sizeof folder, "%s%s/sce_sys", prefix, json_text(row, "runtimePath"));
+    bool ps5 = !strcmp(json_text(row, "platform"), "ps5");
+    snprintf(manifest, sizeof manifest, "%s/param.%s", folder, ps5 ? "json" : "sfo");
+    unsigned char *data; size_t length;
+    if (*folder && !read_regular_file(manifest, 1024 * 1024, &data, &length)) {
+        if (ps5) {
+            cJSON *param = cJSON_ParseWithLength((const char *)data, length);
+            const char *v = json_text(param, "contentVersion");
+            if (!strcmp(json_text(param, "titleId"), id) && library_numeric_version(v))
+                copy_text(local, sizeof local, v);
+            cJSON_Delete(param);
+        } else {
+            char actual[16];
+            if (sfo_string(data, length, "TITLE_ID", actual, sizeof actual) && !strcmp(actual, id))
+                sfo_string(data, length, "APP_VER", local, sizeof local);
+        }
+        free(data);
+    }
+    if (*reported && (!library_numeric_version(reported) ||
+        (*local && (!library_numeric_version(local) || pspkg_compare_versions(local, reported))))) return;
+    const char *version = *reported ? reported : local;
+    if (library_numeric_version(version)) cJSON_AddStringToObject(row, "version", version);
+}
+
 /* The default language's titleName from a PS5 param.json. */
 static bool json_title(const unsigned char *d, size_t n, char *out, size_t cap) {
     cJSON *param = cJSON_ParseWithLength((const char *)d, n);
@@ -430,7 +555,7 @@ static void read_param(const char *prefix, const char *root, const char *id,
             snprintf(path, sizeof path, "%s%s/%s", prefix, folders[i], ps5 ? "param.json" : "param.sfo");
             if (read_regular_file(path, 1024 * 1024, &data, &length)) continue;
             *title = 0;
-            bool found = ps5 ? json_title(data, length, title, cap) : sfo_title(data, length, title, cap);
+            bool found = ps5 ? json_title(data, length, title, cap) : sfo_string(data, length, "TITLE", title, cap);
             free(data);
             clean_title(title);
             if (found && *title) {
@@ -454,12 +579,12 @@ static void add_installed_packages(cJSON *rows, const cJSON *caps) {
             if (!title_id(id)) continue;
             bool listed = false;
             const cJSON *row;
-            cJSON_ArrayForEach(row, rows)
-                if (!strcmp(json_text(row, "titleId"), id)) { listed = true; break; }
             char path[4096], file[4096];
             struct stat st;
             snprintf(path, sizeof path, "%s/%s/app.pkg", app_roots[r], id);
             snprintf(file, sizeof file, "%s%s", prefix, path);
+            cJSON_ArrayForEach(row, rows)
+                if (!strcmp(json_text(row, "path"), path)) { listed = true; break; }
             if (listed || stat(file, &st) || !S_ISREG(st.st_mode)) continue;
             const char *platform = !strncmp(id, "CUSA", 4) ? "ps4" : !strncmp(id, "PPSA", 4) ? "ps5" : "unknown";
             char title[1024], key[65], where[64];
@@ -485,6 +610,7 @@ static void add_installed_packages(cJSON *rows, const cJSON *caps) {
             cJSON_AddBoolToObject(item, "onDrive", true);
             cJSON_AddNullToObject(item, "installedSizeBytes");
             cJSON_AddBoolToObject(item, "foundByOrbit", true);
+            add_build_identity(item, NULL);
             add_artwork(item, id, title, sizeof title);
             /* No param file: the catalogue's name, else the title ID, as for ShadowMount's entries. */
             cJSON_ReplaceItemInObjectCaseSensitive(item, "title", cJSON_CreateString(*title ? title : id));
@@ -624,7 +750,12 @@ static void read_job(int port) {
         pthread_mutex_unlock(&lock);
     }
 }
+static bool version_action(const char *action) {
+    return !strcmp(action, "preview-version") || !strcmp(action, "replace-version");
+}
+
 static const char *capability(const char *action) {
+    if (version_action(action)) return "list_games";
     return !strcmp(action, "scan") ? "rescan" : !strcmp(action, "mount") ? "mount_game" :
         !strcmp(action, "unmount") ? "unmount_game" : !strcmp(action, "copy") ? "copy_game_source" :
         !strcmp(action, "move") ? "move_game_source" : !strcmp(action, "cancel") ? "storage_job_cancel" :
@@ -865,6 +996,203 @@ static int delete_game(int port, const cJSON *caps, const cJSON *g, bool *icon_l
     follow_scan();
     return 0;
 }
+static bool same_tree(const char *a, const char *b) {
+    size_t n = strlen(a);
+    return n && !strncasecmp(a, b, n) && (!b[n] || b[n] == '/');
+}
+
+static bool physical_identity(const char *path, char out[160]) {
+    struct stat st;
+    if (lstat(path, &st) || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) return false;
+    snprintf(out, 160, "%llu:%llu:%lld:%lld:%ld", (unsigned long long)st.st_dev,
+             (unsigned long long)st.st_ino, (long long)st.st_size, (long long)st.st_ctim.tv_sec,
+             st.st_ctim.tv_nsec);
+    return true;
+}
+
+/* Only the confirmed request enters the removal branch. Recovery observes the
+ * pinned parent and the queue receipt and never sends another delete. */
+static const cJSON *replacement_source(const cJSON *caps, const cJSON *rows, const cJSON *input,
+                                       struct LibraryReplacement *plan, struct stat *original,
+                                       char fingerprint[160], char *message_out, size_t cap) {
+    const char *key = json_text(input, "sourceKey");
+    const cJSON *row;
+    cJSON_ArrayForEach(row, rows) if (!strcmp(json_text(row, "sourceKey"), key)) break;
+    if (!row || strcmp(json_text(row, "titleId"), json_text(input, "titleId")) ||
+        !strcmp(json_text(row, "titleId"), "PPSA99177") ||
+        !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "onDrive")) ||
+        strcmp(json_text(row, "version"), json_text(input, "from"))) {
+        copy_text(message_out, cap, "This game's source changed. Select it again."); return NULL;
+    }
+    const char *path = json_text(row, "path");
+    if (!safe_path(path) || strlen(path) >= sizeof plan->path || strlen(json_text(row, "edition")) >= sizeof plan->edition)
+        return NULL;
+    plan->native = native_app_path(path, json_text(row, "titleId")) && !strcmp(json_text(row, "format"), "PKG");
+    if (!plan->native && (same_tree(path, orbit.state_dir) || same_tree(orbit.state_dir, path))) return NULL;
+    if (!plan->native && (!has(caps, "delete_game_source") || !has(caps, "storage_job_status") ||
+        !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "canManageSource")) ||
+        !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "managed")) || !files_game_source_allowed(path) ||
+        library_source_identity(path, original))) {
+        copy_text(message_out, cap, "This source is missing or does not support that action."); return NULL;
+    }
+    if (library_source_shared(row, rows, plan->native, plan->native ? NULL : original)) {
+        copy_text(message_out, cap, "Another Library game uses this source."); return NULL;
+    }
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "mounted"))) {
+        copy_text(message_out, cap, "Unmount this game before replacing its source."); return NULL;
+    }
+    copy_text(plan->path, sizeof plan->path, path);
+    copy_text(plan->phase, sizeof plan->phase, "removal");
+    copy_text(plan->from, sizeof plan->from, json_text(row, "version"));
+    copy_text(plan->edition, sizeof plan->edition, json_text(row, "edition"));
+    if (!library_pin_parent(plan) || !physical_identity(path, fingerprint)) return NULL;
+
+    return row;
+}
+
+static int replace_version(int port, const cJSON *caps, const cJSON *rows, const cJSON *input,
+                           char *message_out, size_t cap) {
+    const bool preview = !strcmp(json_text(input, "action"), "preview-version");
+    const char *key = json_text(input, "sourceKey"), *rid = json_text(input, "releaseId");
+    struct LibraryReplacement plan = {0};
+    struct stat original;
+    char fingerprint[160];
+    const cJSON *row = replacement_source(caps, rows, input, &plan, &original, fingerprint, message_out, cap), *g;
+    if (!row) return -1;
+    const char *path = plan.path;
+
+    pthread_mutex_lock(&orbit.mutex);
+    const Release *live = release_find(rid);
+    if (!live) {
+        size_t count;
+        remote_library_options_locked(json_text(row, "titleId"), &count);
+        live = release_find(rid);
+    }
+    Release public_build;
+    if (!live && library_pspkg_find_locked(row, rid, &public_build)) live = &public_build;
+    bool match = live && source_enabled_locked(live) && !remote_link_missing_locked(live) &&
+        library_catalog_version_locked(row, live, false, plan.target) &&
+        !strcmp(plan.target, json_text(input, "target"));
+    Release file = {0};
+    if (match) file = *live;
+    pthread_mutex_unlock(&orbit.mutex);
+    if (!match) { copy_text(message_out, cap, "Choose a complete build for this game's edition."); return -1; }
+    const bool pkg = !strcmp(file.format, "PKG") || !strcmp(file.format, "FPKG");
+    if (pkg ? !has(caps, "pkg_install") : !has(caps, "rescan")) {
+        copy_text(message_out, cap, "This action is unavailable in the running ShadowMount version."); return -1;
+    }
+    if (pkg) cJSON_ArrayForEach(g, rows)
+        if (row != g && !strcmp(json_text(g, "titleId"), file.title_id)) {
+            copy_text(message_out, cap, "Multiple copies use this title ID."); return -1;
+        }
+    char original_format[sizeof file.format];
+    copy_text(original_format, sizeof original_format, file.format);
+    if (!strcmp(file.source, "vikingfile") && !provider_supported(&file)) {
+        bool missing = false;
+        if (!viking_resolve_download(&file, false, &orbit.stop, &missing)) {
+            copy_text(message_out, cap, missing ? REMOTE_DOWNLOAD_REMOVED : "The provider did not return the expected file. Nothing was added to Downloads.");
+            return -1;
+        }
+    }
+    if (remote_page_pending(&file)) {
+        Release locator = {0};
+        if (remote_download_resolve(&file, &locator, &orbit.stop, message_out, cap)) return -1;
+    } else {
+        Release probe = file;
+        if (remote_download_verify(&probe, file.url, &orbit.stop, message_out, cap)) return -1;
+        if (!file.size) file.size = probe.size;
+    }
+    char verified[32];
+    Release identified = file;
+    identified.remote_filename_synthetic = false;
+    copy_text(identified.remote_filename, sizeof identified.remote_filename, file.filename);
+    if (!file.filename[0] || !library_build_version(row, &identified, verified) ||
+        strcmp(original_format, file.format) || pspkg_compare_versions(verified, plan.target)) {
+        copy_text(message_out, cap, "The mirror did not return the selected file."); return -1;
+    }
+    Storage selected_drive;
+    Storage *drive = &selected_drive;
+    const char *destination = json_text(input, "storageId");
+    if (!space_find_drive(destination, drive)) { copy_text(message_out, cap, "Selected storage is not connected or writable."); return -1; }
+
+    if (!preview && strcmp(fingerprint, json_text(input, "identity"))) {
+        copy_text(message_out, cap, "This game's source changed. Select it again."); return -1;
+    }
+    if (packages_path_busy(path)) { copy_text(message_out, cap, "Wait for package installation to finish before deleting this game."); return -1; }
+    if (!plan.native) {
+        cJSON *status_response = read_api(port, "games/storage/status", "{}", message_out, cap);
+        cJSON *job = normalize_job(status_response);
+        bool idle = job && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(job, "active"));
+        cJSON_Delete(job); cJSON_Delete(status_response);
+        if (!idle) { copy_text(message_out, cap, "Cannot confirm the current storage job. Try again in a moment."); return -1; }
+    }
+    /* A provider handoff can outlast a mount, drive swap or inventory scan. */
+    if (!preview) {
+        cJSON *response = read_api(port, "games", "{\"include_size\":false}", message_out, cap);
+        cJSON *fresh = response ? normalize(response, message_out, cap) : NULL;
+        cJSON_Delete(response);
+        if (!fresh) return -1;
+        add_installed_packages(fresh, caps);
+        struct LibraryReplacement current = {0};
+        struct stat observed;
+        char current_identity[160];
+        const cJSON *selected = replacement_source(caps, fresh, input, &current, &observed, current_identity, message_out, cap);
+        bool unchanged = selected && !strcmp(current_identity, fingerprint) && !strcmp(plan.edition, current.edition) &&
+                         !strcmp(plan.parent_identity, current.parent_identity);
+        if (pkg) cJSON_ArrayForEach(g, fresh)
+            if (selected != g && !strcmp(json_text(g, "titleId"), file.title_id)) unchanged = false;
+        cJSON_Delete(fresh);
+        if (!unchanged) { copy_text(message_out, cap, "This game's source changed. Select it again."); return -1; }
+    }
+    if (space_busy() || storage_taken()) { copy_text(message_out, cap, "Another file operation is running. Wait for it to finish, or cancel it."); return -1; }
+    pthread_mutex_lock(&orbit.mutex);
+    Job *queued = NULL;
+    uint64_t required = (uint64_t)file.size + (uint64_t)file.extracted_size;
+    bool space = job_space_fits_locked(drive, required);
+    if (space && pkg) {
+        Storage internal;
+        const char *install_drive = orbit.desktop ? "desktop" : "internal";
+        uint64_t install = file.extracted_size > 0 ? (uint64_t)file.extracted_size : (uint64_t)file.size;
+        space = space_find_drive(install_drive, &internal) &&
+                job_space_fits_locked(&internal, (internal.device == drive->device ? required : 0) + install);
+    }
+    bool unused = !storage_path_downloading_locked(path);
+    int code = space && unused ? job_create_replacement_locked(&file, drive, &plan, preview, message_out, cap, &queued) : 409;
+    if (!space) copy_text(message_out, cap, "Not enough space after unfinished downloads. Free space or cancel a queued download.");
+    if (!unused) copy_text(message_out, cap, "A download or transfer is using this.");
+    if (code == 201 && !plan.native) copy_text(orbit.holds[HOLD_LIBRARY].source, sizeof orbit.holds[HOLD_LIBRARY].source, path);
+    pthread_mutex_unlock(&orbit.mutex);
+    if (code != (preview ? 200 : 201)) { set_gate(false); return -1; }
+    if (preview) {
+        pthread_mutex_lock(&lock);
+        cJSON_AddStringToObject(action_result, "identity", fingerprint);
+        cJSON_AddStringToObject(action_result, "releaseId", rid);
+        cJSON_AddStringToObject(action_result, "sourceKey", key);
+        cJSON_AddStringToObject(action_result, "storageId", destination);
+        cJSON_AddStringToObject(action_result, "from", plan.from);
+        cJSON_AddStringToObject(action_result, "target", plan.target);
+        pthread_mutex_unlock(&lock);
+        copy_text(message_out, cap, "Ready to replace the selected copy.");
+        set_gate(false); return 0;
+    }
+    if (plan.native) {
+        copy_text(message_out, cap, "Delete the selected game from the PS5 home screen, then return to Library.");
+        set_gate(false); return 0;
+    }
+    if (!library_source_unchanged(path, &original)) {
+        copy_text(message_out, cap, "This game's source changed. Select it again."); set_gate(false); return -1;
+    }
+    int rc = library_remove_copy(path, &original, message_out, cap);
+    if (!rc) {
+        if (has(caps, "remove_manual_source")) (void)manual_path(port, "manual/remove", path, NULL, 0);
+        cJSON_Delete(read_api(port, "scan", "{\"reset_attempts\":false}", NULL, 0));
+        follow_scan();
+        copy_text(message_out, cap, "Checking removal before starting the replacement.");
+    }
+    set_gate(false);
+    return rc;
+}
+
 static void execute_command(cJSON *input) {
     const char *action = json_text(input, "action"), *id = json_text(input, "titleId");
     bool transfer = !strcmp(action, "copy") || !strcmp(action, "move"), gate = false;
@@ -879,11 +1207,22 @@ static void execute_command(cJSON *input) {
         !has(cJSON_GetObjectItemCaseSensitive(v, "capabilities"), capability(action))) {
         copy_text(error, sizeof error, "This action is unavailable in the running ShadowMount version."); goto done;
     }
+    if (version_action(action)) {
+        const cJSON *caps = cJSON_GetObjectItemCaseSensitive(v, "capabilities");
+        response = read_api(port, "games", "{\"include_size\":false}", error, sizeof error);
+        rows = response ? normalize(response, error, sizeof error) : NULL;
+        if (!rows) goto done;
+        add_installed_packages(rows, caps);
+        if (replace_version(port, caps, rows, input, error, sizeof error)) goto done;
+        copy_text(ok, sizeof ok, error);
+        goto succeeded;
+    }
     if (!strcmp(action, "measure")) {
         response = read_api(port, "games", "{\"include_size\":true}", error, sizeof error);
         rows = response ? normalize(response, error, sizeof error) : NULL;
         if (!rows) goto done;
         add_installed_packages(rows, cJSON_GetObjectItemCaseSensitive(v, "capabilities"));
+        library_version_choices(rows, false);
         pthread_mutex_lock(&lock);
         cJSON_Delete(games); games = rows; rows = NULL;
         updated = checked = time(NULL); refreshed = monotonic_seconds();
@@ -921,7 +1260,10 @@ static void execute_command(cJSON *input) {
         if (!rows) goto done;
         cJSON *g = NULL, *candidate;
         cJSON_ArrayForEach(candidate, rows)
-            if (!strcmp(json_text(candidate, "titleId"), id)) { g = candidate; break; }
+            if (!strcmp(json_text(candidate, "titleId"), id)) {
+                if (g) { copy_text(error, sizeof error, "Multiple copies use this title ID."); goto done; }
+                g = candidate;
+            }
         if (!g || strcmp(json_text(g, "sourceKey"), json_text(input, "sourceKey"))) {
             copy_text(error, sizeof error, "This game's source changed. Select it again."); goto done;
         }
@@ -1101,6 +1443,7 @@ static bool unmeasured_locked(void) {
  * Locked; the worker asks once per wake. */
 static char auto_due_locked(time_t now) {
     if (!started || stopping) return 0;
+    if (now >= attempted + 30) { pending = true; return 'i'; }
     if (now >= package_check_after) return 'p';
     bool ready = !strcmp(status, "ready");
     if (auto_scan_wanted && now >= auto_scan_after && ready && has(capabilities, "rescan") && idle_locked()) return 's';
@@ -1148,7 +1491,10 @@ static void auto_measure(void) {
     cJSON *v = port ? read_api(port, "version", "{}", NULL, 0) : NULL;
     cJSON *response = success(v) ? read_api(port, "games", "{\"include_size\":true}", error, sizeof error) : NULL;
     cJSON *rows = response ? normalize(response, error, sizeof error) : NULL;
-    if (rows) add_installed_packages(rows, cJSON_GetObjectItemCaseSensitive(v, "capabilities"));
+    if (rows) {
+        add_installed_packages(rows, cJSON_GetObjectItemCaseSensitive(v, "capabilities"));
+        library_version_choices(rows, false);
+    }
     cJSON_Delete(response);
     cJSON_Delete(v);
     pthread_mutex_lock(&lock);
@@ -1262,6 +1608,7 @@ static void *run(void *unused) {
             continue;
         }
         pending = false;
+        attempted = now;
         busy = true;
         package_check_after = now + 15;
         pthread_mutex_unlock(&lock);
@@ -1281,7 +1628,12 @@ static void *run(void *unused) {
                 copy_text(next_version, sizeof next_version, json_text(v, "shadowmount_version"));
                 cJSON *response = read_api(port, "games", "{\"include_size\":false}", detail, sizeof detail);
                 next = response ? normalize(response, detail, sizeof detail) : NULL;
-                if (next) add_installed_packages(next, next_capabilities);
+                if (next) {
+                    add_installed_packages(next, next_capabilities);
+                    library_reconcile_replacement(next);
+                    library_version_choices(next, !boot_versions_requested);
+                    boot_versions_requested = true;
+                }
                 cJSON_Delete(response);
                 next_status = next ? "ready" : "error";
                 error = next ? "" : *detail ? detail : "ShadowMount did not return a complete, supported inventory. Try again in a moment.";
@@ -1325,6 +1677,8 @@ int library_start(void) {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, ORBIT_THREAD_STACK);
     pthread_mutex_lock(&lock);
+    boot_versions_requested = false;
+    stopping = false;
     pending = true;
     int rc = pthread_create(&worker, &attr, run, NULL);
     started = !rc;
@@ -1338,6 +1692,7 @@ void library_stop(void) {
     pthread_cond_signal(&changed);
     pthread_mutex_unlock(&lock);
     if (started) pthread_join(worker, NULL);
+    library_version_cache_clear();
     /* A status request admitted just before shutdown can still be finishing. */
     pthread_mutex_lock(&lock);
     started = false;
@@ -1429,6 +1784,8 @@ cJSON *library_snapshot(bool refresh) {
     cJSON_AddBoolToObject(out, "scanning", auto_scanning || (follow_until && now < follow_until));
     cJSON_AddBoolToObject(out, "measuring", auto_measuring);
     pthread_mutex_unlock(&lock);
+    cJSON *replacement = library_replacement_snapshot();
+    if (replacement) cJSON_AddItemToObject(out, "replacement", replacement);
     return out;
 }
 
@@ -1492,6 +1849,13 @@ cJSON *library_storage_snapshot(bool refresh) {
 }
 int library_action(const cJSON *input, char *error, size_t cap) {
     const char *action = json_text(input, "action"), *id = json_text(input, "titleId");
+    if (!strcmp(action, "cancel-replacement")) {
+        pthread_mutex_lock(&lock);
+        bool idle = idle_locked();
+        pthread_mutex_unlock(&lock);
+        if (!idle) { copy_text(error, cap, "Another Library operation is in progress. Wait for it to finish."); return 409; }
+        return library_cancel_replacement(json_text(input, "jobId"), error, cap);
+    }
     if (!strcmp(action, "dismiss"))
         return dismiss(input, error, cap);
     const char *request = json_text(input, "requestId");
@@ -1503,7 +1867,7 @@ int library_action(const cJSON *input, char *error, size_t cap) {
         (!strcmp(action, "cancel") && (!number(input, "jobId") || json_int(input, "jobId") <= 0))) {
         copy_text(error, cap, "Expected a supported action and its current Library identifiers."); return 400;
     }
-    if ((!strcmp(action, "scan") || !strcmp(action, "move") || !strcmp(action, "unmount") || !strcmp(action, "delete")) &&
+    if ((!strcmp(action, "scan") || !strcmp(action, "move") || !strcmp(action, "unmount") || !strcmp(action, "delete") || !strcmp(action, "replace-version")) &&
         !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(input, "confirmed"))) {
         copy_text(error, cap, "Confirm this action first."); return 400;
     }
@@ -1522,6 +1886,16 @@ int library_action(const cJSON *input, char *error, size_t cap) {
         code = 409; copy_text(error, cap, "Another Library operation is in progress. Wait for it to finish.");
     } else if (strcmp(status, "ready") || !has(capabilities, capability(action))) {
         code = 409; copy_text(error, cap, "This action needs a compatible ShadowMount version.");
+    } else if (!strcmp(action, "replace-version") &&
+               (strcmp(json_text(action_result, "action"), "preview-version") || strcmp(json_text(action_result, "state"), "complete") ||
+                strcmp(json_text(input, "previewId"), json_text(action_result, "id")) ||
+                strcmp(json_text(input, "from"), json_text(action_result, "from")) ||
+                strcmp(json_text(input, "target"), json_text(action_result, "target")) ||
+                strcmp(json_text(input, "identity"), json_text(action_result, "identity")) ||
+                strcmp(json_text(input, "sourceKey"), json_text(action_result, "sourceKey")) ||
+                strcmp(json_text(input, "storageId"), json_text(action_result, "storageId")) ||
+                strcmp(json_text(input, "releaseId"), json_text(action_result, "releaseId")))) {
+        code = 409; copy_text(error, cap, "This check is no longer available. Check the game again.");
     } else {
         command = cJSON_Duplicate(input, true);
         cJSON_Delete(last_request); last_request = cJSON_Duplicate(input, true);

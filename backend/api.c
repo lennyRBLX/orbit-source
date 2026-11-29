@@ -996,7 +996,9 @@ static enum MHD_Result route(struct MHD_Connection *c, const char *url, const ch
                 MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "src"),
                 MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "fallback"),
                 MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "kind"),
-                &data, &size, mime, sizeof mime) : art_get(game, kind, &data, &size, mime, sizeof mime);
+                &data, &size, mime, sizeof mime) : art_get(game, kind,
+                    MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "catalogueOnly") != NULL,
+                    &data, &size, mime, sizeof mime);
             if (code == 200)
                 return respond_owned(c, 200, data, size, mime);
             if (code == 202) {
@@ -1116,7 +1118,13 @@ static enum MHD_Result route(struct MHD_Connection *c, const char *url, const ch
             cJSON_Delete(input);
             return json_response(c, 200, library_storage_snapshot(post));
         }
-        if (post && !strcmp(url, "/api/v1/library/actions")) {
+        if (post && (!strcmp(url, "/api/v1/library/actions") || !strcmp(url, "/api/v1/library/versions"))) {
+            const char *action = json_text(input, "action");
+            bool version = !strcmp(action, "preview-version") || !strcmp(action, "replace-version") ||
+                           !strcmp(action, "cancel-replacement");
+            if (version != !strcmp(url, "/api/v1/library/versions")) {
+                cJSON_Delete(input); return error(c, 400, "Expected a supported action and its current Library identifiers.");
+            }
             char e[256] = {0};
             int code = library_action(input, e, sizeof e);
             cJSON_Delete(input);

@@ -37,7 +37,7 @@ const commandGlyph: Record<JobCommand, GlyphName> = {
 
 export function CrossbarDownloads({
   groups,
-  queued,
+  queuePositions,
   view,
   setView,
   targetId,
@@ -57,7 +57,7 @@ export function CrossbarDownloads({
   dialogs,
 }: {
   groups: Record<DownloadView, Job[]>;
-  queued: Job[];
+  queuePositions: ReadonlyMap<string, number>;
   view: DownloadView;
   setView: (view: DownloadView) => void;
   targetId: string | null;
@@ -103,7 +103,7 @@ export function CrossbarDownloads({
     const title = game?.title || job.title || job.filename;
     const { extracting, done, total, percent } = progressOf(job);
     const seconds = Math.max(0, Math.ceil(job.retryAt - Date.now() / 1000));
-    const actions = jobActions(job, { busy: !!busy, drives, queued, power });
+    const actions = jobActions(job, { busy: !!busy, drives, queuePositions, power });
     const status = job.removingFiles ? t("Deleting downloaded files…") : job.removalError ? t(job.removalError) : t(statusLabels[job.status] || job.status);
     const verified = job.verification === "sha256" ? t("SHA-256 verified") : t("Size verified");
     const lost = !drive && job.status !== "complete";
@@ -152,7 +152,7 @@ export function CrossbarDownloads({
       render: (focused) => (
         <>
           <span className="xb-row-art">
-            {game && <Artwork src={game.cover} fallbackSrc={game.coverFallback} alt="" decoding="async" referrerPolicy="no-referrer" />}
+            <Artwork game={job} src={game?.cover} fallbackSrc={game?.coverFallback} alt="" decoding="async" referrerPolicy="no-referrer" />
           </span>
           <span className="xb-row-text">
             <span className="xb-row-title">{title}</span>
@@ -310,7 +310,7 @@ export function CrossbarDownloads({
   // Failed: the download that needs its archive password, as the design's card.
   const locked = view === "Failed" ? list.find((j) => j.canEnterArchivePassword) : undefined;
   const lockedTitle = locked && (gameByRelease.get(locked.releaseId)?.title || locked.title || locked.filename);
-  const lockedActions = locked ? jobActions(locked, { busy: !!busy, drives, queued, power }) : [];
+  const lockedActions = locked ? jobActions(locked, { busy: !!busy, drives, queuePositions, power }) : [];
   return (
     <section className="xb-page xb-downloads">
       <div className="xb-split">

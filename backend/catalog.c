@@ -154,6 +154,12 @@ int release_parse(const cJSON *x, Release *r, bool diagnostic) {
 #define FIELD(k, f, required) if (!text_field(x, k, r->f, sizeof r->f, required)) return -1
     FIELD("id", id, true);
     FIELD("title", title, true);
+    /* Optional display metadata. An unusable value disqualifies version
+     * matching without making the rest of an older catalogue unreadable. */
+    if (!text_field(x, "version", r->remote_version, sizeof r->remote_version, false))
+        copy_text(r->remote_version, sizeof r->remote_version, "?");
+    if (!text_field(x, "edition", r->remote_edition, sizeof r->remote_edition, false))
+        copy_text(r->remote_edition, sizeof r->remote_edition, "?");
     FIELD("titleId", title_id, false);
     FIELD("platform", platform, false);
     FIELD("gameId", game_id, false);

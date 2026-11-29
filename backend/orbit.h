@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <stdatomic.h>
 #include <sys/types.h>
 #define ORBIT_MAX_JOBS 100
@@ -67,9 +68,16 @@ typedef struct {
 } StorageHold;
 enum { HOLD_FILES, HOLD_RECEIVE, HOLD_LIBRARY, HOLD_COUNT };
 typedef enum {
-    DEBRID_UNTRIED, DEBRID_PROCESSING, DEBRID_READY, DEBRID_MISSING, DEBRID_FAILED, DEBRID_TRANSIENT
+    DEBRID_UNTRIED, DEBRID_PROCESSING, DEBRID_READY, DEBRID_MISSING, DEBRID_FAILED, DEBRID_TRANSIENT,
+    DEBRID_RETRY_CREATE /* TorBox explicitly rejected the POST with a temporary error. */
 } DebridResult;
 typedef struct {
+    /* The held queue job and its removal intent are saved in one queue commit. */
+    struct LibraryReplacement {
+        char phase[16], path[1024], parent[1024], parent_identity[64];
+        char from[32], target[32], edition[128];
+        bool native;
+    } replacement;
     Release release; /* Immutable download identity, independent of catalogue refreshes. */
     char id[24], release_id[24], storage_id[24], root[512], filename[256];
     char status[24], error[256], etag[256], modified[128], verification[24];
@@ -126,6 +134,9 @@ typedef struct {
     bool history_removing;
     char removal_error[256];
 } Job;
+static inline bool job_awaits_replacement(const Job *job) {
+    return !strcmp(job->replacement.phase, "removal") || !strcmp(job->replacement.phase, "removed");
+}
 typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t changed;
@@ -221,7 +232,8 @@ bool provider_url_supported(const Release *release);
 bool provider_browser_supported(const Release *release);
 bool provider_capture_url(const Release *release, const char *candidate);
 bool provider_browser_source(const char *source);
-const char *provider_torbox_url(const Release *release);
+const char *provider_link_url(const Release *release);
+const char *provider_torbox_url(const Release *release, char canonical[sizeof release->url]);
 bool provider_header_filename(const char *value, char *out, size_t cap);
 bool provider_disposition_name(const char *url, char *out, size_t cap);
 /* The file name in a Content-Disposition value. */
@@ -264,6 +276,9 @@ int storage_open_path(const Job *job, const char *path);
 int storage_check_writable(int directory);
 void *download_worker(void *unused);
 cJSON *jobs_json_locked(void);
+int job_create_replacement_locked(const Release *release, const Storage *drive,
+                                  const struct LibraryReplacement *replacement, bool preview,
+                                  char *error, size_t cap, Job **result);
 int job_create_locked(const char *release_id, const char *storage_id, char *error, size_t cap,
                       Job **result);
 int job_create_delivery_locked(const char *release_id, const char *storage_id,
@@ -347,6 +362,7 @@ void orbit_lan_address(char *out, size_t cap);
 int library_start(void);
 void library_stop(void);
 cJSON *library_snapshot(bool refresh);
+bool library_icon_url(const char *id, char *out, size_t cap);
 cJSON *library_storage_snapshot(bool refresh);
 int library_action(const cJSON *input, char *error, size_t cap);
 /* Free up space (space.c): deletable games on a drive, and a Library action's result. */
@@ -384,7 +400,7 @@ int art_start(void);
 void art_stop(void);
 int art_get_urls(const char *source, const char *fallback, const char *kind, unsigned char **data,
                  size_t *size, char *mime, size_t mime_cap);
-int art_get(const char *game_id, const char *kind, unsigned char **data, size_t *size, char *mime,
+int art_get(const char *game_id, const char *kind, bool catalogue_only, unsigned char **data, size_t *size, char *mime,
             size_t mime_cap);
 /* Bounded, session-only diagnostics. Call event while holding orbit.mutex. */
 void diagnostics_event_locked(const char *phase, const Job *job, long http_status, int curl_code);

@@ -34,6 +34,6 @@ export function useInfiniteList(total: number, step: number, reset: unknown = nu
       window.removeEventListener("scroll", schedule, { capture: true });
       window.removeEventListener("resize", schedule);
     };
-  }, [visible, total, step]);
+  }, [visible, total, step, reset]);
   return { visible, end };
 }

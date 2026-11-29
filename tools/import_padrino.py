@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from datetime import date
 import gzip
 import json
 from pathlib import Path
@@ -20,7 +21,7 @@ UNSUPPORTED_COMPRESSION = re.compile(r'(?<![a-z0-9])(?:lz4|zstd|zst|zstandard)(?
 FILE = re.compile(r'\.(?:pkg|fpkg|exfat|ffpkg|ffpfs|ffpfsc|zip|7z|rar)\Z', re.I)
 VOLUME = re.compile(r'(?:\.part[0-9]+\.rar|\.r[0-9]{2}|\.z[0-9]{2}|\.[0-9]{3})\Z', re.I)
 PART_LABEL = re.compile(r'(?<![a-z0-9])(?:part|volume)[ ._-]*[0-9]+', re.I)
-VIKING = {'vikingfile.com', 'vik1ngfile.site', 'vik1ngf1le.online'}
+VIKING = {'vikingfile.com', 'vik1ngfile.site', 'vik1ngf1le.online', 'v1kingf1le.online'}
 
 
 def https(value, limit=2048):
@@ -106,6 +107,18 @@ def option(row):
     rejection = None
     page = False
     for url in (row.get('browserUrl'), row.get('url')):
+        # VikingFile stores the display filename after # on some file pages.
+        if isinstance(url, str) and '#' in url:
+            base, _, fragment = url.partition('#')
+            parts = https(base)
+            hint = unquote(fragment)
+            if not (parts and parts.hostname in VIKING and provider_page(parts) and supported_filename(hint)):
+                continue
+            if VOLUME.search(hint) or PART_LABEL.search(hint):
+                return None, 'multipart'
+            if UNSUPPORTED_COMPRESSION.search(hint):
+                return None, 'unsupported_compression'
+            url, filename = base, hint
         parts = https(url)
         if not parts:
             continue
@@ -174,6 +187,36 @@ def option(row):
     return result, None
 
 
+def artwork(game, page, extra_cover):
+    art = game.get('art') or {}
+    shots = [shot for shot in page.get('shots', []) if isinstance(shot, dict)]
+    thumbnails = [shot.get('thumb') for shot in shots]
+    scenes = [shot.get('url') for shot in shots]
+    covers = [art.get('cover'), *(art.get('coverFallbacks') or []), extra_cover]
+
+    def candidates(values):
+        return list(dict.fromkeys(url for url in values if https(url)))
+
+    posters = candidates([*covers, *thumbnails, art.get('hero'), *scenes])
+    banners = candidates([art.get('hero'), *scenes])
+    previews = candidates(thumbnails)
+    result = {}
+    for key, urls in [('cover', posters), ('coverFallback', posters[1:]),
+                      ('hero', banners), ('heroFallback', banners[1:]), ('thumbnail', previews)]:
+        if urls:
+            result[key] = urls[0]
+    return result
+
+
+def release_day(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+        return None
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
+
+
 def convert(checkout, show_skips=False):
     data = checkout / 'app/data'
     if subprocess.check_output(['git', 'status', '--porcelain', '--', 'app/data'], cwd=checkout):
@@ -188,11 +231,16 @@ def convert(checkout, show_skips=False):
             raise ValueError(f'Padrino catalog is missing the {name} array')
         games.extend(json.JSONDecoder().raw_decode(module, match.end())[0])
     packages = {}
+    other_dates = {}
+    extra_covers = json.loads((ROOT / 'catalog/padrino-covers.json').read_text())
     skipped = Counter()
     for game in games:
         tid = game['id']
         if not TITLE_ID.fullmatch(tid) or tid in packages:
             continue
+        page_path = data / 'pages' / f'{tid}.json'
+        page = json.loads(page_path.read_text()) if page_path.is_file() else {}
+        day = release_day(page.get('releaseDate')) or release_day(game.get('releaseDate'))
         path = data / 'releases' / f'{tid}.json'
         links = {}
         if path.is_file():
@@ -209,6 +257,8 @@ def convert(checkout, show_skips=False):
                         details.update({key: diagnostic_url(row.get(key)) for key in ('url', 'browserUrl')})
                         print(json.dumps({'titleId': tid, 'reason': reason, **details}), file=sys.stderr)
         if not links:
+            if day:
+                other_dates[tid] = day
             continue
         title = game['title'].encode()[:127].decode(errors='ignore').strip()
         fields = {'titleId': tid, 'title': title, 'platform': 'ps4' if tid.startswith('CUSA') else 'ps5',
@@ -216,13 +266,13 @@ def convert(checkout, show_skips=False):
         genres = game.get('genres') or []
         if genres:
             fields['genre'] = genres[0]
-        for key in ('publisher', 'releaseDate'):
-            if game.get(key):
-                fields[key] = game[key]
-        for key in ('cover', 'hero'):
-            value = (game.get('art') or {}).get(key)
-            if https(value) and '#' not in value:
-                fields[key] = value
+        if game.get('publisher'):
+            fields['publisher'] = game['publisher']
+        if day:
+            fields['releaseDate'] = day
+        if isinstance(page.get('summary'), str) and page['summary'].strip():
+            fields['description'] = page['summary'].strip()
+        fields.update(artwork(game, page, extra_covers.get(tid)))
         packages[tid] = fields
     if skipped:
         counts = ', '.join(f'{reason}={count}' for reason, count in sorted(skipped.items()))
@@ -232,6 +282,7 @@ def convert(checkout, show_skips=False):
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
     built_at = int(subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD'], cwd=checkout))
     result = {'schemaVersion': 1, 'commit': commit, 'snapshotAt': built_at,
+              'otherReleaseDates': other_dates,
               'packages': [packages[key] for key in sorted(packages)]}
     options = sum(len(game['downloadLinks']) for game in packages.values())
     print(f'{commit}: {len(packages)} titles, {options} options')
@@ -244,10 +295,21 @@ def embed(output):
     snapshot = json.loads(body)
     packed = zlib.compress(body, level=9)
     lines = [','.join(str(value) for value in packed[i:i + 24]) for i in range(0, len(packed), 24)]
+    dates = dict(snapshot.get('otherReleaseDates', {}))
+    dates.update((game['titleId'], game['releaseDate']) for game in snapshot['packages'] if game.get('releaseDate'))
+    atlas = json.loads((ROOT / 'catalog/atlas-release-dates.json').read_text())
+    dates.update(atlas)
+    rows = []
+    for tid, day in sorted(dates.items()):
+        if not TITLE_ID.fullmatch(tid) or not release_day(day):
+            raise ValueError(f'Invalid bundled release date for {tid}')
+        rows.append(f'    {{"{tid}", "{day}", {int(tid in atlas)}}},')
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(f'#define PADRINO_JSON_SIZE {len(body)}\n'
                       f'#define PADRINO_SNAPSHOT_AT {snapshot["snapshotAt"]}\n'
-                      'static const unsigned char padrino_data[] = {\n' + ',\n'.join(lines) + '\n};\n')
+                      'static const unsigned char padrino_data[] = {\n' + ',\n'.join(lines) + '\n};\n'
+                      'static const struct ReleaseDay { char id[10], day[11]; unsigned char atlas; } '
+                      'release_days[] = {\n' + '\n'.join(rows) + '\n};\n')
 
 
 if __name__ == '__main__':

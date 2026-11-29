@@ -2,7 +2,7 @@
 // tiles of three sizes (large 2×2, wide 2×1, small 1×1) that can carry art, a
 // kicker, a title, progress, a live number, or their own buttons.
 import { useId, type ReactNode } from "react";
-import { Artwork } from "../Artwork";
+import { Artwork, type ArtworkGame } from "../Artwork";
 import { Glyph, type GlyphName } from "./Glyph";
 
 export function PnGroup({
@@ -35,6 +35,7 @@ export function PnTile({
   size = "small",
   tone,
   art,
+  game,
   fallback,
   glyph,
   kicker,
@@ -56,6 +57,7 @@ export function PnTile({
   // Tiles without art: the accent, Metro red for problems, or dark.
   tone?: "accent" | "red" | "dark";
   art?: string;
+  game?: ArtworkGame;
   fallback?: string;
   glyph?: GlyphName;
   kicker?: string;
@@ -80,8 +82,8 @@ export function PnTile({
 }) {
   const textId = useId();
   return (
-    <div data-queue-key={queueKey} tabIndex={queueKey ? -1 : undefined} className={`pn-tile ${size} ${tone || ""}${art ? " has-art" : ""}${current ? " current" : ""}${disabled ? " off" : ""} ${className}`}>
-      {art && <Artwork kind="thumbnail" className="pn-tile-art" src={art} fallbackSrc={fallback} alt="" decoding="async" referrerPolicy="no-referrer" />}
+    <div data-queue-key={queueKey} tabIndex={queueKey ? -1 : undefined} className={`pn-tile ${size} ${tone || ""}${art || game ? " has-art" : ""}${current ? " current" : ""}${disabled ? " off" : ""} ${className}`}>
+      {(art || game) && <Artwork game={game} kind="thumbnail" className="pn-tile-art" src={art} fallbackSrc={fallback} alt="" decoding="async" referrerPolicy="no-referrer" />}
       {/* Art and live numbers alone aren't buttons. */}
       {(onClick || onFocus) && (
         <button

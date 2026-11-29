@@ -1,6 +1,7 @@
 import {
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
@@ -15,6 +16,7 @@ type Props = {
   label: string;
   value: string;
   options: Option[];
+  getCounts?: () => ReadonlyMap<string, number>;
   // With values, several options can be ticked: choosing one toggles it and
   // keeps the list open, and the "" option (All …) clears them.
   values?: string[];
@@ -31,6 +33,7 @@ export function Select({
   label,
   value,
   options,
+  getCounts,
   values,
   onChange,
   disabled,
@@ -62,6 +65,7 @@ export function Select({
     enabled.find((option) => option.value === value) ||
     enabled[0];
   const expanded = open && !disabled && enabled.length > 0;
+  const counts = useMemo(() => expanded ? getCounts?.() : undefined, [expanded, getCounts]);
   const activeIndex = options.findIndex((option) => option === highlighted);
 
   function show() {
@@ -295,9 +299,10 @@ export function Select({
             aria-multiselectable={multiple || undefined}
             style={position}
           >
-            {options.map((option, index) =>
+            {options.map((option, index) => {
+              const count = counts?.get(option.value) ?? option.count;
               // A disabled empty choice is the trigger's placeholder, not a choice.
-              option.disabled && !option.value ? null : (
+              return option.disabled && !option.value ? null : (
                 <div
                   key={option.value}
                   id={`${id}-option-${index}`}
@@ -306,7 +311,7 @@ export function Select({
                   aria-disabled={option.disabled || undefined}
                   className="select-option"
                   data-active={option === highlighted}
-                  data-empty={option.count === 0 || undefined}
+                  data-empty={count === 0 || undefined}
                   onMouseDown={(event) => event.preventDefault()}
                   onMouseMove={() => {
                     if (!option.disabled) setActive(option.value);
@@ -319,9 +324,9 @@ export function Select({
                   }}
                 >
                   <span>
-                    {option.count === undefined
+                    {count === undefined
                       ? option.label
-                      : t("{option} ({count})", { option: option.label, count: formatNumber(option.count) })}
+                      : t("{option} ({count})", { option: option.label, count: formatNumber(count) })}
                   </span>
                   {ticked(option) && (
                     <svg
@@ -337,8 +342,8 @@ export function Select({
                     </svg>
                   )}
                 </div>
-              ),
-            )}
+              );
+            })}
           </div>,
           document.body,
         )}

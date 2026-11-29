@@ -18,7 +18,7 @@ export const Backdrop = memo(function Backdrop({
   preferPublisherHero = false,
 }: Props) {
   if (settle) return <SettledBackdrop games={games} active={active} />;
-  const game = games.find((g) => g.id === active);
+  const game = active ? games.find((g) => g.id === active) : undefined;
   return (
     <div className="backdrop" aria-hidden="true">
       {game && (
@@ -114,6 +114,7 @@ function GameBackdrop({
       {!wide && (
         <div className="backdrop-layer ambient active">
           <Artwork
+            game={game}
             src={game.cover}
             fallbackSrc={game.coverFallback}
             alt=""

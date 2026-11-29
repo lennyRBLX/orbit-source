@@ -1,10 +1,12 @@
-/* Catalogue artwork shared by the browser and native TV app. Authenticated
- * routes accept only catalogue artwork. Workers fetch asynchronously, retaining
+/* Game artwork shared by the browser and native TV app. Authenticated routes
+ * serve catalogue artwork and Library icons. Workers fetch asynchronously, retaining
  * bounded compressed images on disk so a restart does not refetch every cover. */
 #include "ca.h"
 #include "art_disk.h"
+#include "launcher.h"
 #include "orbit.h"
 #include "catalog_view.h"
+#include "remote_sources.h"
 #include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,7 +53,7 @@ typedef struct {
 
 /* Every artwork URL in the catalogue and add-ons, sorted, so the browser
  * proxy's check is a binary search instead of a scan of every entry for each
- * cover (issue 185). The strings belong to orbit.catalog and orbit.addons:
+ * cover (issue 185). The strings belong to the curated and bundled catalogues:
  * read only with orbit.mutex held, rebuilt after the catalogue is replaced. */
 static struct {
     const char **urls;
@@ -67,16 +69,18 @@ static int compare_url(const void *a, const void *b) {
 static bool listed_ready_locked(void) {
     const unsigned long generation = catalog_generation_locked();
     if (listed.built && listed.generation == generation) return true;
-    static const char *fields[] = {"cover", "coverFallback", "hero", "heroFallback"};
+    static const char *fields[] = {"cover", "coverFallback", "hero", "heroFallback", "thumbnail"};
     const size_t field_count = sizeof fields / sizeof fields[0];
-    size_t capacity = field_count * ((size_t)cJSON_GetArraySize(orbit.catalog) +
-                                     (size_t)cJSON_GetArraySize(orbit.addons));
+    const cJSON *catalogues[] = {orbit.catalog, orbit.addons, padrino_packages()};
+    size_t capacity = 0;
+    for (size_t i = 0; i < sizeof catalogues / sizeof *catalogues; i++)
+        capacity += field_count * (size_t)cJSON_GetArraySize(catalogues[i]);
     const char **urls = malloc((capacity ? capacity : 1) * sizeof *urls);
     if (!urls) return false;
     size_t count = 0;
-    for (unsigned group = 0; group < 2; group++) {
+    for (size_t group = 0; group < sizeof catalogues / sizeof *catalogues; group++) {
         const cJSON *entry;
-        cJSON_ArrayForEach(entry, (group ? orbit.addons : orbit.catalog))
+        cJSON_ArrayForEach(entry, catalogues[group])
             for (size_t i = 0; i < field_count && count < capacity; i++) {
                 const char *url = json_text(entry, fields[i]);
                 if (*url) urls[count++] = url;
@@ -122,31 +126,81 @@ static const char *sniff(const unsigned char *d, size_t n, bool browser) {
     return NULL;
 }
 
-/* Up to two catalogue URLs for a visible game, in preference order. Returns
- * the count; 0 when the game is unknown, hidden or has no such artwork. */
-static size_t urls_for(const char *game_id, bool hero, char out[2][2048]) {
+/* Only the service can create a lookup key. It is shared by both image roles
+ * when they resolve to the same patch icon. */
+static bool missing_artwork(const Release *r, const cJSON *entry, const cJSON *game,
+                            const char *kind, char *out, size_t cap) {
+    const char *term = remote_patch_artwork_term(r);
+    if (!*term || !strcmp(kind, "hero")) return false;
+    if (!strcmp(kind, "thumbnail")) {
+        const char *prefix = !strcmp(r->platform, "ps5") ?
+            "https://cdn.prosperopatches.com/titles/" : "https://cdn.orbispatches.com/titles/";
+        const char *fields[] = {"hero", "cover"};
+        for (size_t i = 0; i < 2; i++) {
+            const char *url = padrino_artwork(entry, game, fields[i]);
+            if (!strncmp(url, prefix, strlen(prefix)) && strlen(url) < cap) {
+                copy_text(out, cap, url);
+                return true;
+            }
+        }
+    }
+    int n = snprintf(out, cap, "patch:%s:%s", r->platform, term);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Up to two catalogue candidates in preference order, or -1 for an unknown game. */
+static int urls_for(const char *game_id, const char *kind, char out[2][2048], char title_id[16]) {
     size_t count = 0;
     pthread_mutex_lock(&orbit.mutex);
-    const cJSON *entry;
-    for (unsigned group = 0; group < 2 && !count; group++)
-    cJSON_ArrayForEach(entry, (group ? orbit.addons : orbit.catalog)) {
-        if (strcmp(json_text(entry, "gameId"), game_id) ||
-            !source_enabled_locked(release_find(json_text(entry, "id"))))
-            continue;
-        /* Wide layouts have a publisher banner as hero; ambient ones may have a
-         * banner only as heroFallback (docs/api.md). */
-        const char *keys[2] = {"cover", "coverFallback"};
-        if (hero) {
-            bool wide = !strcmp(json_text(entry, "artworkLayout"), "wide");
-            keys[0] = wide ? "hero" : "heroFallback";
-            keys[1] = wide ? "heroFallback" : NULL;
+    const cJSON *entry = NULL, *game = NULL;
+    const Release *release = NULL;
+    for (unsigned group = 0; group < 2 && !entry; group++) {
+        const cJSON *row;
+        cJSON_ArrayForEach(row, (group ? orbit.addons : orbit.catalog)) {
+            if (!strcmp(json_text(row, "gameId"), game_id) &&
+                source_enabled_locked(release_find(json_text(row, "id")))) {
+                entry = row;
+                if (!group) {
+                    release = release_find(json_text(row, "id"));
+                    game = padrino_game(json_text(row, "titleId"));
+                }
+                break;
+            }
         }
-        for (size_t k = 0; k < 2; k++) {
-            const char *url = keys[k] ? json_text(entry, keys[k]) : "";
-            if (!strncmp(url, "https://", 8) && strlen(url) < 2048)
-                copy_text(out[count++], 2048, url);
+    }
+    if (!entry && !strncmp(game_id, "rs-", 3)) {
+        for (size_t i = 0; i < orbit.remote_release_count; i++) {
+            const Release *r = &orbit.remote_releases[i];
+            if (!strcmp(game_id, r->game_id) && source_enabled_locked(r) && remote_link_listed_locked(r)) {
+                game = padrino_game(r->title_id);
+                release = r;
+                break;
+            }
         }
-        break;
+    }
+    const char *keys[4];
+    if (!entry && !release) {
+        pthread_mutex_unlock(&orbit.mutex);
+        return -1;
+    }
+    copy_text(title_id, 16, release ? release->title_id : json_text(entry, "titleId"));
+    size_t nkeys = 0;
+    if (!strcmp(kind, "cover")) {
+        keys[nkeys++] = "cover";
+        keys[nkeys++] = "coverFallback";
+    } else {
+        bool wide = !entry || !strcmp(json_text(entry, "artworkLayout"), "wide");
+        bool thumbnail = !strcmp(kind, "thumbnail");
+        if (thumbnail) keys[nkeys++] = "thumbnail";
+        if (wide) keys[nkeys++] = "hero";
+        keys[nkeys++] = "heroFallback";
+        if (thumbnail) keys[nkeys++] = "cover";
+    }
+    for (size_t i = 0; i < nkeys && count < 2; i++) {
+        const char *url = padrino_artwork(entry, game, keys[i]);
+        if (!*url && !i && missing_artwork(release, entry, game, kind, out[count], 2048)) count++;
+        else if (!strncmp(url, "https://", 8) && strlen(url) < 2048 && (!count || strcmp(out[0], url)))
+            copy_text(out[count++], 2048, url);
     }
     pthread_mutex_unlock(&orbit.mutex);
     return count;
@@ -236,10 +290,15 @@ static void sized_url(const char *source, const char *kind, char *out, size_t ca
 static bool fetch(const char *source, Buffer *buf, const char **mime, bool browser) {
     char url[2300];
     const char *protocols = "https";
-    copy_text(url, sizeof url, source);
+    bool patch = !strncmp(source, "patch:", 6);
+    bool local_icon = !strncmp(source, "http://127.0.0.1:", sizeof "http://127.0.0.1:" - 1);
+    if (local_icon) protocols = "http";
+    if (patch) {
+        if (!remote_patch_icon(source + 10, !strncmp(source + 6, "ps5:", 4), url, sizeof url)) return false;
+    } else copy_text(url, sizeof url, source);
 #ifdef ORBIT_TEST
     const char *origin = getenv("ORBIT_TEST_ART_ORIGIN");
-    if (origin && *origin) {
+    if (!local_icon && origin && *origin) {
         char sized[2300];
         copy_text(sized, sizeof sized, url);
         const char *path = strchr(sized + 8, '/');
@@ -257,11 +316,12 @@ static bool fetch(const char *source, Buffer *buf, const char **mime, bool brows
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, protocols);
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, protocols);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    if (local_icon) curl_easy_setopt(curl, CURLOPT_PROXY, "");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, patch || local_icon ? 0L : 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
     curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)ART_MAX_BYTES);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 25L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, local_icon ? 1L : 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, local_icon ? 3L : 25L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "Orbit-Store/" ORBIT_VERSION);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect);
@@ -422,15 +482,35 @@ static int request_art(char urls[2][2300], size_t count, bool browser, unsigned 
 static bool valid_kind(const char *kind) {
     return kind && (!strcmp(kind, "cover") || !strcmp(kind, "hero") || !strcmp(kind, "thumbnail"));
 }
-int art_get(const char *game_id, const char *kind, unsigned char **data, size_t *size, char *mime,
+int art_get(const char *game_id, const char *kind, bool catalogue_only, unsigned char **data, size_t *size, char *mime,
             size_t mime_cap) {
     *data = NULL; *size = 0;
-    if (!art_identifier(game_id) || !valid_kind(kind)) return 404;
-    char source[2][2048], urls[2][2300] = {{0}};
-    size_t count = urls_for(game_id, strcmp(kind, "cover") != 0, source);
-    if (!count) return 404;
-    for (size_t i = 0; i < count; i++) sized_url(source[i], kind, urls[i], sizeof urls[i]);
-    return request_art(urls, count, false, data, size, mime, mime_cap);
+    if (!art_identifier(game_id) || !kind) return 404;
+    char urls[2][2300] = {{0}}, title_id[16] = "";
+    if (!strcmp(kind, "icon")) {
+        if (!library_icon_url(game_id, urls[0], sizeof urls[0])) return 404;
+        return request_art(urls, 1, false, data, size, mime, mime_cap);
+    }
+    if (!valid_kind(kind)) return 404;
+    char source[2][2048];
+    int count = urls_for(game_id, kind, source, title_id);
+    if (count < 0) return 404;
+    int code = 404;
+    if (count) {
+        for (int i = 0; i < count; i++) sized_url(source[i], kind, urls[i], sizeof urls[i]);
+        code = request_art(urls, (size_t)count, false, data, size, mime, mime_cap);
+    }
+    if (catalogue_only || !strcmp(kind, "hero") || (code != 404 && code != 502)) return code;
+    if (library_icon_url(title_id, urls[0], sizeof urls[0])) {
+        code = request_art(urls, 1, false, data, size, mime, mime_cap);
+        if (code != 502) return code;
+    }
+    *data = malloc(sizeof launcher_icon);
+    if (!*data) return 503;
+    memcpy(*data, launcher_icon, sizeof launcher_icon);
+    *size = sizeof launcher_icon;
+    copy_text(mime, mime_cap, "image/png");
+    return 200;
 }
 /* Browser variants may prefer the publisher banner. Accept only exact artwork
  * URLs already supplied by our catalogue; this is never an arbitrary proxy. */

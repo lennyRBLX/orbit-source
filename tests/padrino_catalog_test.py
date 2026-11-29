@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools import import_padrino
+from tools import import_atlas_dates, import_padrino
 
 
 FICHIER = 'https://1fichier.com/?A1b2C3d4E5f6G7h8I9j0'
@@ -18,6 +18,15 @@ DIRECT = 'https://example.org/download/Game%20Disc.rar'
 
 
 class PadrinoImporterTests(unittest.TestCase):
+    def test_atlas_requires_a_valid_unambiguous_day_for_the_platform_title_id(self):
+        feed = {'schema': 1, 'platform': 'ps5', 'games': {
+            'one': {'release': 20240229, 'ps_product': ['UP0000-PPSA12345_00-GAME', 'PPSA12346', 'CUSA54321']},
+            'two': {'release': 20240101, 'ps_product': ['PPSA12346']},
+            'bad': {'release': 20230229, 'ps_product': ['PPSA00000']},
+            'missing': {'ps_product': ['PPSA00001']},
+        }}
+        self.assertEqual(import_atlas_dates.title_dates(feed, 'ps5'), {'PPSA12345': '2024-02-29'})
+
     def test_supported_provider_pages(self):
         fixture = Path(__file__).parent / 'fixtures/community-provider-pages.json'
         cases = [(url, url) for _, url in json.loads(fixture.read_text())['providers']]
@@ -61,6 +70,15 @@ class PadrinoImporterTests(unittest.TestCase):
                 self.assertEqual(link.get('page', False), page)
                 self.assertEqual(link['filename'], 'untrusted.rar' if page else 'Game Disc.rar')
                 self.assertEqual(link.get('sha256'), None if page else 'a' * 64)
+
+    def test_viking_filename_fragment(self):
+        base = 'https://vikingfile.com/f/abcdefgh12'
+        link, reason = import_padrino.option({'url': base + '#A%20Game.pkg', 'format': 'pkg'})
+        self.assertIsNone(reason)
+        self.assertEqual((link['url'], link['filename'], link['page']), (base, 'A Game.pkg', True))
+        for url in [base + '#..%2Fgame.pkg', base + '#disc.part02.rar', base + '#game-zstd.rar',
+                    'https://example.org/f/abcdefgh12#A%20Game.pkg']:
+            self.assertIsNone(import_padrino.option({'url': url})[0])
 
     def test_skip_reasons(self):
         cases = (
@@ -111,7 +129,12 @@ class PadrinoImporterTests(unittest.TestCase):
             data = checkout / 'app/data'
             releases = data / 'releases'
             releases.mkdir(parents=True)
-            (data / 'catalog.js').write_text('var games = [{"id":"PPSA12345","title":"Example"}];\nvar twins = [];\n')
+            (data / 'catalog.js').write_text('var games = [{"id":"PPSA12345","title":"Example","releaseDate":"2019-01-01"},'
+                                             '{"id":"CUSA12345","title":"No links","releaseDate":"2018-01-01"}];\nvar twins = [];\n')
+            pages = data / 'pages'
+            pages.mkdir()
+            (pages / 'PPSA12345.json').write_text('{"releaseDate":"2020-02-29"}')
+            (pages / 'CUSA12345.json').write_text('{"releaseDate":"2018-02-30"}')
             (releases / 'PPSA12345.json').write_text(json.dumps(rows))
             subprocess.run(['git', 'init', '-q'], cwd=checkout, check=True)
             subprocess.run(['git', 'add', 'app/data'], cwd=checkout, check=True)
@@ -134,6 +157,8 @@ class PadrinoImporterTests(unittest.TestCase):
             }])
             result = json.loads(gzip.decompress(original))
             self.assertEqual(result['schemaVersion'], 1)
+            self.assertEqual(result['packages'][0]['releaseDate'], '2020-02-29')
+            self.assertEqual(result['otherReleaseDates'], {'CUSA12345': '2018-01-01'})
             self.assertEqual(result['packages'][0]['downloadLinks'], [
                 {'url': FICHIER, 'name': 'Padrino Store', 'page': True},
             ])

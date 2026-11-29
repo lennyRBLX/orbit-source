@@ -53,11 +53,13 @@ void remote_torbox_changed_locked(void);
 void remote_archive_account_changed_locked(void);
 /* Acquires orbit.mutex to check provider metadata. */
 bool remote_mirror_file(const Release *selected, const Release *file);
+const char *remote_library_filename_locked(const Release *release, bool request);
 bool remote_metadata_option(const Release *release);
 bool remote_link_missing_locked(const Release *release);
 void remote_mark_missing_locked(const Release *release);
 bool remote_url_filename(const char *url, char *name, size_t cap);
 bool release_filename_matches(const Release *release, const char *name);
+const char *remote_multipart_number(const char *label);
 const char *remote_label_format(const char *label);
 int remote_file_format(Release *release, const char *name);
 int remote_file_detected_format(Release *release, const char *name, const char *suffix);
@@ -88,8 +90,13 @@ typedef enum {
     REMOTE_METADATA_ARCHIVE_LOGIN,
 } RemoteMetadataStatus;
 const char *remote_metadata_status(RemoteMetadataStatus status);
+const char *remote_patch_artwork_term(const Release *release);
+bool remote_patch_icon(const char *term, bool ps5, char *out, size_t cap);
 void remote_pspkg_patch_metadata(PspkgLink *links, size_t count, bool ps5, atomic_bool *cancel);
-cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status, atomic_bool *cancel);
+cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status, atomic_bool *cancel,
+                                 cJSON **public_links);
+const char *remote_pspkg_content_kind(const char *label, const char *filename, const char *group,
+                                      const char *edition);
 typedef struct {
     RemoteMetadataStatus status;
     unsigned confidence, candidate_count;
@@ -106,6 +113,7 @@ typedef struct {
 const char *remote_pspkg_route(const char *url, bool intermediate, atomic_bool *cancel,
                                char *out, size_t cap, RemoteFileMetadata *metadata);
 bool remote_pspkg_provider_page(const char *url, char *out, size_t cap);
+bool remote_pspkg_external_page(const char *url);
 /* NULL means the browser session could not resolve the handoff. */
 const char *remote_pspkg_verified_provider(const char *page, const PspkgLink *link, CURL *cookies, int user,
                                            atomic_bool *cancel, char *out, size_t cap);
@@ -117,12 +125,19 @@ int remote_catalog_parse(const char *body, size_t length, const char *source_id,
                          Release **releases, size_t *count, size_t *skipped);
 int remote_catalog_title(const char *body, size_t length, const char *source_id, const char *title_id,
                          Release **releases, size_t *count);
+const cJSON *remote_library_pspkg_links_locked(const Release *listing, const Release *game, bool request);
+bool remote_library_pspkg_build(const Release *listing, const cJSON *link, size_t index, Release *out);
+const Release *remote_library_options_locked(const char *title_id, size_t *count);
+unsigned long remote_library_generation_locked(void);
 cJSON *remote_title_options_locked(const Release *selected);
 Release *remote_title_find_locked(const char *id);
 cJSON *remote_catalog_diagnostics_locked(const cJSON *entry, const char *source_id);
 cJSON *remote_source_package_diagnostics_locked(const char *source, const char *package);
 int padrino_catalog_load(Release **releases, size_t *count, time_t *snapshot_at);
 const cJSON *padrino_game(const char *title_id);
+bool catalog_apply_release_day(cJSON *entry, const char *title_id);
+const cJSON *padrino_packages(void);
+const char *padrino_artwork(const cJSON *entry, const cJSON *game, const char *field);
 void padrino_catalog_clear(void);
 
 #endif

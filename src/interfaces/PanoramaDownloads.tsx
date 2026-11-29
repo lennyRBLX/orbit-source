@@ -37,7 +37,7 @@ const emptyText: Record<Exclude<DownloadView, "Active">, [string, string]> = {
 
 export function PanoramaDownloads({
   groups,
-  queued,
+  queuePositions,
   targetId,
   gameByRelease,
   drives,
@@ -56,7 +56,7 @@ export function PanoramaDownloads({
   dialogs,
 }: {
   groups: Record<DownloadView, Job[]>;
-  queued: Job[];
+  queuePositions: ReadonlyMap<string, number>;
   targetId: string | null;
   gameByRelease: Map<string, Game>;
   drives: Storage[];
@@ -76,9 +76,12 @@ export function PanoramaDownloads({
   dialogs: ReactNode;
 }) {
   const views = ["Active", "Failed", "Finished", "Cancelled"] as const;
-  const positionKey = (id: string) => `${views.find(view => groups[view].some(job => job.id === id)) || "Active"}:${id}`;
+  const positions = new Map<string, string>();
+  for (const view of views)
+    for (const job of groups[view]) positions.set(job.id, `${view}:${job.id}`);
+  const positionKey = (id: string) => positions.get(id) ?? `Active:${id}`;
   const [chosen, setChosen] = useState<string | null>(targetId ? positionKey(targetId) : null);
-  const selected = useRetainedSelection(views.flatMap(view => groups[view].map(job => `${view}:${job.id}`)), chosen);
+  const selected = useRetainedSelection([...positions.values()], chosen);
   const current = selected?.slice(selected.indexOf(":") + 1);
   const setCurrent = (id: string) => setChosen(positionKey(id));
   useEffect(() => { if (selected && selected !== chosen) setChosen(selected); }, [selected, chosen]);
@@ -109,7 +112,7 @@ export function PanoramaDownloads({
     const game = gameByRelease.get(job.releaseId);
     const release = game?.releases.find((r) => r.id === job.releaseId);
     const drive = drives.find((d) => d.id === job.storageId);
-    return { game, release, drive, title: game?.title || job.title || job.filename, actions: jobActions(job, { busy: !!busy, drives, queued, power }) };
+    return { game, release, drive, title: game?.title || job.title || job.filename, actions: jobActions(job, { busy: !!busy, drives, queuePositions, power }) };
   };
   const label = (job: Job, a: JobAction) => (a.command === "cancel-dialog" && job.status !== "cancelled" ? t("Cancel download") : t(a.label));
   // A focused download's buttons on its tile, More with every action beside it.
@@ -200,6 +203,7 @@ export function PanoramaDownloads({
         size={size}
         tone={job.status === "error" ? "red" : undefined}
         art={job.status === "error" ? undefined : game?.hero || game?.cover}
+        game={job.status === "error" ? undefined : job}
         fallback={game?.heroFallback || game?.cover}
         glyph={job.status === "error" ? "warn" : undefined}
         kicker={

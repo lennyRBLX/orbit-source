@@ -29,7 +29,7 @@ invalid: copy_text(error, cap, "Choose downloads to remove from history."); retu
 static bool snapshot(const char *id, Job *pin) {
     pthread_mutex_lock(&orbit.mutex);
     Job *j = job_find(id);
-    bool ok = j && !j->history_removing && (!strcmp(j->status, "complete") || !strcmp(j->status, "cancelled"));
+    bool ok = j && !j->replacement.phase[0] && !j->history_removing && (!strcmp(j->status, "complete") || !strcmp(j->status, "cancelled"));
     if (ok) { (void)storage_rebind_locked(j); *pin = *j; }
     pthread_mutex_unlock(&orbit.mutex); return ok;
 }
@@ -94,7 +94,7 @@ int history_action(const cJSON *input, char *error, size_t cap) {
     pthread_mutex_lock(&orbit.mutex);
     for (size_t i = 0; plan && i < plan->count; i++) {
         Job *j = job_find(plan->ids[i]);
-        if (!j || j->history_removing || (strcmp(j->status, "complete") && strcmp(j->status, "cancelled"))) {
+        if (!j || j->replacement.phase[0] || j->history_removing || (strcmp(j->status, "complete") && strcmp(j->status, "cancelled"))) {
             pthread_mutex_unlock(&orbit.mutex); pthread_mutex_unlock(&lock); free(plan);
             copy_text(error, cap, "Wait for the download to finish or cancel it before removing its files."); return 409;
         }

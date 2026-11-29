@@ -89,23 +89,81 @@ bool pspkg_page_redirect(const char *page, const char *redirect) {
     return length == strcspn(next, "?") && !memcmp(path, next, length);
 }
 
-bool pspkg_link_matches(const char *url, const char *page, const char *platform,
-                        const char *game_id, const char *edition_id) {
+bool pspkg_link_ids(const char *url, const char *page, const char *platform, const char *game_id,
+                    char edition_id[13], char link_id[13]) {
     const char *path, *page_path, *part, *name;
     if (!origin(url, &path) || !origin(page, &page_path) ||
         path - url != page_path - page || memcmp(url, page, (size_t)(path - url)) ||
-        !section(path, &part, &name) || strcmp(part, platform)) return false;
-    size_t edition_length = strspn(edition_id, "0123456789");
-    if (!edition_length || edition_length > 12 || edition_id[edition_length]) return false;
-    char prefix[80];
-    int length = snprintf(prefix, sizeof prefix, "download.php?game_id=%s&edition_id=%s&link_id=",
-                          game_id, edition_id);
-    if (length < 0 || (size_t)length >= sizeof prefix || strncmp(name, prefix, (size_t)length))
-        return false;
-    name += length;
-    size_t link_length = strspn(name, "0123456789");
-    return link_length && link_length <= 12 &&
-        (!name[link_length] || !strcmp(name + link_length, "&route=browser"));
+        !section(path, &part, &name) || strcmp(part, platform) ||
+        strncmp(name, "download.php?", sizeof "download.php?" - 1)) return false;
+    char game[13] = "";
+    edition_id[0] = link_id[0] = 0;
+    for (const char *p = name + sizeof "download.php?" - 1; *p;) {
+        size_t n = strcspn(p, "&");
+        const char *equals = memchr(p, '=', n);
+        if (!equals || equals == p || memchr(p, '#', n)) return false;
+        size_t key = (size_t)(equals - p);
+        const char *value = equals + 1;
+        size_t len = n - key - 1;
+        char *id = key == 7 && !strncmp(p, "game_id", key) ? game :
+                   key == 10 && !strncmp(p, "edition_id", key) ? edition_id :
+                   key == 7 && !strncmp(p, "link_id", key) ? link_id : NULL;
+        if (id) {
+            if (*id || !len || len > 12 || strspn(value, "0123456789") != len) return false;
+            memcpy(id, value, len);
+            id[len] = 0;
+        }
+        p += n;
+        if (*p) p++;
+    }
+    return *edition_id && *link_id && !strcmp(game, game_id);
+}
+
+bool pspkg_link_matches(const char *url, const char *page, const char *platform,
+                        const char *game_id, const char *edition_id) {
+    char edition[13], link[13];
+    return pspkg_link_ids(url, page, platform, game_id, edition, link) && !strcmp(edition, edition_id);
+}
+
+/* Read the literal assignments from the resolver page without executing its JavaScript. */
+static const char *js_assignment(const char *html, const char *name) {
+    const char *spaces = " \t\r\n\f";
+    size_t length = strlen(name);
+    for (const char *p = html; (p = strstr(p, name)); p += length) {
+        const char *start = p;
+        while (start > html && strchr(spaces, start[-1])) start--;
+        if (start == p) continue;
+        const char *end = start;
+        while (start > html && (isalnum((unsigned char)start[-1]) || start[-1] == '_' || start[-1] == '$')) start--;
+        size_t n = (size_t)(end - start);
+        if (!((n == 3 && (!strncmp(start, "var", n) || !strncmp(start, "let", n))) ||
+              (n == 5 && !strncmp(start, "const", n)))) continue;
+        const char *equals = p + length + strspn(p + length, spaces);
+        if (*equals == '=') return equals + 1 + strspn(equals + 1, spaces);
+    }
+    return NULL;
+}
+
+bool pspkg_resolve_form(const char *html, char *form, size_t cap, unsigned *wait_ms) {
+    const char *value = js_assignment(html, "CSRF_TOKEN");
+    if (!value || (*value != '\'' && *value != '"')) return false;
+    char quote = *value++;
+    size_t length = strspn(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+    if (!length || length > 128 || value[length] != quote) return false;
+    int written = snprintf(form, cap, "csrf=%.*s&dl_action=resolve", (int)length, value);
+    if (written < 0 || (size_t)written >= cap) return false;
+    *wait_ms = 6500;
+    const char *timer = js_assignment(html, "TOTAL");
+    if (timer && isdigit((unsigned char)*timer)) {
+        unsigned seconds = 0;
+        while (isdigit((unsigned char)*timer)) {
+            if (seconds < 30) seconds = seconds * 10 + (unsigned)(*timer - '0');
+            timer++;
+        }
+        if (timer[strspn(timer, " \t\r\n\f")] == ';')
+            *wait_ms = seconds >= 29 ? 30000 : seconds * 1000 + 1500;
+    }
+    return true;
 }
 
 const char *pspkg_title_id(const char *text) {

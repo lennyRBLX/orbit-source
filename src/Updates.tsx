@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { bytes } from "./types";
 import type { UpdateStatus as Status } from "./updateStatus";
 import { t } from "./i18n";
 import { rich } from "./Rich";
@@ -39,13 +38,6 @@ export function Updates({ onStopped }: { onStopped: () => void }) {
           setStatus(next);
           setError("");
           if (next.phase !== "restarting") setRestarting(false);
-          // Update Orbit reached its restart (from here or another device): check what comes back.
-          else if (next.updateAll)
-            setRestart((current) =>
-              current?.instance === next.instanceId
-                ? current
-                : rememberRestart(next, restartStorage()),
-            );
         }
       } catch (e) {
         if (active && !restartingRef.current) setError((e as Error).message);
@@ -64,17 +56,13 @@ export function Updates({ onStopped }: { onStopped: () => void }) {
       clearInterval(timer);
     };
   }, [stopped]);
-  async function act(action: string) {
+  async function act(action: "check" | "stop" | "restart") {
     setSending(true);
     setError("");
     try {
       const next = await api<Status>("/updates", {
         action,
-        ...(action === "install"
-          ? { version: status?.latestVersion, checksum: status?.checksum }
-          : action === "stop" || action === "restart"
-            ? { confirmed: true }
-            : {}),
+        ...(action === "check" ? {} : { confirmed: true }),
       });
       setStatus(next);
       if (action === "stop") {
@@ -93,82 +81,21 @@ export function Updates({ onStopped }: { onStopped: () => void }) {
       setSending(false);
     }
   }
-  // Waits for a check or install the service accepted, for up to a minute.
-  async function settle<T extends { busy: boolean }>(path: string) {
-    for (let i = 0; i < 120; i++) {
-      const next = await api<T>(path);
-      if (!next.busy) return next;
-      await new Promise((done) => setTimeout(done, 500));
-    }
-    throw new Error(t("Update interrupted. Try again."));
-  }
-  // One press: confirm what's newer if the last check is old, then install it and restart.
-  async function updateAll() {
-    if (!status) return;
-    setSending(true);
-    setError("");
-    try {
-      const stale = (checkedAt: number) => Date.now() / 1000 - checkedAt > 840;
-      const needed = (s: Status) =>
-        s.updateAvailable &&
-        !(s.restartRequired && s.savedVersion === s.latestVersion);
-      let service = status;
-      // A check that failed says why (no network, GitHub's limit) better than the install would.
-      if (needed(service) && stale(service.checkedAt)) {
-        await api("/updates", { action: "check" });
-        service = await settle<Status>("/updates");
-        if (service.phase === "error" && service.error)
-          throw new Error(service.error);
-      }
-      const next = await api<Status>("/updates", {
-        action: "update-all",
-        ...(needed(service)
-          ? {
-              serviceVersion: service.latestVersion,
-              serviceChecksum: service.checksum,
-            }
-          : {}),
-      });
-      setStatus(next);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setSending(false);
-    }
-  }
-  const fresh = !!status?.checkedAt && now / 1000 - status.checkedAt <= 900;
-  // While an update or restart is under way, the session that started it still answers.
   const restartResult =
     restart &&
     status &&
     !stopped &&
     !restarting &&
-    !(
-      status.instanceId === restart.instance &&
-      (status.updateAll || status.phase === "restarting")
-    )
+    !(status.instanceId === restart.instance && status.phase === "restarting")
       ? checkRestart(restart, status)
       : null;
-  const updating =
-    !!status?.updateAll && (status.busy || status.phase === "restarting");
-  // A release that's already saved only needs a restart, offered below.
-  const serviceUpdate =
-    !!status?.updateAvailable &&
-    !(status.restartRequired && status.savedVersion === status.latestVersion);
   const disabled = sending || status?.busy;
-  const wait = Math.max(
-    0,
-    Math.ceil(((status?.retryAt || 0) * 1000 - now) / 1000),
-  );
-  // After a failed install, Orbit asks for a pause before the next one.
-  const updateWait = serviceUpdate ? wait : 0;
-  const checkWait = Math.max(
-    wait,
-    Math.ceil(((status?.checkAfter || 0) * 1000 - now) / 1000),
-  );
+  const checkWait = Math.max(0, Math.ceil(
+    Math.max(status?.retryAt || 0, status?.checkAfter || 0) - now / 1000,
+  ));
   return (
     <section className="updates-panel" aria-labelledby="updates-title">
-      <h2 id="updates-title">{t("Update / reinstall")}</h2>
+      <h2 id="updates-title">{t("Orbit update")}</h2>
       {restarting && !stopped ? (
         <div className="notice" role="status">
           <strong>{t("Restarting Orbit…")}</strong>
@@ -217,7 +144,11 @@ export function Updates({ onStopped }: { onStopped: () => void }) {
             {status.latestVersion && (
               <div>
                 <dt>{t("Latest release")}</dt>
-                <dd>{status.latestVersion}</dd>
+                <dd>
+                  <a href="https://github.com/saawant12/orbit-store-ps5/releases/latest" target="_blank" rel="noreferrer">
+                    {status.latestVersion} · GitHub
+                  </a>
+                </dd>
               </div>
             )}
           </dl>
@@ -257,135 +188,25 @@ export function Updates({ onStopped }: { onStopped: () => void }) {
           {!status.available ? (
             <p className="notice">
               {t(
-                "Open Orbit on your PS5 or pair your phone with it to update the console’s saved app.",
+                "Updates are available from Orbit running on your PS5.",
               )}
             </p>
           ) : (
             <>
-              {(serviceUpdate ||
-                updating ||
-                (status.updateAll && status.phase === "updated")) && (
-                <div className="notice update-all" role="status">
-                  <strong>{t("Update Orbit")}</strong>
-                  <p>
-                    {serviceUpdate
-                      ? t("Download service {version} is available.", {
-                          version: status.latestVersion,
-                        })
-                      : ""}
-                  </p>
-                  <p className="fine">
-                    {t(
-                      "Orbit saves the update. If automatic restart is unavailable, start the saved service from your payload manager.",
-                    )}
-                  </p>
-                  {serviceUpdate && !updating && (
-                    <div className="dialog-actions">
-                      <button
-                        className="primary"
-                        disabled={disabled || updateWait > 0}
-                        onClick={() => void updateAll()}
-                      >
-                        {t("Update Orbit")}
-                      </button>
-                    </div>
-                  )}
-                  <p className="fine">
-                    {status.updateAll && status.phase === "downloading"
-                      ? t("Downloading Orbit: {size}", {
-                          size: bytes(status.received),
-                        })
-                      : status.updateAll && status.phase === "saving"
-                        ? t("Saving the verified release…")
-                        : status.phase === "restarting"
-                          ? t("Restarting Orbit…")
-                          : serviceUpdate && updateWait > 0
-                            ? t(
-                                "Please wait {seconds} s before another request.",
-                                { seconds: updateWait },
-                              )
-                            : ""}
-                  </p>
-                </div>
+              {status.updateAvailable && (
+                <p className="notice" role="status">
+                  {t("Orbit {version} is available", { version: status.latestVersion })}
+                </p>
               )}
-              <p>
-                {t(
-                  "Get the official release directly on your PS5. Orbit verifies its SHA-256 checksum and replaces its saved copy. Pairing, sources and your queue stay saved. Only manager copies you opted to sync are refreshed. A manually imported copy needs replacing if you have not enabled sync under Payload managers.",
-                )}
-              </p>
               <div className="dialog-actions">
-                <button
-                  disabled={disabled || checkWait > 0}
-                  onClick={() => void act("check")}
-                >
+                <button disabled={disabled || checkWait > 0} onClick={() => void act("check")}>
                   {status.phase === "checking"
                     ? t("Checking…")
                     : checkWait > 0
                       ? t("Check again in {seconds} s", { seconds: checkWait })
                       : t("Check for updates")}
                 </button>
-                {status.latestVersion && (
-                  <button
-                    className="primary"
-                    disabled={disabled || wait > 0 || !fresh}
-                    onClick={() => void act("install")}
-                  >
-                    {status.phase === "downloading" || status.phase === "saving"
-                      ? t("Installing…")
-                      : status.latestVersion === status.runningVersion
-                        ? t("Reinstall release")
-                        : t("Install update")}
-                  </button>
-                )}
               </div>
-              <p className="fine" role="status">
-                {/* During Update Orbit, its own notice shows the progress. */}
-                {status.phase === "downloading" && !status.updateAll
-                  ? t("Downloading Orbit: {size}", {
-                      size: bytes(status.received),
-                    })
-                  : status.phase === "saving" && !status.updateAll
-                    ? t("Saving the verified release…")
-                    : wait > 0
-                      ? t("Please wait {seconds} s before another request.", {
-                          seconds: wait,
-                        })
-                      : status.phase === "checked" &&
-                          status.latestVersion === status.runningVersion
-                        ? t(
-                            "You’re running the latest published version. You can reinstall it if needed.",
-                          )
-                        : ""}
-              </p>
-              {status.latestVersion && !fresh && !status.busy && (
-                <p className="fine">
-                  {t(
-                    "Check for updates to confirm this release before installing.",
-                  )}
-                </p>
-              )}
-              {status.restartRequired && (
-                <div className="notice" role="status">
-                  <strong>{t("Restart to finish updating")}</strong>
-                  <p>
-                    {status.savedVersion
-                      ? t(
-                          "Orbit {version} is saved. It runs the next time Orbit starts. Restart the download service to use it now.",
-                          { version: status.savedVersion },
-                        )
-                      : t(
-                          "The saved version starts the next time you run Orbit. The current session stays open until you stop it.",
-                        )}
-                  </p>
-                  {status.restartNotice && <p>{t(status.restartNotice)}</p>}
-                  <p className="fine">
-                    {rich(
-                      "Run {path} from your payload manager, or try again.",
-                      { path: <b>/data/orbit-store/orbit_store.elf</b> },
-                    )}
-                  </p>
-                </div>
-              )}
               {status.selfRestart &&
                 !confirmStop &&
                 (!confirmRestart ? (

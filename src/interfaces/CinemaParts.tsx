@@ -1,7 +1,7 @@
 // Cinema's building blocks: one thing at a time on a full-screen stage, a
 // strip of frames to choose from, and collections you step through.
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type ReactNode, type UIEvent } from "react";
-import { Artwork } from "../Artwork";
+import { Artwork, type ArtworkGame } from "../Artwork";
 import { formatNumber, rightToLeft, t } from "../i18n";
 import { Glyph } from "./Glyph";
 import { menuKeys } from "./menuKeys";
@@ -273,8 +273,8 @@ export function CinemaRows({
                     }}
                     onClick={() => open(s.key, f.key)}
                   >
-                    {f.art ? (
-                      <Artwork kind="thumbnail" src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
+                    {f.art || f.game ? (
+                      <Artwork game={f.game} kind="thumbnail" src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
                     ) : (
                       <span className="cn-frame-text">{f.text || f.label}</span>
                     )}
@@ -303,6 +303,7 @@ export interface CinemaFrame {
   key: string;
   label: string; // spoken name
   art?: string;
+  game?: ArtworkGame;
   fallback?: string;
   badge?: string;
   progress?: number; // 0..1
@@ -387,8 +388,8 @@ export function CinemaStrip({
             onFocus={() => choose(f.key)}
             onClick={() => (open ? open(f.key) : choose(f.key))}
           >
-            {f.art ? (
-              <Artwork kind="thumbnail" src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
+            {f.art || f.game ? (
+              <Artwork game={f.game} kind="thumbnail" src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
             ) : (
               <span className="cn-frame-text">{f.text || f.label}</span>
             )}

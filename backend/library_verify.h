@@ -8,6 +8,7 @@ typedef void (*LibraryVerifyProgress)(int64_t bytes, void *context);
 int library_verify_copy(const char *source, const char *destination, dev_t source_device,
                         ino_t source_inode, atomic_bool *cancel, LibraryVerifyProgress progress,
                         void *context, char *error, size_t cap);
+int library_remove_copy(const char *path, const struct stat *expected, char *error, size_t cap);
 int library_source_identity(const char *path, struct stat *identity);
 bool library_source_unchanged(const char *path, const struct stat *expected);
 #endif

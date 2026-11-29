@@ -15,7 +15,11 @@ export interface AddonIdentity {
   requirements?: AddonRequirements;
   contents?: string[];
 }
-export interface Release extends AddonIdentity {
+interface ReleaseDay {
+  releaseDate: string | null;
+  releaseDateSource?: "atlas" | "padrino";
+}
+export interface Release extends AddonIdentity, ReleaseDay {
   platform?: "ps4" | "ps5";
   homebrew?: boolean;
   id: string;
@@ -30,6 +34,11 @@ export interface Release extends AddonIdentity {
   sizeEstimateExact?: boolean;
   provider: string;
   sourceId: SourceId;
+  pspkgListingId?: string;
+  pspkgContentKind?: PspkgContentKind;
+  pspkgGroup?: string;
+  pspkgLabel?: string;
+  pspkgExternalUrl?: string;
   torboxHost?: string;
   torboxHosts?: string[];
   torboxCached?: boolean;
@@ -47,17 +56,17 @@ export interface Release extends AddonIdentity {
   archivePassword?: string;
   extractedBytes?: number;
   notes?: string;
-  region?: "EUR" | "USA" | "JPN" | "ASIA" | null;
+  region?: "EUR" | "USA" | "JPN" | "ASIA" | "WORLD" | null;
   version: string | null;
   resolvedVersion?: string;
   filename: string;
   cover: string;
   hero: string;
+  thumbnail?: string;
   coverFallback?: string | null;
   heroFallback?: string | null;
   artworkLayout: "wide" | "ambient";
   publisher: string | null;
-  releaseDate: string | null;
   addedAt?: string | null;
   newOnOrbitRank?: number | null;
   insights?: import("./insights").GameInsights;
@@ -92,7 +101,7 @@ export interface Bundle {
   message: string;
   items: BundleItem[];
 }
-export interface Game extends AddonIdentity {
+export interface Game extends AddonIdentity, ReleaseDay {
   platform?: "ps4" | "ps5";
   homebrew?: boolean;
   id: string;
@@ -102,11 +111,11 @@ export interface Game extends AddonIdentity {
   description: string | null;
   cover: string;
   hero: string;
+  thumbnail?: string;
   coverFallback?: string | null;
   heroFallback?: string | null;
   artworkLayout: "wide" | "ambient";
   publisher: string | null;
-  releaseDate: string | null;
   addedAt: string | null;
   newOnOrbitRank?: number | null;
   insights?: import("./insights").GameInsights;
@@ -201,7 +210,17 @@ export interface Job extends AddonIdentity {
   autoInstall?: boolean;
   installAfter?: string;
 }
+export interface LibraryBuild {
+  releaseId: string;
+  version: string;
+  format: string;
+  provider: string;
+}
 export interface LibraryGame {
+  version?: string;
+  edition?: string;
+  availableVersion?: string;
+  versions?: LibraryBuild[];
   titleId: string;
   title: string;
   platform: "ps5" | "ps4" | "unknown";
@@ -218,12 +237,17 @@ export interface LibraryGame {
   installedSizeBytes: number | null;
   sizeBytes: number | null;
   sizeStatus: "ready" | "unknown" | "unavailable";
+  icon?: string;
   cover?: string;
   coverFallback?: string | null;
   /** Listed by Orbit because the running ShadowMount doesn't list installed PKGs. */
   foundByOrbit?: boolean;
 }
 export interface LibraryAction {
+  identity?: string;
+  releaseId?: string;
+  storageId?: string;
+  sourceKey?: string;
   id: string;
   action: string;
   titleId: string;
@@ -247,6 +271,10 @@ export interface StorageJob {
   cancelRequested: boolean;
 }
 export interface LibrarySnapshot {
+  replacement?: {
+    id: string; title: string; path: string; from: string; target: string;
+    phase: "removal" | "removed" | "transfer" | "install" | "verify"; native: boolean; status: string; error: string;
+  };
   status: "idle" | "ready" | "unavailable" | "unsupported" | "error";
   message: string;
   provider: string;
@@ -408,16 +436,21 @@ export const bytes = (n: number) => {
   }
 };
 
+export type PspkgContentKind = "game" | "addon" | "unknown";
+
 export interface PspkgChoice {
   id: string;
+  optionId?: string;
+  contentKind?: PspkgContentKind;
+  externalUrl?: string;
   gameName?: string;
   label: string;
   number: number;
   edition: string;
   titleId: string;
   version: string;
-  region: string;
-  format: string;
+  region: NonNullable<Release["region"]> | "";
+  format: Release["format"] | "";
   compression: string;
   reason: string;
   group?: string;

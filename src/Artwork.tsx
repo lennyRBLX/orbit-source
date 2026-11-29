@@ -1,45 +1,64 @@
-import { useEffect, useRef, useState, type ImgHTMLAttributes } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ImgHTMLAttributes } from "react";
 import { acquireArtwork, type ArtKind } from "./artworkCache";
 import { watchArtwork } from "./artworkVisibility";
+import { isGameArtwork, isLibraryIcon } from "./artworkRoute";
+import type { Game, LibraryGame } from "./types";
+
+export const LibraryIcons = createContext<ReadonlyMap<string, string>>(new Map());
+export type ArtworkGame = (Pick<Game, "releases"> | Pick<LibraryGame, "titleId">) &
+  Pick<LibraryGame, "cover" | "coverFallback">;
 
 type Props = Omit<
   ImgHTMLAttributes<HTMLImageElement>,
   "src" | "loading" | "fetchPriority"
 > & {
-  src: string;
+  src?: string;
+  game?: ArtworkGame;
   fallbackSrc?: string | null;
   priority?: boolean;
   kind?: ArtKind;
   imageRef?: { current: HTMLImageElement | null };
 };
-export function Artwork(props: Props) {
-  // A catalogue update starts a fresh attempt, even when this tile stays mounted.
-  return (
-    <ArtworkImage key={`${props.src}\n${props.fallbackSrc || ""}\n${props.kind || "cover"}`} {...props} />
-  );
+export function Artwork({ game, src, fallbackSrc, ...props }: Props) {
+  const icons = useContext(LibraryIcons);
+  const titleId = game && ("titleId" in game ? game.titleId : game.releases.find(r => icons.has(r.titleId))?.titleId);
+  const icon = titleId ? icons.get(titleId) : undefined;
+  const candidates = [...new Set([src, fallbackSrc, game?.cover, game?.coverFallback].filter(
+    (url): url is string => !!url && url !== "/orbit.svg" && !isLibraryIcon(url),
+  ))];
+  if (icon) candidates.push(icon);
+  return <ArtworkImage key={JSON.stringify([props.kind, ...candidates])} {...props} candidates={candidates} />;
 }
-function ArtworkImage({ src, fallbackSrc, priority = false, kind = "cover", imageRef, onError, ...props }: Props) {
+function ArtworkImage({ candidates, priority = false, kind = "cover", imageRef, onError, ...props }:
+  Omit<Props, "src" | "fallbackSrc" | "game"> & { candidates: string[] }) {
   const ref = useRef<HTMLImageElement>(null);
-  const [visible, setVisible] = useState(priority);
+  const [visible, setVisible] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [resolved, setResolved] = useState<string>();
   const load = priority || visible;
+  const source = candidates[attempt] || "/orbit.svg";
+  // The catalogue proxy can try two remote images in one request.
+  const next = candidates[attempt + 1];
+  const bundledFallback = source.startsWith("https://") && next?.startsWith("https://") ? next : undefined;
   useEffect(() => {
-    if (!load && ref.current)
-      return watchArtwork(ref.current, () => setVisible(true));
-  }, [load]);
+    if (!priority && ref.current)
+      return watchArtwork(ref.current, setVisible);
+  }, [priority]);
   useEffect(() => {
-    if (!load) return;
-    if (attempt > 1) { setResolved("/orbit.svg"); return; }
-    const source = attempt ? fallbackSrc || src : src;
-    if (!source.startsWith("https://")) { setResolved(source); return; }
+    if (!load) {
+      setResolved(undefined);
+      return;
+    }
+    if (!source.startsWith("https://") && !isGameArtwork(source) && !isLibraryIcon(source)) { setResolved(source); return; }
     let alive = true;
-    const request = acquireArtwork(source, attempt ? null : fallbackSrc, kind);
+    setResolved(undefined);
+    const request = acquireArtwork(source, bundledFallback, kind);
     request.ready.then(url => { if (alive) setResolved(url); }, () => {
-      if (alive) setResolved("/orbit.svg");
+      if (!alive) return;
+      setAttempt(attempt + (bundledFallback ? 2 : 1));
     });
     return () => { alive = false; request.release(); };
-  }, [load, src, fallbackSrc, kind, attempt]);
+  }, [load, source, bundledFallback, kind, attempt]);
   return (
     <img
       {...props}
@@ -49,8 +68,7 @@ function ArtworkImage({ src, fallbackSrc, priority = false, kind = "cover", imag
       fetchPriority={priority ? "high" : "auto"}
       onError={event => {
         if (onError) onError(event);
-        else if (!attempt && fallbackSrc && fallbackSrc !== src) setAttempt(1);
-        else { setAttempt(2); setResolved("/orbit.svg"); }
+        else if (source !== "/orbit.svg") setAttempt(attempt + 1);
       }}
     />
   );

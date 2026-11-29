@@ -177,7 +177,7 @@ void notify_update(const char *version) {
     pthread_mutex_unlock(&orbit.mutex);
     if (!fresh) return;
     char message[512];
-    fill(message, sizeof message, MESSAGE("Orbit {version} is available. Open Orbit to update."), "version", version);
+    fill(message, sizeof message, MESSAGE("Orbit {version} is available"), "version", version);
     deliver(NOTIFY_UPDATE_AVAILABLE, message, NTFY_UPDATE);
 }
 const char *notify_ntfy_test(void) {

@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Icon } from "./components";
+import { VersionActions } from "./LibraryVersions";
 import { Select } from "./Select";
 import { bytes, type LibraryDrive, type LibraryGame, type Storage } from "./types";
 import type { LibraryModel } from "./useLibrary";
@@ -253,11 +254,13 @@ export function GameActions({
   game,
   model,
   extra,
+  drives,
   driveCards = false,
   tiles,
 }: {
   game: LibraryGame;
   model: LibraryModel;
+  drives: Storage[];
   // More buttons for the same row (another interface's Details).
   extra?: ReactNode;
   // Show destinations as drive cards instead of a dropdown.
@@ -308,6 +311,7 @@ export function GameActions({
   }
   return (
     <div className={`library-game-actions${tiles ? " pn-game-actions" : ""}`}>
+      <VersionActions key={game.sourceKey} game={game} model={model} drives={drives} />
       <LibraryFeedback model={model} titleId={game.titleId} />
       {model.snapshot?.storageJob?.titleId === game.titleId && (
         <StorageProgress model={model} />
@@ -568,7 +572,7 @@ export function DriveGames({
       </p>
       <div className="storage-game-list">
         {games.map((g) => (
-          <button className="storage-game" key={g.titleId} onClick={() => openGame(g)}>
+          <button className="storage-game" key={g.sourceKey} onClick={() => openGame(g)}>
             <span>
               <strong><bdi>{g.title}</bdi></strong>
               <small>

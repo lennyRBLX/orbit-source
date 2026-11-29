@@ -1,6 +1,7 @@
 """Host tests for the Pegasus adapter, worker, durable cache and catalogue view."""
 
 import copy
+import gzip
 import http.server
 import json
 import os
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = json.loads((ROOT / "tests/fixtures/pegasus-catalog.json").read_text())
@@ -73,8 +75,11 @@ class FixtureServer(http.server.ThreadingHTTPServer):
 
 
 class Driver:
-    def __init__(self, directory, feed=None, second_feed=None):
+    def __init__(self, directory, feed=None, second_feed=None, art_origin=None, **fixtures):
         env = dict(os.environ)
+        env.update(fixtures)
+        if art_origin:
+            env["ORBIT_TEST_ART_ORIGIN"] = art_origin
         if feed:
             env["ORBIT_TEST_CATALOGUE_URL"] = feed
         if second_feed:
@@ -136,6 +141,32 @@ class RemoteCatalogueTests(unittest.TestCase):
                 args.append(f"LDFLAGS=-L{openssl}/lib")
         subprocess.run(args, cwd=ROOT, check=True)
 
+    def test_replacement_queue_survives_two_service_restarts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state.json"
+            with Driver(directory) as service:
+                self.assertEqual(service.command("save-replacement"), 0)
+            saved = json.loads(state.read_text())
+            self.assertEqual(saved["schema"], 9)
+            job = saved["jobs"][0]
+            for _ in range(2):
+                with Driver(directory) as service:
+                    self.assertEqual(service.command("resave-state"), 0)
+                restored = json.loads(state.read_text())["jobs"][0]
+                self.assertEqual(restored["libraryReplacement"], job["libraryReplacement"])
+                self.assertEqual(restored["status"], "paused")
+                self.assertTrue(restored["autoInstall"])
+                self.assertEqual(restored["id"], job["id"])
+            # A download interrupted after removal must become runnable again.
+            job["libraryReplacement"]["phase"] = "transfer"
+            job["status"] = "downloading"
+            state.write_text(json.dumps(saved))
+            with Driver(directory) as service:
+                self.assertEqual(service.command("resave-state"), 0)
+            resumed = json.loads(state.read_text())["jobs"][0]
+            self.assertEqual(resumed["status"], "queued")
+            self.assertEqual(resumed["libraryReplacement"]["phase"], "transfer")
+
     def test_padrino_snapshot_adds_ps4_and_ps5_games_without_replacing_orbit(self):
         with tempfile.TemporaryDirectory() as directory, Driver(directory) as service:
             state = source(service.command("show"), "padrino")
@@ -151,6 +182,110 @@ class RemoteCatalogueTests(unittest.TestCase):
             self.assertTrue(any(row["gameId"].startswith("rs-padrino-") and row["cover"] for row in rows))
             self.assertFalse(any(row.get("homebrew") or row.get("archivePassword") or
                                  "zstd" in row["filename"].lower() for row in rows))
+
+    def test_padrino_browse_title_and_artwork_routes(self):
+        with FixtureServer() as server, tempfile.TemporaryDirectory() as directory:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with Driver(directory, art_origin=f"http://127.0.0.1:{server.server_port}") as service:
+                    rows = service.command("catalogue")
+                    game = next(row for row in rows if row["titleId"] == "PPSA38500")
+                    self.assertEqual(game["title"], "Grand Theft Auto VI")
+                    self.assertIn("Leonida", game["description"])
+                    self.assertEqual(game["artworkLayout"], "wide")
+                    self.assertNotEqual(game["thumbnail"], game["hero"])
+                    cover = urlsplit(game["cover"]).path
+                    fallback = urlsplit(game["coverFallback"]).path
+                    thumb = urlsplit(game["thumbnail"]).path
+                    server.downloads[cover] = (404, {}, b"")
+                    for path in (fallback, thumb):
+                        server.downloads[path] = (200, {}, b"\x89PNG\r\n\x1a\nimage fixture")
+                    for query in [dict(url=game["cover"], fallback=game["coverFallback"], kind="cover"),
+                                  dict(gameId=game["gameId"], kind="thumbnail")]:
+                        for _ in range(100):
+                            status = service.command("art", **query)
+                            if status != 202:
+                                break
+                            time.sleep(0.02)
+                        self.assertEqual(status, 200)
+                    self.assertEqual(server.paths, [cover, fallback, thumb])
+                    self.assertEqual(service.command("art", url="https://example.org/unlisted.jpg", kind="cover"), 404)
+            finally:
+                server.shutdown()
+
+    def test_patch_artwork_fills_only_missing_images_and_reuses_the_cache(self):
+        with FixtureServer() as server, tempfile.TemporaryDirectory() as directory:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            name = "Blue & Gold"
+            server.downloads["/ps5/ps5-games-list"] = (200, {"Content-Type": "text/html"},
+                b'<a href="/ps5/blue-gold-123.html">Blue &amp; Gold</a>'
+                b'<a href="/ps5/blue-gold-456.html">Blue &amp; Gold II</a>')
+            for term, tid, site in (("Blue%20%26%20Gold", "PPSA99999", "prosperopatches"),
+                                    ("CUSA00003", "CUSA00003", "orbispatches")):
+                path = f"/titles/{tid}_{'a' * 64}/icon0.webp"
+                icon = f"https://cdn.{site}.com{path}"
+                result = {"name": name, "titleid": tid, "icon": icon}
+                results = [dict(result, titleid="CUSA22222", name="Other edition"),
+                           dict(result, icon="https://unlisted.example/art"), result]
+                server.downloads["/api/internal/search?term=" + term] = (200, {"Content-Type": "application/json"},
+                    json.dumps({"success": True, "results": results}).encode())
+                server.downloads[path] = (200, {}, b"RIFF\0\0\0\0WEBPfixture")
+            # A search can return an earlier game in the same series.
+            server.downloads["/api/internal/search?term=Blue%20%26%20Gold%20II"] = (
+                server.downloads["/api/internal/search?term=Blue%20%26%20Gold"])
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with Driver(directory, art_origin=origin, ORBIT_TEST_PSPKG_PS5_URL=origin + "/ps5/",
+                            ORBIT_TEST_ORBISPATCHES_URL=origin, ORBIT_TEST_PROSPEROPATCHES_URL=origin) as service:
+                    self.assertEqual(service.command("start"), 0)
+                    service.idle()
+                    rows = service.command("catalogue")
+                    ps4 = next(r for r in rows if r["titleId"] == "CUSA00003" and
+                               r.get("thumbnail", "").startswith("/api/v1/art/rs-padrino-"))
+                    ps5 = next(r for r in rows if r["title"] == name)
+                    sequel = next(r for r in rows if r["title"] == name + " II")
+                    self.assertTrue(ps4["cover"].startswith("https://"))
+                    self.assertFalse(any("/search?" in path for path in server.paths))
+                    for row, kind, expected in ((ps4, "thumbnail", 200), (ps5, "cover", 200),
+                                                (ps5, "thumbnail", 200), (sequel, "cover", 502)):
+                        route = row[kind]
+                        self.assertTrue(route.startswith("/api/v1/art/"))
+                        game_id, route_kind = route.split("/")[-2:]
+                        self.assertEqual(route_kind, kind)
+                        for _ in range(100):
+                            status = service.command("art", gameId=game_id, kind=kind, catalogueOnly=True)
+                            if status != 202:
+                                break
+                            time.sleep(0.02)
+                        self.assertEqual(status, expected)
+                    self.assertEqual(service.command("art", gameId=sequel["gameId"], kind="cover"), 200)
+                    self.assertEqual(service.command("art", gameId="unknown-game", kind="cover"), 404)
+                    self.assertCountEqual([p for p in server.paths if "/search?" in p],
+                                          ["/api/internal/search?term=" + term for term in
+                                           ("CUSA00003", "Blue%20%26%20Gold", "Blue%20%26%20Gold%20II")])
+                    self.assertEqual(sum(p.endswith("/icon0.webp") for p in server.paths), 2)
+            finally:
+                server.shutdown()
+
+    def test_catalogue_resolves_release_dates_for_curated_and_community_options(self):
+        atlas = json.loads((ROOT / "catalog/atlas-release-dates.json").read_text())
+        snapshot = json.loads(gzip.decompress((ROOT / "catalog/padrino.json.gz").read_bytes()))
+        padrino = dict(snapshot["otherReleaseDates"])
+        padrino.update((p["titleId"], p["releaseDate"]) for p in snapshot["packages"] if p.get("releaseDate"))
+        seen = set()
+        with tempfile.TemporaryDirectory() as directory, Driver(directory) as service:
+            for row in service.command("catalogue"):
+                tid = row["titleId"]
+                origin = "atlas" if tid in atlas else "padrino" if tid in padrino else None
+                self.assertEqual(row.get("releaseDateSource"), origin, tid)
+                if origin:
+                    self.assertEqual(row["releaseDate"], atlas.get(tid) or padrino[tid], tid)
+                if row.get("releaseDate"):
+                    seen.add((row["sourceId"] == "remote", origin))
+        for origin in ("atlas", "padrino", None):
+            self.assertIn((False, origin), seen)
+        for origin in ("atlas", "padrino"):
+            self.assertIn((True, origin), seen)
 
     def test_padrino_file_formats_and_zstd_filter(self):
         with tempfile.TemporaryDirectory() as directory, Driver(directory) as service:
@@ -863,13 +998,47 @@ class RemoteCatalogueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, Driver(directory) as service:
             links = service.command("pspkg-links", html=html)
             self.assertEqual([row["filterReason"] for row in links],
-                             ["", "", "unsupported-format", "multipart", "unsupported-category", "", ""])
+                             ["", "", "unsupported-format", "multipart", "", "", ""])
+            self.assertEqual(links[4]["contentKind"], "addon")
+            self.assertTrue(links[4]["metadataEligible"])
             self.assertEqual(links[0]["titleId"], "PPSA12345")
             self.assertEqual(links[0]["version"], "2.31")
             self.assertEqual(links[0]["sizeEstimateBytes"], 54_250_000_000)
             self.assertIn("ZSTD", links[2]["edition"])
             self.assertEqual([row["filename"] for row in links[-2:]], ["Game.ffpfs", "Game.ffpkg"])
             self.assertEqual([row["format"] for row in links[-2:]], ["FFPFS", "FFPKG"])
+
+    def test_pspkg_classifies_scoped_groups_bundles_and_unlabelled_mirrors(self):
+        html = ('<section class="dpx-edition"><header><span class="dpx-edition-title">'
+                'The Last of Us Part II · Game + DLC</span></header><div class="dpx-edition-body">'
+                '<a href="https://rootz.so/d/bundle">Mirror</a>'
+                '<div><h4 class="dpx-group-label">Backports</h4>'
+                '<a href="https://rootz.so/d/backport" download="Game.pkg">Download Game</a></div>'
+                '<p>DLC <a href="https://rootz.so/d/dlc-mirror">Mirror</a></p>'
+                '<a href="https://rootz.so/d/patch" download="Title-Patch.pkg">Mirror</a>'
+                '<a href="https://rootz.so/d/game">Mirror</a></div></section>'
+                '<section class="dpx-edition-body"><a href="https://rootz.so/d/misc">Mirror</a></section>')
+        with tempfile.TemporaryDirectory() as directory, Driver(directory) as service:
+            rows = service.command("pspkg-links", html=html)
+            self.assertEqual([r["contentKind"] for r in rows], ["game", "addon", "addon", "addon", "game", "unknown"])
+            self.assertTrue(all(r["metadataEligible"] for r in rows))
+            self.assertEqual(rows[1]["group"], "Backports")
+            self.assertNotIn("group", rows[-2])
+            self.assertNotIn("edition", rows[-1])
+            many = '<section class="dpx-edition-body">' + ''.join(
+                f'<a href="https://rootz.so/d/mirror-{i}">Mirror</a>' for i in range(75)) + '</section>'
+            self.assertEqual(len(service.command("pspkg-links", html=many)), 75)
+            handoff = "/ps5/download.php?link_id=12&amp;game_id=123&amp;edition_id=3"
+            external = "https://mega.nz/file/example#fixture-key"
+            scoped = (f'<section class="dpx-edition-body"><a href="{handoff}">Mirror</a>'
+                      f'<a href="{handoff.replace("game_id=123", "game_id=999")}">Other title</a>'
+                      f'<a href="{external}">MEGA</a><a href="https://127.0.0.1/private">Other</a></section>')
+            bound, manual = service.command("pspkg-links", html=scoped)
+            self.assertTrue(bound["intermediate"])
+            self.assertFalse(bound["metadataEligible"])
+            self.assertEqual(manual["url"], external)
+            self.assertTrue(manual["externalPage"])
+            self.assertFalse(manual["metadataEligible"])
 
     def test_pspkg_filters_ads_in_public_and_verified_html(self):
         provider = "https://vikingfile.com/f/game123456"
@@ -942,6 +1111,14 @@ class RemoteCatalogueTests(unittest.TestCase):
             self.assertTrue(saved["valid"])
             self.assertEqual((saved["browserUrl"], saved["providerPage"], saved["torboxUrl"]),
                              (url, provider, provider))
+            for alias in ("v1kingf1le.online", "vik1ngf1le.online", "vikingfile.com"):
+                with self.subTest(alias=alias):
+                    page = f"https://{alias}/f/54VHFcPHGM"
+                    saved = service.command("pspkg-job-page", source="pspkg-ps5", entry=entry, url=page)
+                    self.assertTrue(saved["valid"])
+                    self.assertEqual(saved["providerPage"], page)
+                    self.assertEqual(saved["torboxHost"], "vikingfile.com")
+                    self.assertEqual(saved["torboxUrl"], "https://vikingfile.com/f/54VHFcPHGM")
             self.assertFalse(service.command("pspkg-job-page", source="pspkg-ps5", entry=entry,
                                              url=provider + "?private=secret")["valid"])
 

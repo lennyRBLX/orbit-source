@@ -84,6 +84,7 @@ export function CrossbarList({
     if (Math.abs(e.deltaY) < 8) return;
     move(e.deltaY > 0 ? 1 : -1);
   }
+  let focusableIndex = 0;
   return (
     <div className="xb-track" onKeyDown={key} onWheel={wheel}>
       <div className="xb-rail" ref={rail} role="list" aria-label={ariaLabel} style={{ transform: `translateY(${-shift}px)` }}>
@@ -94,7 +95,7 @@ export function CrossbarList({
                 {row.label}
               </p>
             );
-          const index = focusable.indexOf(row);
+          const index = focusableIndex++;
           const focused = row.key === focusedKey;
           return (
             <div

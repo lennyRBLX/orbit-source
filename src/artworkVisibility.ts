@@ -1,6 +1,6 @@
 /* One observer for all covers. Withhold off-screen URLs even in browsers that
  * ignore native image lazy loading, so a long rail cannot flood the connection. */
-const waiting = new Map<Element, () => void>();
+const waiting = new Map<Element, (visible: boolean) => void>();
 let observer: IntersectionObserver | undefined;
 let listening = false;
 let frame = 0;
@@ -22,7 +22,7 @@ function reveal(element: Element) {
   if (!load) return;
   waiting.delete(element);
   observer?.unobserve(element);
-  load();
+  load(true);
   cleanup();
 }
 function checkVisible() {
@@ -45,18 +45,19 @@ function checkVisible() {
 function schedule() {
   if (!frame) frame = requestAnimationFrame(checkVisible);
 }
-export function watchArtwork(element: Element, load: () => void) {
+export function watchArtwork(element: Element, load: (visible: boolean) => void) {
   waiting.set(element, load);
   if (typeof IntersectionObserver !== "undefined") {
     observer ||= new IntersectionObserver(
       (entries) =>
         entries.forEach((entry) => {
-          if (entry.isIntersecting) reveal(entry.target);
+          waiting.get(entry.target)?.(entry.isIntersecting);
         }),
       { rootMargin: "180px" },
     );
     observer.observe(element);
   } else {
+    // Keep the geometry fallback one-shot so deep lists do not remeasure every loaded tile.
     if (!listening) {
       window.addEventListener("scroll", schedule, {
         capture: true,

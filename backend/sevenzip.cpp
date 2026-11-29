@@ -168,7 +168,7 @@ static int decode(int fd, const char *kind, const char *password, const SevenCal
     }
     std::vector<Entry> entries;
     std::vector<UInt32> included;
-    entries.reserve(count);
+    if (!inspect) entries.reserve(count);
     for (UInt32 i = 0; i < count; ++i) {
         if (ctx.poll() != S_OK) return ctx.result;
         CPropVariant p, size, mode, attr;
@@ -190,10 +190,12 @@ static int decode(int fd, const char *kind, const char *password, const SevenCal
         bool unsafe = (type && type != S_IFREG && type != S_IFDIR) ||
             flag(arc, i, kpidSymLink) || flag(arc, i, kpidHardLink) ||
             flag(arc, i, kpidIsAltStream) || flag(arc, i, kpidIsAnti);
-        entries.push_back({std::string(path.Ptr(), path.Len()), bytes, directory});
         int check = cb->check(user, path.Ptr(), bytes, directory, unsafe);
-        if (!check) included.push_back(i);
-        else if (check != 2) return check;
+        if (check && check != 2) return check;
+        if (!inspect) {
+            entries.push_back({std::string(path.Ptr(), path.Len()), bytes, directory});
+            if (!check) included.push_back(i);
+        }
     }
     if (inspect) { arc->Close(); return 0; }
     auto *extractor = new Extract; extractor->ctx = &ctx; extractor->entries = &entries;
