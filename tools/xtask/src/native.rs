@@ -398,7 +398,8 @@ pub fn libraries(platform: &str) -> Result<()> {
                 .arg(format!("-j{}", jobs()))
                 .args(["libbz2.a", "CFLAGS=-O2 -D_FILE_OFFSET_BITS=64"])
                 .arg(format!("CC={}", compiler(platform, "clang")?.display()))
-                .arg(format!("AR={}", compiler(platform, "ar")?.display())))?;
+                .arg(format!("AR={}", compiler(platform, "ar")?.display()))
+                .arg(format!("RANLIB={}", compiler(platform, "ranlib")?.display())))?;
             fs::copy(
                 temp.path().join("bzlib.h"),
                 installed.join("include/bzlib.h"),
