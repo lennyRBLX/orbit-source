@@ -232,7 +232,11 @@ export function useController(back: () => void, consoleBrowser = false) {
       const dx = pointerPosition ? position.x - pointerPosition.x : e.movementX || 0;
       const dy = pointerPosition ? position.y - pointerPosition.y : e.movementY || 0;
       const distance = dx * dx + dy * dy;
-      if (distance > 0 && (!navigationOwned || distance >= 16)) {
+      // Some browsers report no movement delta for the first mouse event.
+      const firstMouseMove = !pointerPosition && e.isTrusted &&
+        (!("pointerType" in e) || e.pointerType === "mouse") &&
+        (!onConsole.current || !navigationOwned);
+      if (firstMouseMove || (distance > 0 && (!navigationOwned || distance >= 16))) {
         pointerPosition = position;
         pointer();
       } else if (!pointerPosition) pointerPosition = position;

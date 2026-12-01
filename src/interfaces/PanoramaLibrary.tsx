@@ -3,11 +3,12 @@
 // its details). The Files tab holds the drives, their games and folders
 // (PanoramaFiles.tsx). Actions, confirmations and the scan are Library's own.
 import { useRef, type ReactNode } from "react";
-import { bytes, type LibraryGame, type Storage } from "../types";
+import type { LibraryGame, Storage } from "../types";
 import type { LibraryModel } from "../useLibrary";
 import { formatDate, formatNumber, placeName, t } from "../i18n";
 import { Select } from "../Select";
 import { GameActions, LibraryFeedback, StorageProgress } from "../LibraryActions";
+import { LibraryStorageFacts } from "../LibraryStorageFacts";
 import { Glyph } from "./Glyph";
 import { PnGroup, PnTile } from "./PanoramaParts";
 import { PanoramaFiles } from "./PanoramaFiles";
@@ -225,32 +226,7 @@ export function PanoramaLibrary({
                   <dt>{t("Format")}</dt>
                   <dd>{current.format}</dd>
                 </div>
-                <div>
-                  <dt>{t("Source path")}</dt>
-                  <dd className="library-path">{current.path || t("Not reported")}</dd>
-                </div>
-                {current.runtimePath && current.runtimePath !== current.path && (
-                  <div>
-                    <dt>{t("Game path")}</dt>
-                    <dd className="library-path">{current.runtimePath}</dd>
-                  </div>
-                )}
-                <div>
-                  <dt>{t("Source size")}</dt>
-                  <dd>
-                    {current.sizeBytes !== null
-                      ? bytes(current.sizeBytes)
-                      : current.sizeStatus === "unavailable"
-                        ? t("Unavailable")
-                        : model.snapshot?.measuring
-                          ? t("Measuring…")
-                          : t("Not measured")}
-                  </dd>
-                </div>
-                <div>
-                  <dt>{t("Size reported by console")}</dt>
-                  <dd>{current.installedSizeBytes === null ? t("Not reported") : bytes(current.installedSizeBytes)}</dd>
-                </div>
+                <LibraryStorageFacts game={current} measuring={model.snapshot?.measuring} />
               </dl>
               {current.foundByOrbit && (
                 <p className="pn-details-note">

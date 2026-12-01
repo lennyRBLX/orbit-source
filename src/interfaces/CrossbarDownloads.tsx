@@ -6,9 +6,9 @@ import { useEffect, useState, type ReactNode } from "react";
 import { bytes, formatLabel, type Game, type Job, type Storage, type System } from "../types";
 import { formatNumber, placeName, t, tn } from "../i18n";
 import { chainMessage } from "../Installation";
-import { Artwork } from "../Artwork";
+import { Artwork, downloadArtwork } from "../Artwork";
 import { downloadFirmwareNote } from "../firmware";
-import { jobActions, progressOf, retryWait, statusLabels, timeLeft, type DownloadView, type JobAction, type JobCommand } from "../jobs";
+import { jobActions, jobIdentity, jobStatusWithRemoval, jobTiming, jobVerificationLabel, progressOf, type DownloadView, type JobAction, type JobCommand } from "../jobs";
 import { CrossbarList, type XbRow } from "./CrossbarList";
 import { Glyph, type GlyphName } from "./Glyph";
 import { Ring } from "./Ring";
@@ -41,7 +41,7 @@ export function CrossbarDownloads({
   view,
   setView,
   targetId,
-  gameByRelease,
+  gameForJob,
   drives,
   power,
   busy,
@@ -61,7 +61,7 @@ export function CrossbarDownloads({
   view: DownloadView;
   setView: (view: DownloadView) => void;
   targetId: string | null;
-  gameByRelease: Map<string, Game>;
+  gameForJob: (job: Job) => Game | undefined;
   drives: Storage[];
   power?: System["power"];
   busy: string;
@@ -97,28 +97,18 @@ export function CrossbarDownloads({
     </button>
   );
   const jobRow = (job: Job): XbRow => {
-    const game = gameByRelease.get(job.releaseId);
-    const release = game?.releases.find((r) => r.id === job.releaseId);
+    const game = gameForJob(job);
+    const { release, title } = jobIdentity(job, game);
     const drive = drives.find((d) => d.id === job.storageId);
-    const title = game?.title || job.title || job.filename;
     const { extracting, done, total, percent } = progressOf(job);
-    const seconds = Math.max(0, Math.ceil(job.retryAt - Date.now() / 1000));
     const actions = jobActions(job, { busy: !!busy, drives, queuePositions, power });
-    const status = job.removingFiles ? t("Deleting downloaded files…") : job.removalError ? t(job.removalError) : t(statusLabels[job.status] || job.status);
-    const verified = job.verification === "sha256" ? t("SHA-256 verified") : t("Size verified");
+    const status = jobStatusWithRemoval(job);
     const lost = !drive && job.status !== "complete";
-    const timing =
-      job.status === "retrying"
-        ? seconds > 0
-          ? retryWait(seconds)
-          : t("Waiting to retry…")
-        : job.speed > 0
-          ? timeLeft(bytes(job.speed), (total - done) / job.speed)
-          : "";
+    const timing = jobTiming(job, done, total);
     // The focused card's first line, as in Store's row: where it comes from, or why it stopped.
     const meta =
       job.status === "complete"
-        ? [status, verified, bytes(job.total)].join(" · ")
+        ? [status, jobVerificationLabel(job), bytes(job.total)].join(" · ")
         : job.status === "error"
           ? [status, job.error && t(job.error)].filter(Boolean).join(" · ")
           : [
@@ -152,7 +142,7 @@ export function CrossbarDownloads({
       render: (focused) => (
         <>
           <span className="xb-row-art">
-            <Artwork game={job} src={game?.cover} fallbackSrc={game?.coverFallback} alt="" decoding="async" referrerPolicy="no-referrer" />
+            <Artwork game={downloadArtwork(job, game)} alt="" decoding="async" referrerPolicy="no-referrer" />
           </span>
           <span className="xb-row-text">
             <span className="xb-row-title">{title}</span>
@@ -309,7 +299,7 @@ export function CrossbarDownloads({
   const projected = drives.find((d) => d.external) || drives[0];
   // Failed: the download that needs its archive password, as the design's card.
   const locked = view === "Failed" ? list.find((j) => j.canEnterArchivePassword) : undefined;
-  const lockedTitle = locked && (gameByRelease.get(locked.releaseId)?.title || locked.title || locked.filename);
+  const lockedTitle = locked && (locked.title || gameForJob(locked)?.title || locked.filename);
   const lockedActions = locked ? jobActions(locked, { busy: !!busy, drives, queuePositions, power }) : [];
   return (
     <section className="xb-page xb-downloads">

@@ -3,7 +3,7 @@ import { InstallationDialog, InstallationSummary, installationLabel } from "./In
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, Modal } from "./components";
 import { QueuePosition } from "./QueuePosition";
-import { Artwork } from "./Artwork";
+import { Artwork, downloadArtwork } from "./Artwork";
 import { PowerJobDialog } from "./PowerSetting";
 import { HistoryRemoval } from "./HistoryRemoval";
 import { AddLinks } from "./AddLinks";
@@ -20,7 +20,7 @@ import { formatNumber, placeName, t, tn } from "./i18n";
 import { useInterfacePrefs } from "./interfaces/choice";
 import { CrossbarDownloads } from "./interfaces/CrossbarDownloads";
 import { PanoramaDownloads } from "./interfaces/PanoramaDownloads";
-import { powerJobAction, inactive, retryWait, statusLabels, timeLeft, unpackShort, waiting, type DownloadView } from "./jobs";
+import { inactive, jobIdentity, jobStatusLabel, jobTiming, jobVerificationLabel, powerJobAction, progressOf, running, unpackShort, waiting, type DownloadView } from "./jobs";
 export function Downloads({
   jobs,
   games,
@@ -106,10 +106,21 @@ export function Downloads({
       ?.querySelector<HTMLButtonElement>("button")
       ?.focus({ preventScroll: true });
   }, [targetId, view]);
-  const gameByRelease = useMemo(() => {
+  const gameForJob = useMemo(() => {
     const byRelease = new Map<string, Game>();
-    for (const game of games) for (const r of game.releases) byRelease.set(r.id, game);
-    return byRelease;
+    const byGame = new Map<string, Game>();
+    const byTitle = new Map<string, Game>();
+    for (const game of games) {
+      byGame.set(game.id, game);
+      for (const release of game.releases) {
+        byRelease.set(release.id, game);
+        if (game.addonId) continue;
+        for (const id of [release.titleId, ...(release.titleIds ?? [])])
+          if (id && !byTitle.has(id)) byTitle.set(id, game);
+      }
+    }
+    return (job: Job) => byRelease.get(job.releaseId) ?? byGame.get(job.gameId)
+      ?? byGame.get(job.baseGameId || "") ?? byTitle.get(job.titleId);
   }, [games]);
   const { groups, queuePositions } = useMemo(() => {
     const groups: Record<DownloadView, Job[]> = { Active: [], Finished: [], Failed: [], Cancelled: [] };
@@ -277,7 +288,7 @@ export function Downloads({
           setMessage("");
         }}
         targetId={targetId}
-        gameByRelease={gameByRelease}
+        gameForJob={gameForJob}
         drives={drives}
         power={power}
         busy={busy}
@@ -307,7 +318,7 @@ export function Downloads({
         groups={groups}
         queuePositions={queuePositions}
         targetId={targetId}
-        gameByRelease={gameByRelease}
+        gameForJob={gameForJob}
         drives={drives}
         power={power}
         concurrent={concurrent}
@@ -436,31 +447,11 @@ export function Downloads({
       ) : (
         <div className="queue">
           {groups[view].map((j) => {
-            const g = gameByRelease.get(j.releaseId),
-              r = g?.releases.find((r) => r.id === j.releaseId);
-            const title = g?.title || j.title || j.filename;
-            const active = [
-              "queued",
-              "downloading",
-              "retrying",
-              "verifying",
-              "waiting-extraction",
-              "inspecting",
-              "extracting",
-            ].includes(j.status);
-            // While extracting, progress is the extraction's.
-            const extracting = j.status === "extracting";
-            const done = extracting ? j.extracted || 0 : j.received,
-              total = extracting ? j.extractTotal || 0 : j.total;
-            const progress =
-              total > 0
-                ? Math.min(100, Math.max(0, (100 * done) / total))
-                : 0;
+            const g = gameForJob(j);
+            const { release, title } = jobIdentity(j, g);
+            const active = running(j);
+            const { extracting, done, total, percent: progress } = progressOf(j);
             const position = queuePositions.get(j.id) ?? -1;
-            const seconds = Math.max(
-              0,
-              Math.ceil(j.retryAt - Date.now() / 1000),
-            );
             const drive = drives.find((d) => d.id === j.storageId);
             return (
               <article
@@ -472,10 +463,7 @@ export function Downloads({
                 aria-label={title}
               >
                 <Artwork
-                  game={j}
-                  src={g?.cover}
-                  fallbackSrc={g?.coverFallback}
-                  className={g ? undefined : "queue-placeholder"}
+                  game={downloadArtwork(j, g)}
                   alt=""
                   decoding="async"
                   referrerPolicy="no-referrer"
@@ -485,11 +473,11 @@ export function Downloads({
                     <h2>{title}</h2>
                     <span className={`status ${j.status}`}>
                       {j.status === "complete" && <Icon name="check" />}{" "}
-                      {t(statusLabels[j.status] || j.status)}
+                      {jobStatusLabel(j)}
                     </span>
                   </div>
                   <p>
-                    {r && `${releaseProvider(r)} · `}
+                    {release && `${releaseProvider(release)} · `}
                     {`${formatLabel(j)} · `}
                     {j.sourceId === "link" && `${j.linkHost || t("Your link")} · `}
                     {j.delivery === "torbox" && `${t("via TorBox")} · `}
@@ -514,19 +502,11 @@ export function Downloads({
                       })}
                     </span>
                     <span>
-                      {j.status === "retrying"
-                        ? seconds > 0
-                          ? retryWait(seconds)
-                          : t("Waiting to retry…")
-                        : j.speed > 0
-                          ? timeLeft(bytes(j.speed), (total - done) / j.speed)
-                          : j.status === "complete"
-                            ? j.verification === "sha256"
-                              ? t("SHA-256 verified")
-                              : t("Size verified")
-                            : t("{size} remaining", {
-                                size: bytes(Math.max(0, j.total - j.received)),
-                              })}
+                      {jobTiming(j, done, total) ?? (j.status === "complete"
+                        ? jobVerificationLabel(j)
+                        : t("{size} remaining", {
+                            size: bytes(Math.max(0, j.total - j.received)),
+                          }))}
                     </span>
                   </div>
                   {j.deliveryPhase &&

@@ -25,14 +25,7 @@ pub const CASES: &[Case] = &[
         "html_size_fixtures_cover_provider_markup_units_and_failures",
         html_sizes,
     ),
-    (
-        "buzzheavier_metadata_uses_the_download_button_size",
-        buzz_size,
-    ),
-    (
-        "buzzheavier_recovery_notice_marks_the_file_missing",
-        buzz_recovery,
-    ),
+    ("buzzheavier_metadata_and_recovery_notice", buzzheavier),
     (
         "metadata_batches_cover_all_releases_on_selected_title",
         metadata_batches,
@@ -355,6 +348,7 @@ fn rootz(suite: &Suite) -> Result<()> {
         ("active", true, "found", size, true),
         ("deleted", true, "missing", 0, false),
         ("failed", false, "parse-no-size", 0, false),
+        ("redirected", true, "parse-no-size", 0, false),
     ];
     for (id, success, _, _, _) in cases {
         let flight = format!(
@@ -368,10 +362,15 @@ fn rootz(suite: &Suite) -> Result<()> {
                 json!([1, flight])
             )),
         );
-        server.download(format!("/api/files/download-by-short?shortId={id}"), Reply::json(json!({"success":success,"data":{
-            "url":null,"fileName":"Fixture.rar","size":size,"mimeType":"application/vnd.rar",
-            "status":if id=="deleted" {"deleted"} else {"active"},"downloadAllowed":id!="deleted",
-        }})));
+        let reply = if id == "redirected" {
+            Reply::new(302, []).header("Location", "/api/files/unexpected-redirect")
+        } else {
+            Reply::json(json!({"success":success,"data":{
+                "url":null,"fileName":"Fixture.rar","size":size,"mimeType":"application/vnd.rar",
+                "status":if id=="deleted" {"deleted"} else {"active"},"downloadAllowed":id!="deleted",
+            }}))
+        };
+        server.download(format!("/api/files/download-by-short?shortId={id}"), reply);
     }
     let dir = tempfile::tempdir()?;
     let service = suite.driver(dir.path())?;
@@ -816,7 +815,7 @@ fn html_sizes(suite: &Suite) -> Result<()> {
     Ok(())
 }
 
-fn buzz_size(suite: &Suite) -> Result<()> {
+fn buzzheavier(suite: &Suite) -> Result<()> {
     let server = Fixture::new()?;
     let path = "/pspkg-provider/buzzheavier.com/fixture12345";
     let exact_path = format!("{path}-exact");
@@ -875,14 +874,10 @@ fn buzz_size(suite: &Suite) -> Result<()> {
             .collect::<Vec<_>>(),
         cases.map(|(path, ..)| (path, "HTTP/1.1"))
     );
-    Ok(())
-}
 
-fn buzz_recovery(suite: &Suite) -> Result<()> {
-    let server = Fixture::new()?;
     let deleted = "/pspkg-provider/buzzheavier.com/deleted";
     let live = "/pspkg-provider/buzzheavier.com/live";
-    let other = "/metadata/other";
+    let other = "/metadata/recovery-notice";
     let notice = "<p>Try <strong>recovering this file</strong>.</p><p>File size: 1 MB</p><button>Download file</button>";
     server.download(deleted, Reply::html(notice));
     server.download(
@@ -890,8 +885,6 @@ fn buzz_recovery(suite: &Suite) -> Result<()> {
         Reply::html("<h1>Try recovering this file.pkg</h1><p>File size: 1 MB</p>"),
     );
     server.download(other, Reply::html(notice));
-    let dir = tempfile::tempdir()?;
-    let service = suite.driver(dir.path())?;
     assert_eq!(
         call!(service, "metadata-page", url = server.url(deleted)),
         json!({"status":"missing","sizeBytes":0,"exact":false})

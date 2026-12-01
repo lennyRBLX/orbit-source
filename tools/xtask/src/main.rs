@@ -38,11 +38,11 @@ const USAGE: &str = "Usage: cargo xtask GROUP COMMAND
   console   trace RECEIVER [--port PORT] [--launcher-imports-only]
             send ELF --host HOST [--port PORT] --confirm-console-execution
             benchmark --host HOST --confirm-console-execution [--extended | --follow-up | --long-confirm]
-  deps      bootstrap | sqlite | patch-7zip | libraries PLATFORM | 7zip PLATFORM | unrar PLATFORM
+  deps      bootstrap | sqlite | libraries PLATFORM
   embed     assets | ca | launcher | messages
-  web       build | dev
-  build     payload
-  test      launcher | library-replacement | links | icons | catalog [FILTER]
+  web       build | dev | safari
+  build     payload  (Rust 1.100+ with rust-src)
+  test      archives | launcher | library-replacement | links | icons | announcements | support | catalog [FILTER]
   i18n      extract | check
   research  dlps --output FILE [--start-id ID --end-id ID | --browser-captures FILE]
   release   check | package [--review]";
@@ -92,17 +92,19 @@ fn main() -> Result<()> {
         ["web", "build"] => web::build(),
         ["build", "payload"] => native::payload(),
         ["web", "dev"] => web::dev(),
+        ["web", "safari"] => web::safari(),
         ["deps", "bootstrap"] => dependencies::bootstrap(),
         ["deps", "sqlite"] => dependencies::sqlite(),
-        ["deps", "patch-7zip"] => dependencies::patch_decoder(),
         ["deps", "libraries", platform] => native::libraries(platform),
-        ["deps", kind @ ("7zip" | "unrar"), platform] => native::decoder(kind, platform),
         ["embed", "launcher"] => embed::launcher(),
         ["embed", "messages"] => embed::messages(),
         ["embed", "assets"] => embed::assets(),
         ["embed", "ca"] => embed::ca(),
+        ["test", "archives"] => native::test_archives(),
         ["test", "icons"] => integration::icons(),
         ["test", "links"] => integration::links(),
+        ["test", "announcements"] => integration::announcements(),
+        ["test", "support"] => integration::support(),
         ["test", "launcher"] => host_tests::launcher(),
         ["test", "library-replacement"] => host_tests::replacement(),
         ["test", "catalog"] => catalog_tests::run(None),

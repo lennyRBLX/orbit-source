@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, setToken } from "./api";
-import { groupGames } from "./catalog";
+import { groupGames } from "./catalog/categorize";
 import { t } from "./i18n";
 import { useSnapshot } from "./useSnapshot";
-import type { SavedFilter } from "./browse";
 import type {
   Bundle,
   BrowserSession,
@@ -13,6 +12,15 @@ import type {
   Storage,
   System,
 } from "./types";
+
+type Activity = {
+  downloads: Job[];
+  storage: Storage[];
+  favorites: string[];
+  browser: BrowserSession;
+  bundle?: Bundle;
+};
+
 export function useOrbit() {
   const [addons, setAddons] = useState<Game[]>([]);
   // Get everything's Download all: polled while one runs or while a page shows its progress.
@@ -22,10 +30,12 @@ export function useOrbit() {
     bundleActive = useRef(false);
   const [games, setGames] = useState<Game[]>([]),
     [favorites, setFavorites] = useSnapshot<string[]>([]),
-    [savedFilters, setSavedFilters] = useSnapshot<SavedFilter[]>([]),
     [jobs, setJobs] = useSnapshot<Job[]>([]),
     [storage, setStorage] = useSnapshot<Storage[]>([]);
   const [ready, setReady] = useState(false);
+  const [catalogueFailure, setCatalogueFailure] = useSnapshot<{ message: string; retry: boolean } | null>(null);
+  const [catalogueRetryError, setCatalogueRetryError] = useState("");
+  const [catalogueRetryBusy, setCatalogueRetryBusy] = useState(false);
   const [browser, setBrowser] = useSnapshot<BrowserSession | null>(null);
   const [system, setSystem] = useSnapshot<System | null>(null),
     [error, setError] = useState("");
@@ -40,8 +50,25 @@ export function useOrbit() {
     if (polling.current) return polling.current;
     const request = (async () => {
       try {
-        const sys = await api<System>("/system");
+        const needsBundle = !bundleLoaded.current || bundleActive.current || bundleWatchers.current > 0;
+        const { activity, ...sys } = await api<System & { activity?: Activity }>(
+          needsBundle ? "/system?activity=bundle" : "/system?activity=1",
+        );
         if (!alive.current) return;
+        if (sys.startupComplete === false || sys.catalogueStartup === "loading" ||
+            sys.catalogueStartup === "failed") {
+          setReady(false);
+          failures.current = 0;
+          setError("");
+          setCatalogueFailure(sys.catalogueStartup === "failed" ? {
+            message: t(sys.catalogueStartupError || "Catalogue refresh is unavailable."),
+            retry: sys.catalogueRetryAvailable === true,
+          } : null);
+          if (sys.catalogueStartup !== "failed") setCatalogueRetryError("");
+          return;
+        }
+        setCatalogueFailure(null);
+        setCatalogueRetryError("");
         const key = JSON.stringify([sys.version, sys.instanceId, sys.catalogueRevision, sys.remoteGeneration]);
         if (catalogKey.current !== key) {
           const [catalogue, extra] = await Promise.all([
@@ -66,24 +93,22 @@ export function useOrbit() {
           sys.paired = true;
         }
         if (sys.paired) {
-          const [queue, drives, savedFavorites, filters, providerBrowser] =
-            await Promise.all([
+          const [queue, drives, savedFavorites, providerBrowser] = activity
+            ? [activity.downloads, activity.storage, activity.favorites, activity.browser] as const
+            : await Promise.all([
               api<Job[]>("/downloads"),
               api<Storage[]>("/storage"),
               api<string[]>("/favorites"),
-              api<SavedFilter[]>("/filters"),
               api<BrowserSession>("/browser"),
             ]);
           if (alive.current) {
             setJobs(queue);
             setStorage(drives);
             setFavorites(savedFavorites);
-            setSavedFilters(filters);
             setBrowser(providerBrowser);
           }
-          if (alive.current && sys.bundleProtocol === 1 &&
-              (!bundleLoaded.current || bundleActive.current || bundleWatchers.current > 0)) {
-            const status = await api<Bundle>("/bundles");
+          if (alive.current && sys.bundleProtocol === 1 && (needsBundle || bundleWatchers.current > 0)) {
+            const status = activity?.bundle ?? await api<Bundle>("/bundles");
             bundleLoaded.current = true;
             bundleActive.current = status.state === "running" || status.state === "page";
             if (alive.current) setBundle(status);
@@ -92,7 +117,6 @@ export function useOrbit() {
           setJobs([]);
           setStorage([]);
           setFavorites([]);
-          setSavedFilters([]);
           setBrowser(null);
           setBundle(null);
           bundleLoaded.current = false;
@@ -117,7 +141,7 @@ export function useOrbit() {
     })();
     polling.current = request;
     return request;
-  }, [setBrowser, setBundle, setFavorites, setJobs, setSavedFilters, setStorage, setSystem]);
+  }, [setBrowser, setBundle, setCatalogueFailure, setFavorites, setJobs, setStorage, setSystem]);
   useEffect(() => {
     alive.current = true;
     void refresh();
@@ -136,6 +160,19 @@ export function useOrbit() {
     await refresh();
     if (alive.current && loadedVersion.current && latestVersion.current !== loadedVersion.current)
       location.reload();
+  };
+  const retryCatalogue = async () => {
+    setCatalogueRetryBusy(true);
+    setCatalogueRetryError("");
+    try {
+      await api("/catalog/startup", {});
+      await polling.current;
+      await refresh();
+    } catch (e) {
+      setCatalogueRetryError(e instanceof ApiError ? e.message : t("Could not connect to the catalogue."));
+    } finally {
+      setCatalogueRetryBusy(false);
+    }
   };
   const pair = async (code: string) => {
     const result = await api<{ token: string }>("/pair", { code });
@@ -224,10 +261,6 @@ export function useOrbit() {
     await polling.current;
     await refresh();
   };
-  // Save or delete a saved filter; the answer is the whole list.
-  const changeSavedFilters = async (body: Record<string, unknown>) => {
-    setSavedFilters(await api<SavedFilter[]>("/filters", body));
-  };
   return {
     games, addons,
     bundle,
@@ -243,8 +276,6 @@ export function useOrbit() {
     favorites,
     favorite,
     favoriteNotice,
-    savedFilters,
-    changeSavedFilters,
     clearHistory,
     jobs,
     storage,
@@ -252,6 +283,10 @@ export function useOrbit() {
     error,
     refresh,
     reconnect,
+    catalogueFailure,
+    catalogueRetryError,
+    catalogueRetryBusy,
+    retryCatalogue,
     pair,
     download,
     action,

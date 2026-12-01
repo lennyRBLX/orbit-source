@@ -1,0 +1,96 @@
+.game-tile .cover {
+  position: relative;
+}
+.game-card-hover {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: end;
+  gap: 0.35rem;
+  min-width: 0;
+  padding: clamp(0.45rem, 0.85vw, 0.9rem);
+  border-radius: inherit;
+  background: linear-gradient(to top, #080b13f5, #080b13c9 25%, #080b134d 52%, transparent 76%);
+  box-shadow: inset 0 0 0 2px #c1d1ecc4;
+  color: #fff;
+  opacity: 0;
+  pointer-events: none;
+}
+.game-card-platforms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+.game-card-platforms > img {
+  display: block;
+  width: clamp(2.8rem, 4.4vw, 4.2rem);
+  height: auto;
+}
+.game-tile.hover-title .game-card-platforms > img,
+.cn-row:is([data-row="latest"], [data-row="all"]) .game-card-platforms > img,
+.screen-browse .cn-results .game-card-platforms > img {
+  width: clamp(2.1rem, 3.3vw, 3.2rem);
+}
+.game-card-platforms > span {
+  padding: 0.15rem 0.4rem;
+  border: 1px solid #ceddf599;
+  border-radius: 0.3rem;
+  background: #172336f0;
+  color: #f0f5ff;
+  font-size: 0.65rem;
+  font-weight: 650;
+  line-height: 1.2;
+}
+.game-card-hover-title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  font-size: clamp(0.72rem, 1.05vw, 1rem);
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: start;
+}
+html:not(.pointer) .game-tile.hover-title:focus .game-card-hover,
+html:not(.pointer) .cn-row .cn-frame:focus .game-card-hover {
+  opacity: 1;
+}
+@media (any-hover: hover) {
+  html.pointer .game-tile:hover .game-card-hover,
+  html.pointer .cn-row .cn-frame:hover .game-card-hover {
+    opacity: 1;
+    transition: opacity 150ms ease-out;
+  }
+  html.pointer .cn-row .cn-frame:hover {
+    opacity: 1;
+  }
+  html.pointer .game-tile:hover :is(.tile-title, .tile-platform),
+  html.pointer .cn-row .cn-frame:hover .cn-addon-caption {
+    visibility: hidden;
+  }
+  html.pointer .game-tile:hover .tile-favorite {
+    z-index: 3;
+  }
+  html.pointer .cn-row .cn-frame:hover .cn-badge {
+    inset-block: 0.5rem auto;
+    z-index: 3;
+  }
+  html.pointer .xb-row-main:hover .xb-row-art {
+    outline: 2px solid #c1d1ecc4;
+    outline-offset: 2px;
+  }
+}
+@media (any-hover: hover) and (prefers-reduced-motion: no-preference) {
+  .game-tile .cover > img,
+  .cn-row .cn-frame > img {
+    transition: transform 180ms ease-out;
+  }
+  html.pointer .game-tile:hover .cover > img,
+  html.pointer .cn-row .cn-frame:hover > img {
+    transform: scale(1.035);
+  }
+}

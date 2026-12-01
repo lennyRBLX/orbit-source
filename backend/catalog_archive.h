@@ -5,8 +5,6 @@
 
 #define CATALOG_ARCHIVE_SOURCE "protobuf"
 #define CATALOG_ARCHIVE_FILE_COUNT 5
-#define CATALOG_ARCHIVE_MANIFEST_MAX (256U * 1024U)
-#define CATALOG_ARCHIVE_COMPRESSED_MAX (8U * 1024U * 1024U)
 
 typedef struct {
     const unsigned char *data;
@@ -25,7 +23,6 @@ typedef struct {
     } files[4];
 } CatalogArchiveManifest;
 
-extern const char *const catalog_archive_filenames[CATALOG_ARCHIVE_FILE_COUNT];
 bool catalog_archive_manifest(CatalogArchiveFile raw, CatalogArchiveManifest *manifest);
 CatalogArchive *catalog_archive_decode(const CatalogArchiveFile files[CATALOG_ARCHIVE_FILE_COUNT],
                                       const CatalogArchiveManifest *manifest);
@@ -38,6 +35,8 @@ cJSON *catalog_archive_page_locked(const char *ids);
 bool catalog_archive_detail_locked(cJSON *detail, const Release *selected);
 const cJSON *catalog_archive_game_for_title_locked(const char *title_id);
 const cJSON *catalog_archive_game_locked(const char *game_id);
+bool catalog_archive_add_text_logo(cJSON *entry, const cJSON *metadata);
+bool catalog_archive_art_is_icon(const cJSON *metadata, const char *url);
 const cJSON *catalog_pspkg_indices_locked(const Release *selected);
 /* Materializes a projected archive row into caller-owned storage. */
 bool catalog_archive_find_locked(const char *release_id, Release *out);

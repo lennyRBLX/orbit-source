@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use std::{
-    fs, io,
+    env, fs, io,
+    net::{Ipv4Addr, TcpListener},
     path::{Component, Path},
     process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, tempdir_in};
 use tiny_http::{Header, Request, Response, Server};
@@ -75,12 +78,93 @@ pub fn build() -> Result<()> {
     super::embed::assets()
 }
 
-struct Watcher(Child);
-impl Drop for Watcher {
+struct ManagedChild(Child);
+impl Drop for ManagedChild {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+pub fn safari() -> Result<()> {
+    let network: serde_json::Value = serde_json::from_slice(&fs::read("config/network.json")?)?;
+    let port: u16 = match env::var("SAFARI_PORT") {
+        Ok(port) => port.parse().context("invalid SAFARI_PORT")?,
+        Err(env::VarError::NotPresent) => serde_json::from_value(network["httpPort"].clone())?,
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(port >= 1024, "SAFARI_PORT must be at least 1024");
+    drop(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .with_context(|| format!("port {port} is unavailable on loopback"))?,
+    );
+    let state = Path::new("build/safari").join(port.to_string());
+    fs::create_dir_all(&state)?;
+    let mut command = Command::new("build/orbit-host");
+    command
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--state")
+        .arg(state.join("state"))
+        .arg("--storage")
+        .arg(state.join("storage"));
+    let explicit = env::var_os("ORBIT_CATALOG_DATA");
+    let data = explicit
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(Path::new("../orbit-store/data"));
+    let manifest = data.join("manifest.json");
+    if explicit.is_some() || manifest.is_file() {
+        let manifest = manifest
+            .canonicalize()
+            .with_context(|| format!("reading {}", manifest.display()))?;
+        let url = reqwest::Url::from_file_path(&manifest)
+            .map_err(|_| anyhow::anyhow!("invalid manifest path {}", manifest.display()))?;
+        command.arg("--catalogue-file").arg(url.as_str());
+        println!("Using catalogue archives from {}", data.display());
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(500))
+        .build()?;
+    let origin = format!("http://127.0.0.1:{port}");
+    let system = format!("{origin}/api/v1/system");
+    let mut host = ManagedChild(
+        command
+            .spawn()
+            .context("starting Orbit desktop host; run gmake host")?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        ensure!(host.0.try_wait()?.is_none(), "Orbit desktop host exited");
+        if client
+            .get(&system)
+            .send()
+            .is_ok_and(|response| response.status().is_success())
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Orbit did not start listening at {origin}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    println!("Orbit Store preview at {origin}/ (Ctrl-C to stop)");
+    if cfg!(target_os = "macos") && env::var_os("SAFARI_NO_OPEN").is_none() {
+        ensure!(
+            Command::new("open")
+                .args(["-a", "Safari", &origin])
+                .status()?
+                .success(),
+            "Safari could not open {origin}"
+        );
+    }
+    ensure!(
+        host.0.wait()?.success(),
+        "Orbit desktop host exited unsuccessfully"
+    );
+    Ok(())
 }
 
 const DEV_ADDR: &str = "127.0.0.1:5177";
@@ -166,7 +250,7 @@ pub fn dev() -> Result<()> {
     static_files(stage.path())?;
     let assets = stage.path().join("assets");
     ensure!(bundle(&assets).status()?.success(), "bundling UI failed");
-    let mut watcher = Watcher(bundle(&assets).arg("--watch").spawn()?);
+    let mut watcher = ManagedChild(bundle(&assets).arg("--watch").spawn()?);
     let network: serde_json::Value = serde_json::from_slice(&fs::read("config/network.json")?)?;
     let port = network["httpPort"]
         .as_u64()

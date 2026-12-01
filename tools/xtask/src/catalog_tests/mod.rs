@@ -4,7 +4,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
@@ -85,15 +85,19 @@ struct RecordedRequest {
     range: Option<String>,
     page_token: Option<String>,
     version: String,
+    method: String,
+    cookie: Option<String>,
+    body: Vec<u8>,
 }
 
 struct Routes {
     downloads: BTreeMap<String, Reply>,
+    posts: BTreeMap<String, Reply>,
     requests: Vec<RecordedRequest>,
 }
 
 impl Routes {
-    fn respond(&mut self, request: Request) {
+    fn respond(&mut self, mut request: Request) {
         let header = |name: &str| {
             request
                 .headers()
@@ -103,13 +107,26 @@ impl Routes {
         };
         let path = request.url().to_owned();
         let version = request.http_version();
-        self.requests.push(RecordedRequest {
+        let mut observed = RecordedRequest {
             path: path.clone(),
             range: header("Range"),
             page_token: header("X-Page-Token"),
             version: format!("HTTP/{}.{}", version.0, version.1),
-        });
-        if let Some(download) = self.downloads.get(&path) {
+            method: request.method().as_str().into(),
+            cookie: header("Cookie"),
+            body: Vec::new(),
+        };
+        if observed.method == "POST" && self.posts.contains_key(&path) {
+            let _ = request
+                .as_reader()
+                .take(4096)
+                .read_to_end(&mut observed.body);
+        }
+        self.requests.push(observed);
+        let post = (request.method().as_str() == "POST")
+            .then(|| self.posts.get(&path))
+            .flatten();
+        if let Some(download) = post.or_else(|| self.downloads.get(&path)) {
             download.respond(request);
             return;
         }
@@ -133,6 +150,7 @@ impl Fixture {
             .context("missing fixture address")?;
         let routes = Arc::new(Mutex::new(Routes {
             downloads: BTreeMap::new(),
+            posts: BTreeMap::new(),
             requests: Vec::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -163,6 +181,10 @@ impl Fixture {
             .unwrap()
             .downloads
             .insert(path.into(), reply);
+    }
+
+    fn post(&self, path: impl Into<String>, reply: Reply) {
+        self.routes.lock().unwrap().posts.insert(path.into(), reply);
     }
 
     fn requests(&self) -> Vec<RecordedRequest> {

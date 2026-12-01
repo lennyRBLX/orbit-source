@@ -8,7 +8,11 @@ let token = (() => {
     return "";
   }
 })();
+let sessionRevision = 0;
+export const apiSessionRevision = () => sessionRevision;
+
 export function setToken(value: string) {
+  if (token !== value) sessionRevision++;
   token = value;
   try {
     localStorage.setItem(tokenKey, value);

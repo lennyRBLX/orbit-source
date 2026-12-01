@@ -13,7 +13,7 @@ import { formatNumber, t } from "./i18n";
 // count: how many results this choice would show, after its label.
 type Option = { value: string; label: string; disabled?: boolean; count?: number };
 type Props = {
-  label: string;
+  label: ReactNode;
   value: string;
   options: Option[];
   getCounts?: () => ReadonlyMap<string, number>;

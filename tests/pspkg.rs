@@ -1,96 +1,24 @@
-use std::{
-    env,
-    ffi::{CStr, CString, c_char, c_int, c_void},
-    fs,
-    ptr::NonNull,
-};
+use std::{env, fs};
 
-unsafe extern "C" {
-    fn pspkg_download_page(game: *const c_char, out: *mut c_char, cap: usize) -> bool;
-    fn pspkg_page_identity(
-        page: *const c_char,
-        platform: *mut c_char,
-        pcap: usize,
-        id: *mut c_char,
-        icap: usize,
-    ) -> bool;
-    fn pspkg_page_redirect(page: *const c_char, redirect: *const c_char) -> bool;
-    fn pspkg_link_matches(
-        url: *const c_char,
-        page: *const c_char,
-        platform: *const c_char,
-        id: *const c_char,
-        edition: *const c_char,
-    ) -> bool;
-    fn pspkg_resolve_form(
-        html: *const c_char,
-        form: *mut c_char,
-        cap: usize,
-        wait: *mut u32,
-    ) -> bool;
-    fn pspkg_version(edition: *const c_char, name: *const c_char, out: *mut c_char, cap: usize);
-    fn pspkg_display_version(
-        edition: *const c_char,
-        name: *const c_char,
-        out: *mut c_char,
-        cap: usize,
-    );
-    fn pspkg_compare_versions(a: *const c_char, b: *const c_char) -> c_int;
-    fn pspkg_patch_matches(a: *const c_char, b: *const c_char, ps5: bool) -> bool;
-    fn fixture_links_new() -> *mut c_void;
-    fn fixture_links_free(links: *mut c_void);
-    fn fixture_scan_links(
-        bytes: *const u8,
-        len: usize,
-        platform: *const c_char,
-        game: *const c_char,
-        links: *mut c_void,
-        count: *mut usize,
-    );
-    fn fixture_link_url(links: *const c_void, index: usize) -> *const c_char;
-    fn fixture_link_id(links: *const c_void, index: usize) -> *const c_char;
-}
-
-fn c(s: &str) -> CString {
-    CString::new(s).unwrap()
-}
-fn text(buf: &[c_char]) -> &str {
-    let end = buf
-        .iter()
-        .position(|&b| b == 0)
-        .expect("unterminated native result");
-    unsafe { CStr::from_ptr(buf[..=end].as_ptr()) }
-        .to_str()
-        .unwrap()
-}
+use orbit_archive::pspkg::*;
 
 #[test]
 fn page_and_link_identity() {
-    let page = c("https://pspkg.com/ps5/download-fixture-14552.html");
+    let page = "https://pspkg.com/ps5/download-fixture-14552.html";
     for (platform, slug, id) in [("ps5", "fixture", "14552"), ("ps4", "other", "14441")] {
-        let mut buf = [0; 256];
-        let mut p = [0; 4];
-        let mut i = [0; 13];
-        let game = c(&format!("https://pspkg.com/{platform}/{slug}-{id}.html"));
-        unsafe {
-            assert!(pspkg_download_page(
-                game.as_ptr(),
-                buf.as_mut_ptr(),
-                buf.len()
-            ));
-            assert!(pspkg_page_identity(
-                buf.as_ptr(),
-                p.as_mut_ptr(),
-                p.len(),
-                i.as_mut_ptr(),
-                i.len()
-            ));
-        }
+        let game = format!("https://pspkg.com/{platform}/{slug}-{id}.html");
+        let download = download_page(&game).unwrap();
         assert_eq!(
-            text(&buf),
+            download,
             format!("https://pspkg.com/{platform}/download-{slug}-{id}.html")
         );
-        assert_eq!((text(&p), text(&i)), (platform, id));
+        assert_eq!(
+            page_identity(&download),
+            Some(Page {
+                platform,
+                game_id: id
+            })
+        );
     }
     for (redirect, ok) in [
         (
@@ -107,10 +35,7 @@ fn page_and_link_identity() {
         ),
         ("https://example.org/ps5/download-fixture-14552.html", false),
     ] {
-        assert_eq!(
-            unsafe { pspkg_page_redirect(page.as_ptr(), c(redirect).as_ptr()) },
-            ok
-        );
+        assert_eq!(page_redirect(page, redirect), ok);
     }
     let route = "https://pspkg.com/ps5/download.php?game_id=14552&edition_id=29336&link_id=85873";
     for (suffix, id, edition, ok) in [
@@ -121,37 +46,23 @@ fn page_and_link_identity() {
         ("", "14552", "29337", false),
     ] {
         assert_eq!(
-            unsafe {
-                pspkg_link_matches(
-                    c(&format!("{route}{suffix}")).as_ptr(),
-                    page.as_ptr(),
-                    c"ps5".as_ptr(),
-                    c(id).as_ptr(),
-                    c(edition).as_ptr(),
-                )
-            },
-            ok
+            link_ids(&format!("{route}{suffix}"), page, "ps5", id)
+                .is_some_and(|ids| ids.edition == edition),
+            ok,
         );
     }
-    let mut buf = [0; 256];
-    let mut p = [0; 4];
-    let mut id = [0; 13];
-    assert!(!unsafe {
-        pspkg_download_page(
-            c"https://pspkg.com/ps5-arabic/fixture-14552.html".as_ptr(),
-            buf.as_mut_ptr(),
-            buf.len(),
+    assert!(download_page("https://pspkg.com/ps5-arabic/fixture-14552.html").is_none());
+    assert!(page_identity("https://pspkg.com/ps5/download-fixture-14552.html?id=7").is_none());
+    assert!(download_page("http://127.0.0.1:8080/ps5/fixture-14552.html").is_none());
+    assert!(
+        link_ids(
+            "https://pspkg.com.evil/ps5/download.php?game_id=14552&edition_id=1&link_id=2",
+            page,
+            "ps5",
+            "14552"
         )
-    });
-    assert!(!unsafe {
-        pspkg_page_identity(
-            c"https://pspkg.com/ps5/download-fixture-14552.html?id=7".as_ptr(),
-            p.as_mut_ptr(),
-            p.len(),
-            id.as_mut_ptr(),
-            id.len(),
-        )
-    });
+        .is_none()
+    );
 }
 
 #[test]
@@ -171,11 +82,11 @@ fn form_fields_and_wait_limits() {
         ),
         ("var CSRF_TOKEN='a&b';", None),
     ] {
-        let mut out = [0; 160];
-        let mut wait = 0;
-        let ok =
-            unsafe { pspkg_resolve_form(c(html).as_ptr(), out.as_mut_ptr(), out.len(), &mut wait) };
-        assert_eq!(ok.then(|| (text(&out), wait)), expected);
+        let form = resolve_form(html.as_bytes());
+        assert_eq!(
+            form.as_ref().map(|(body, wait)| (body.as_str(), *wait)),
+            expected
+        );
     }
 }
 
@@ -228,25 +139,14 @@ fn versions_and_patches() {
         ),
         ("", "Game 01.0002.001.004.7z", "", ""),
     ] {
-        let mut out = [0; 32];
-        unsafe {
-            pspkg_version(
-                c(edition).as_ptr(),
-                c(file).as_ptr(),
-                out.as_mut_ptr(),
-                out.len(),
-            )
-        };
-        assert_eq!(text(&out), normalized);
-        unsafe {
-            pspkg_display_version(
-                c(edition).as_ptr(),
-                c(file).as_ptr(),
-                out.as_mut_ptr(),
-                out.len(),
-            )
-        };
-        assert_eq!(text(&out), display);
+        assert_eq!(
+            version(edition.as_bytes(), file.as_bytes(), false, 32).unwrap_or_default(),
+            normalized
+        );
+        assert_eq!(
+            version(edition.as_bytes(), file.as_bytes(), true, 32).unwrap_or_default(),
+            display
+        );
     }
     for (a, b, order) in [
         ("02.500.200", "02.500.100", 1),
@@ -254,10 +154,7 @@ fn versions_and_patches() {
         ("02.120.000", "2.120", 0),
         ("1.00", "", 1),
     ] {
-        assert_eq!(
-            unsafe { pspkg_compare_versions(c(a).as_ptr(), c(b).as_ptr()) }.signum(),
-            order
-        );
+        assert_eq!(compare_versions(a.as_bytes(), b.as_bytes()) as i32, order);
     }
     for (a, b, ps5, ok) in [
         ("2.12", "02.120.000", true, true),
@@ -265,100 +162,63 @@ fn versions_and_patches() {
         ("1.61", "01.61", false, true),
         ("1.6", "01.60", false, false),
     ] {
-        assert_eq!(
-            unsafe { pspkg_patch_matches(c(a).as_ptr(), c(b).as_ptr(), ps5) },
-            ok
-        );
+        assert_eq!(patch_matches(a.as_bytes(), b.as_bytes(), ps5), ok);
     }
 }
 
-struct Listing {
-    links: NonNull<c_void>,
-    count: usize,
-}
-
-impl Listing {
-    fn new() -> Self {
-        Self {
-            links: NonNull::new(unsafe { fixture_links_new() })
-                .expect("allocating PSPKG link storage"),
-            count: 0,
-        }
-    }
-
-    fn scan(&mut self, bytes: &[u8], platform: &CStr, game: &CStr) {
-        unsafe {
-            fixture_scan_links(
-                bytes.as_ptr(),
-                bytes.len(),
-                platform.as_ptr(),
-                game.as_ptr(),
-                self.links.as_ptr(),
-                &mut self.count,
-            );
-        }
-    }
-
-    fn urls(&self) -> Vec<&str> {
-        (0..self.count)
-            .map(|index| {
-                unsafe { CStr::from_ptr(fixture_link_url(self.links.as_ptr(), index)) }
-                    .to_str()
-                    .unwrap()
-            })
-            .collect()
-    }
-
-    fn id(&self, index: usize) -> &str {
-        assert!(index < self.count);
-        unsafe { CStr::from_ptr(fixture_link_id(self.links.as_ptr(), index)) }
-            .to_str()
-            .unwrap()
-    }
-}
-
-impl Drop for Listing {
-    fn drop(&mut self) {
-        unsafe { fixture_links_free(self.links.as_ptr()) };
-    }
+fn collect_links(bytes: &[u8], platform: &str, game: &str) -> Vec<CapturedLink> {
+    let mut listing = Vec::new();
+    append_captured_links(bytes, platform, game, &mut listing);
+    listing
 }
 
 #[test]
-fn listing_links_are_deduplicated_and_scoped_to_the_selected_game() {
+fn listing_capture_scopes_and_deduplicates_ascii_and_utf16_links() {
     let query = "download.php?game_id=14552&edition_id=29336&link_id=";
     let html = format!(
         "<a href=\"{query}85873&amp;route=browser\">a</a><a href=\"{}85874\">b</a><a href=\"{}85875\">c</a>",
         query.replace("&", "&amp;"),
         query.replace("14552", "99999")
     );
-    let mut listing = Listing::new();
-    listing.scan(html.as_bytes(), c"ps5", c"14552");
+    let mut listing = collect_links(html.as_bytes(), "ps5", "14552");
     assert_eq!(
-        listing.urls(),
+        listing
+            .iter()
+            .map(|link| link.url.as_str())
+            .collect::<Vec<_>>(),
         [
             format!("https://pspkg.com/ps5/{query}85873&route=browser"),
             format!("https://pspkg.com/ps5/{query}85874")
         ]
     );
-    listing.scan(html.as_bytes(), c"ps5", c"14552");
-    assert_eq!(listing.count, 2);
+    append_captured_links(html.as_bytes(), "ps5", "14552", &mut listing);
+    assert_eq!(listing.len(), 2);
     if let Some(path) = env::var_os("ORBIT_TEST_PSPKG_CAPTURE") {
         let bytes = fs::read(path).expect("reading captured PSPKG response");
         assert!(!bytes.is_empty() && bytes.len() < 1024 * 1024);
-        let mut captured = Listing::new();
-        captured.scan(&bytes, c"ps5", c"14552");
-        assert_eq!(captured.count, 12);
+        assert_eq!(collect_links(&bytes, "ps5", "14552").len(), 12);
     }
-}
 
-#[test]
-fn scans_utf16_browser_memory() {
     let wide: Vec<_> = "download.php?game_id=14441&edition_id=28868&link_id=83940"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    let mut listing = Listing::new();
-    listing.scan(&wide, c"ps4", c"14441");
-    assert_eq!(listing.count, 1);
-    assert_eq!(listing.id(0), "83940");
+    let listing = collect_links(&wide, "ps4", "14441");
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing[0].id, "83940");
+}
+
+#[test]
+fn classifies_bundles_and_addons_with_file_label_precedence() {
+    use orbit_archive::pspkg::{ContentKind::*, content_kind};
+
+    assert_eq!(content_kind(b"Game + update", b"", b"", b""), Game);
+    assert_eq!(
+        content_kind(b"Base", b"fixture-patch2.pkg", b"Game", b""),
+        AddOn
+    );
+    assert_eq!(content_kind(b"Base", b"", b"DLC", b"Game"), AddOn);
+    assert_eq!(content_kind(b"fixture-game.pkg", b"", b"", b""), Unknown);
+    assert_eq!(content_kind(b"fixture-gamepad.pkg", b"", b"", b""), Unknown);
+    assert_eq!(content_kind(b"", b"", "تحديث".as_bytes(), b""), AddOn);
 }

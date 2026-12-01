@@ -1,7 +1,9 @@
+import { GameCardHover } from "../GameCardHover";
 // Cinema's building blocks: one thing at a time on a full-screen stage, a
 // strip of frames to choose from, and collections you step through.
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type ReactNode, type UIEvent } from "react";
 import { Artwork, type ArtworkGame } from "../Artwork";
+import { GameTitle } from "../GameTitle";
 import { formatNumber, rightToLeft, t } from "../i18n";
 import { Glyph } from "./Glyph";
 import { menuKeys } from "./menuKeys";
@@ -118,11 +120,15 @@ function useOneLine(title: string, on: boolean) {
 export function CinemaStage({
   kicker,
   title,
+  textLogo,
+  titleId,
   children,
   fixed = false,
 }: {
   kicker?: ReactNode;
   title: string;
+  textLogo?: string;
+  titleId?: string;
   children?: ReactNode;
   fixed?: boolean;
 }) {
@@ -141,8 +147,8 @@ export function CinemaStage({
   return (
     <section className={`cn-stage${fixed ? " cn-stage-fixed" : ""}`} aria-live="polite" onKeyDown={key} data-own-arrows>
       {(kicker || fixed) && <p className="cn-kicker">{kicker}</p>}
-      <h1 className="cn-title" ref={fixed ? oneLine : twoLines}>
-        {title}
+      <h1 id={titleId} className="cn-title" ref={fixed ? oneLine : twoLines}>
+        <GameTitle logo={textLogo}>{title}</GameTitle>
       </h1>
       {children}
     </section>
@@ -232,14 +238,7 @@ export function CinemaRows({
       next = lines[at][lines[at].indexOf(frame) + ((e.key === "ArrowRight") !== rightToLeft() ? 1 : -1)];
     } else {
       const to = at + (e.key === "ArrowDown" ? 1 : -1);
-      if (to < 0) {
-        const previous = box.closest(".browse")?.querySelector<HTMLElement>(".browse-pagination button:not([disabled])");
-        if (previous) {
-          e.preventDefault();
-          previous.focus();
-        }
-        return;
-      }
+      if (to < 0) return;
       const x = frame.getBoundingClientRect().left;
       next = lines[to]?.reduce((a, b) =>
         Math.abs(b.getBoundingClientRect().left - x) < Math.abs(a.getBoundingClientRect().left - x) ? b : a,
@@ -271,7 +270,7 @@ export function CinemaRows({
                     key={f.key}
                     role="option"
                     aria-selected={on}
-                    aria-label={f.label}
+                    aria-label={[f.label, ...(f.platforms ?? [])].join(", ")}
                     data-game={f.key}
                     className={`cn-frame ${on ? "on" : ""}`}
                     onFocus={() => {
@@ -281,10 +280,11 @@ export function CinemaRows({
                     onClick={() => open(s.key, f.key)}
                   >
                     {f.art || f.game ? (
-                      <Artwork game={f.game} src={f.art} fallbackSrc={f.fallback} alt="" decoding="async" referrerPolicy="no-referrer" />
+                      <Artwork game={f.game} src={f.art} fallbackSrc={f.fallback} preferCatalogueCover retainOffscreen alt="" decoding="async" referrerPolicy="no-referrer" />
                     ) : (
                       <span className="cn-frame-text">{f.text || f.label}</span>
                     )}
+                    {f.platforms && <GameCardHover title={f.label} platforms={f.platforms} />}
                     {f.subtitle && <span className="cn-addon-caption"><strong>{f.label}</strong><span>{f.subtitle}</span></span>}
                     {f.favorite && <span className="cn-favorite" aria-label={t("Favourite")}><Glyph name="heartFill" size={18} /></span>}
                     {f.badge && <span className="cn-badge">{f.badge}</span>}
@@ -306,6 +306,7 @@ export function CinemaRows({
 
 export interface CinemaFrame {
   favorite?: boolean;
+  platforms?: string[];
   subtitle?: string;
   key: string;
   label: string; // spoken name

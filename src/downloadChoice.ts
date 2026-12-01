@@ -1,5 +1,6 @@
 import { formatLabel, formatVersion, releaseVersion, torboxSizeAllowed, type Game, type PspkgChoice, type PspkgContentKind, type Release } from "./types";
-import { filtersOptions, releaseFormat, releaseHasTorboxHost, releaseMatches, type BrowseFilters } from "./browse";
+import { filtersOptions, releaseFormat, releaseHasTorboxHost, releaseMatches, type BrowseFilters } from "./catalog/qualify";
+import { gamePlatform, type PlayStationPlatform } from "./platform";
 
 const KEY = "orbit.download-choice.v1";
 type Choice = { source: string; format: string };
@@ -43,6 +44,15 @@ export function preferredRelease(releases: Release[], filters?: BrowseFilters, l
 const versionOrder = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const versionKey = (version: string) => /^unknown$/i.test(version)
   ? "" : version.replace(/^(v\d+(?:\.\d+)*?)(?:\.0+)+$/, "$1");
+
+export function isCurrentDownloadVersion(option: Release, current: { titleId: string; version: string } | undefined) {
+  if (!current?.titleId || option.titleId !== current.titleId || option.addonId || option.homebrew ||
+    (option.pspkgContentKind && option.pspkgContentKind !== "game")) return false;
+  const version = versionKey(releaseVersion(option));
+  const latest = versionKey(formatVersion(current.version));
+  return !!version && !!latest && versionOrder.compare(version, latest) === 0;
+}
+
 const torboxRank = (available?: boolean, cached?: boolean) => available ? (cached ? 0 : 1) : 2;
 
 function filenameExtension(filename = "") {
@@ -66,7 +76,8 @@ export function downloadFormatLabel(link: Pick<Release, "filename" | "format" | 
   return downloadArchiveLabel(link) ?? formatLabel(link);
 }
 
-export function pspkgDownloadOptions(game: Game, listingId: string, links: readonly PspkgChoice[]): Release[] {
+export function pspkgDownloadOptions(game: Game, listingId: string, links: readonly PspkgChoice[],
+  platform: PlayStationPlatform = gamePlatform(game), gameId = game.id): Release[] {
   return links.flatMap((link) => {
     if (!link.optionId || (link.reason && link.reason !== "verify-required")) return [];
     if (link.externalUrl && !/^https:\/\//i.test(link.externalUrl)) return [];
@@ -75,7 +86,7 @@ export function pspkgDownloadOptions(game: Game, listingId: string, links: reado
     const format = link.format || (compression ? "Game folder" : extension === ".pkg" ? "PKG" :
       extension === ".ffpkg" ? "FFPKG" : "Unknown");
     return [{
-      id: link.optionId, pspkgListingId: listingId, gameId: game.id, title: game.title, platform: game.platform,
+      id: link.optionId, pspkgListingId: listingId, gameId, title: game.title, platform,
       pspkgContentKind: link.contentKind ?? "unknown", pspkgGroup: link.group, pspkgLabel: link.label,
       pspkgExternalUrl: link.externalUrl,
       genre: game.genre, tagline: game.tagline, description: game.description, releaseDate: game.releaseDate,

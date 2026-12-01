@@ -2,7 +2,7 @@
 #define ORBIT_ZERO_LINK_H
 #include "orbit.h"
 /* A download link Orbit Zero caught in its own provider window, for this console
- * to download itself (see zero_link.c). */
+ * to download itself. */
 int zero_link_start(void);
 void zero_link_stop(void);
 bool zero_link_busy(void);

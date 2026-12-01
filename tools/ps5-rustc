@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# sevenz-rust2 also declares a cdylib for WebAssembly. The payload uses its
+# rlib and the SDK cannot link a FreeBSD shared library with stock Rust std.
+set -e
+case " $* " in
+    *" --crate-name sevenz_rust2 "*)
+        args=()
+        while [ "$#" -gt 0 ]; do
+            if [ "$1" = "--crate-type" ] && [ "${2:-}" = "cdylib" ]; then
+                shift 2
+            else
+                args+=("$1")
+                shift
+            fi
+        done
+        exec "${args[@]}"
+        ;;
+esac
+exec "$@"

@@ -31,6 +31,7 @@ export const GameRail = memo(function GameRail({
   open,
   select,
   instantScroll = false,
+  hoverTitle = false,
 }: {
   games: Game[];
   focusedId: string;
@@ -42,6 +43,7 @@ export const GameRail = memo(function GameRail({
   open: (game: Game) => void;
   select: (id: string) => void;
   instantScroll?: boolean;
+  hoverTitle?: boolean;
 }) {
   const rail = useRef<HTMLDivElement>(null);
   const [focusId, setFocusId] = useState(memory.focusId);
@@ -126,9 +128,11 @@ export const GameRail = memo(function GameRail({
     const scrolled = () => Math.abs(element.scrollLeft);
     function scroll() {
       frame = 0;
+      if (!element.clientWidth) return;
       publish({ ...measuredView.current, left: scrolled() });
     }
     function measure() {
+      if (!element.clientWidth) return;
       const tile = element.querySelector<HTMLElement>(".game-tile");
       if (!tile) return;
       const gap = parseFloat(getComputedStyle(element).columnGap) || 0;
@@ -144,6 +148,7 @@ export const GameRail = memo(function GameRail({
       publish(next);
     }
     function schedule() {
+      if (!element.clientWidth) return;
       // Save immediately so opening details before the next frame keeps position.
       memory.left = scrolled();
       if (!frame) frame = requestAnimationFrame(scroll);
@@ -167,6 +172,7 @@ export const GameRail = memo(function GameRail({
 
   useLayoutEffect(() => {
     const element = rail.current!;
+    if (!element.clientWidth) return;
     const style = getComputedStyle(element);
     const tileHeight = Math.max(
       0,
@@ -220,6 +226,7 @@ export const GameRail = memo(function GameRail({
         status={states.get(game.id)?.label}
         favorite={favorites.has(game.id)}
         showDate={showDate}
+        hoverTitle={hoverTitle}
         featured={game.id === focusedId}
         priority={game.id === focusedId || index < firstCovers}
         open={open}

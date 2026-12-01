@@ -1,5 +1,5 @@
 use super::range::{Archive, Limits, Part, Source};
-use super::{Compression, inspect, rar};
+use super::{Compression, inspect};
 use anyhow::Result;
 use std::ops::Range;
 use std::time::Duration;
@@ -80,7 +80,7 @@ fn rar5_quick_open() -> (Fixture, usize, Range<u64>) {
         }
         relative_offset = next;
     };
-    let mut data = rar::RAR5.to_vec();
+    let mut data = orbit_archive::RAR5_SIGNATURE.to_vec();
     data.extend(main);
     let file_pos = data.len();
     data.extend(&file);
@@ -157,7 +157,7 @@ fn stored_seven(path: &str, payload: &[u8]) -> Fixture {
     let mut start = (payload.len() as u64).to_le_bytes().to_vec();
     start.extend((header.len() as u64).to_le_bytes());
     start.extend(crc32fast::hash(&header).to_le_bytes());
-    let mut data = super::seven::MAGIC.to_vec();
+    let mut data = orbit_archive::SEVEN_SIGNATURE.to_vec();
     data.extend([0, 4]);
     data.extend(crc32fast::hash(&start).to_le_bytes());
     data.extend(start);
@@ -195,7 +195,7 @@ fn seven_zip_reads_only_fixed_package_headers() -> Result<()> {
 }
 
 #[test]
-fn rejects_unsafe_member_and_header_crc() {
+fn seven_zip_rejects_invalid_headers_and_unsafe_members() {
     let mut fixture = stored_seven("../PPSA12345.exfat", &[0]);
     let size = fixture.data.len() as u64;
     let mut fp = Archive::new(&mut fixture, size, limits());
@@ -213,22 +213,55 @@ fn rejects_unsafe_member_and_header_crc() {
             .to_string(),
         "invalid_7z_next_crc"
     );
+
+    let mut trailing_bytes = stored_seven("PPSA12345.exfat", &[0]);
+    trailing_bytes.data.push(0);
+    let mut missing_start = stored_seven("PPSA12345.exfat", &[0]);
+    missing_start.data[8..32].fill(0);
+    let mut oversized = stored_seven("PPSA12345.exfat", &[0]);
+    let declared_size = 64 * 1024 * 1024 + 1_u64;
+    oversized.data[20..28].copy_from_slice(&declared_size.to_le_bytes());
+    let crc = crc32fast::hash(&oversized.data[12..32]);
+    oversized.data[8..12].copy_from_slice(&crc.to_le_bytes());
+    let trailing_size = trailing_bytes.data.len() as u64;
+    let missing_size = missing_start.data.len() as u64;
+    for (fixture, size, expected) in [
+        (
+            &mut trailing_bytes,
+            trailing_size,
+            "invalid_7z_header_bounds",
+        ),
+        (&mut missing_start, missing_size, "invalid_7z_start_crc"),
+        (
+            &mut oversized,
+            33 + declared_size,
+            "invalid_7z_header_bounds",
+        ),
+    ] {
+        let mut fp = Archive::new(fixture, size, limits());
+        let error = inspect(&mut fp, "PPSA12345", Compression::All, None, false).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(fixture.reads, [0..8, 8..32]);
+    }
 }
 
 #[test]
-fn range_reader_enforces_request_budget_before_fetching() {
-    let mut fixture = Fixture {
-        data: vec![0; 8192],
-        reads: Vec::new(),
-    };
-    let mut cap = limits();
-    cap.requests = 1;
-    let mut fp = Archive::new(&mut fixture, 8192, cap);
-    assert!(fp.read(4096, 4, false).is_ok());
-    assert!(fp.read(4096, 4, false).is_ok());
-    assert_eq!(
-        fp.read(0, 4, false).unwrap_err().to_string(),
-        "archive_request_or_byte_budget"
-    );
-    assert_eq!(fixture.reads, [4096..4100]);
+fn seven_zip_header_budget_blocks_fetches_but_allows_cached_reads() {
+    let size = stored_seven("PPSA12345.exfat", &[0]).data.len() as u64;
+    let mut request_cap = limits();
+    request_cap.requests = 2;
+    let mut byte_cap = limits();
+    // Inspection skips the one-byte payload. Give it one byte fewer than the headers need.
+    byte_cap.bytes = size - 2;
+    for cap in [request_cap, byte_cap] {
+        let mut fixture = stored_seven("PPSA12345.exfat", &[0]);
+        let mut fp = Archive::new(&mut fixture, size, cap);
+        let error = inspect(&mut fp, "PPSA12345", Compression::All, None, false).unwrap_err();
+        assert_eq!(error.to_string(), "archive_request_or_byte_budget");
+        assert_eq!(
+            fp.read(0, 6, false).unwrap(),
+            orbit_archive::SEVEN_SIGNATURE
+        );
+        assert_eq!(fixture.reads, [0..8, 8..32]);
+    }
 }

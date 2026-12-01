@@ -70,7 +70,7 @@ impl Drop for Fixture {
 fn build() -> Value {
     json!({
         "id": "new-build", "title": "Fixture", "title_id": "PPSA12345", "platform": "ps5",
-        "format": "exFAT", "remote_version": "1.10", "remote_edition": "Standard"
+        "source": "archive", "format": "exFAT", "remote_version": "1.10", "remote_edition": "Standard"
     })
 }
 
@@ -148,6 +148,18 @@ fn version_matching(f: &mut Fixture) {
         json!({"games": [inventory("selected", "")], "requestMetadata": true}),
     );
     assert!(result[0].get("versions").is_none());
+
+    let mut archived = build();
+    archived["id"] = json!("archive-build");
+    archived["remote_version"] = json!("1.12");
+    archived["remote_catalog_id"] = json!("protobuf");
+    f.call("configure", json!({"archivedRelease": archived}));
+    let result = f.call("choices", json!({"games": [game], "requestMetadata": true}));
+    assert_eq!(result[0]["availableVersion"], "1.12");
+    assert_eq!(
+        result[0]["versions"][1],
+        json!({"releaseId": "archive-build", "version": "1.12", "format": "exFAT", "provider": "protobuf"}),
+    );
 }
 
 fn recovery(f: &mut Fixture) -> Result<()> {
@@ -163,7 +175,15 @@ fn recovery(f: &mut Fixture) -> Result<()> {
     });
     assert_eq!(f.call("set-job", job.clone()), true);
     assert_eq!(f.call("save", json!({})), 0);
+    f.call("configure", json!({"rejectSave": true}));
+    assert_eq!(f.call("cancel", json!({"id": "replacement"})), 503);
+    let unchanged = f.call("snapshot", json!({}));
+    assert_eq!(unchanged["phase"], "removal");
+    assert_eq!(unchanged["status"], "paused");
+    assert_eq!(unchanged["autoInstall"], true);
+    f.call("configure", json!({"rejectSave": false}));
     assert_eq!(f.call("cancel", json!({"id": "replacement"})), 202);
+    assert_eq!(f.call("replacement", json!({})), Value::Null);
     let cancelled = f.call("snapshot", json!({}));
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["autoInstall"], false);
@@ -209,6 +229,13 @@ fn recovery(f: &mut Fixture) -> Result<()> {
         f.call("reconcile", json!({"games": []}))["phase"],
         "removed"
     );
+    let disconnected = f.call("replacement", json!({}));
+    assert_eq!(disconnected["id"], "replacement");
+    assert_eq!(disconnected["path"], json!(selected));
+    assert_eq!(disconnected["status"], "paused");
+    assert_eq!(disconnected["phase"], "removed");
+    assert_eq!(disconnected["native"], false);
+    assert_eq!(disconnected["error"], "Reconnect the selected drive first.");
     f.call("configure", json!({"rejectSave": false}));
     let transfer = f.call("reconcile", json!({"games": []}));
     assert_eq!(transfer["phase"], "transfer");

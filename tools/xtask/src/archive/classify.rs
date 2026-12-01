@@ -1,52 +1,22 @@
 use anyhow::{Result, ensure};
+use orbit_archive::image_format::ImageFormat;
+use orbit_archive::{Entry, PathIndex, is_clutter, normalize_path};
 use regex::Regex;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
-use unicode_casefold::UnicodeCaseFold;
-use unicode_normalization::UnicodeNormalization;
 
 pub static TITLES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:PPSA|CUSA)[0-9]{5}[0-9]*").unwrap());
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Entry {
-    pub path: String,
-    pub size_bytes: u64,
-    pub directory: bool,
-    pub special: bool,
-    pub encrypted: bool,
-    pub crc32: Option<u32>,
-}
-
 pub fn classify(entries: &mut [Entry], title_id: &str) -> Result<Value> {
-    let mut seen = HashSet::new();
+    let mut paths = PathIndex::default();
     for entry in entries.iter_mut() {
-        entry.path = entry.path.replace('\\', "/");
-        let path = entry.path.as_str();
-        let drive = path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && path.as_bytes().get(1) == Some(&b':');
-        ensure!(
-            !path.is_empty()
-                && !path.starts_with('/')
-                && !drive
-                && !path.chars().any(|ch| ch < ' ')
-                && !path.split('/').any(|s| matches!(s, "." | "..")),
-            "unsafe_path"
-        );
-        ensure!(
-            seen.insert(
-                path.trim_end_matches('/')
-                    .nfc()
-                    .case_fold()
-                    .collect::<String>()
-            ),
-            "duplicate_path"
-        );
+        entry.path = normalize_path(&entry.path).ok_or_else(|| anyhow::anyhow!("unsafe_path"))?;
+        ensure!(paths.insert(&entry.path, entry.directory), "duplicate_path");
         ensure!(!entry.special, "link_or_special_entry");
     }
+    ensure!(paths.has_valid_parents(), "conflicting_path");
     let files: Vec<_> = entries.iter().filter(|entry| !entry.directory).collect();
     let mut total = 0_u64;
     let mut ignored = 0;
@@ -57,10 +27,7 @@ pub fn classify(entries: &mut [Entry], title_id: &str) -> Result<Value> {
     });
     for f in &files {
         let name = f.path.rsplit('/').next().unwrap_or("");
-        if f.path.split('/').any(|p| p == "__MACOSX")
-            || name == ".DS_Store"
-            || name.starts_with("._")
-        {
+        if is_clutter(&f.path) {
             ignored += 1;
             continue;
         }
@@ -84,23 +51,22 @@ pub fn classify(entries: &mut [Entry], title_id: &str) -> Result<Value> {
     let images = paths
         .iter()
         .copied()
-        .filter(|path| extension(path, &["exfat", "ffpfsc"]))
+        .filter_map(|path| {
+            let format = ImageFormat::from_filename(path.as_bytes())?;
+            matches!(format, ImageFormat::ExFat | ImageFormat::Ffpfsc).then_some((path, format))
+        })
         .collect::<Vec<_>>();
     let mut reason = Some("layout_requires_review");
     let mut format = None;
     let mut subtype = None;
     let mut asset_compression = None;
     let mut companions = BTreeSet::new();
-    if let [image] = images.as_slice()
+    if let [(image, image_format)] = images.as_slice()
         && content.len() == 1
         && content.contains(image)
     {
         if matches_title(image) {
-            format = Some(if extension(image, &["exfat"]) {
-                "exFAT"
-            } else {
-                "FFPFSC"
-            });
+            format = Some(image_format.name().to_str()?);
             reason = None;
         } else {
             reason = Some("title_identity_requires_review");

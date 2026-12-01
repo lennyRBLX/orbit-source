@@ -25,32 +25,11 @@
 #define ORBIT_VERSION "1.9.7"
 #define ORBIT_DIRECT_SOURCE "direct-url"
 typedef struct {
-    char id[24], title[128], title_id[16], format[12], filename[160], url[2048], sha256[65];
-    char source[16], game_id[ORBIT_GAME_ID_CAP], platform[8];
-    char addon_id[ORBIT_GAME_ID_CAP], base_game_id[ORBIT_GAME_ID_CAP], base_title[128], addon_type[24], content_id[64];
-    char requirements[2048]; /* JSON snapshot of the selected DLC edition's requirements. */
-    char browser_url[256];
-    char remote_catalog_id[25]; /* Empty for built-in download providers. */
-    char remote_label[128]; /* Download link label from a community catalogue. */
-    char remote_version[32], remote_region[32], remote_edition[128], remote_filename[160], remote_source_page[256];
-    bool remote_filename_synthetic, remote_image_suffix_added;
-    char remote_format_hint[12], remote_compression_hint[8];
-    char remote_choice[65]; /* Stable fingerprint of a revealed PSPKG choice. */
-    char remote_provider_page[256]; /* Public provider selected for a PSPKG job. */
-    char mirror_key[65]; /* Shared identity of verified community mirrors, when available. */
-    char remote_group[24]; /* ID of the reconciled mirror group, when shared. */
-    char remote_alias[24]; /* ID of the canonical route for a repeated URL. */
-    bool remote_page; /* Stable catalogue identity is the selected provider page. */
-    char compression[8]; /* "zip", "7z" or "rar"; empty for a plain file. */
-    char archive_password[129]; /* Public source password, optional. */
-    int64_t size, extracted_size;
-    int64_t display_size; /* Catalogue estimate. Never used to verify a transfer. */
-    char content_format[8]; /* Legacy v8 display subtype (LZ4); not archive verification. */
-    char asset_compression[8]; /* ZSTD game assets; independent of the outer archive. */
-    bool archive_unverified; /* Identity checked; contents inspected after download. */
-    unsigned viking_context; /* Private job context: 1 system browser, 2 native dialog, 3 pass pasted from another device. */
-    int viking_user; /* The user that captured this link; never borrow another user's login. */
-    bool viking_authenticated;
+#define RELEASE_TEXT(name, size) char name[size];
+#define RELEASE_SCALAR(type, name) type name;
+#include "release_fields.h"
+#undef RELEASE_TEXT
+#undef RELEASE_SCALAR
 } Release;
 typedef struct {
     char id[24], label[64], root[512];
@@ -141,8 +120,7 @@ static inline bool job_awaits_replacement(const Job *job) {
 typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t changed;
-    pthread_t workers[ORBIT_MAX_DOWNLOADS];
-    unsigned worker_count, concurrent_downloads;
+    unsigned concurrent_downloads;
     DownloadPolicy download_policy;
     Release *releases; /* Fixed backing array, including the connection diagnostic. */
     size_t release_count;
@@ -154,8 +132,10 @@ typedef struct {
     size_t job_count;
     char favorites[ORBIT_MAX_RELEASES][ORBIT_GAME_ID_CAP];
     size_t favorite_count;
-    cJSON *saved_filters; /* Browse's named filters (saved_filters.c); NULL for none */
     char state_dir[512], desktop_storage[512], pair_code[7], tokens[16][65];
+#ifdef ORBIT_DESKTOP
+    char desktop_catalogue[2048];
+#endif
     char instance_id[33]; /* New per process; lets clients verify a service restart. */
     char preferred_storage[24];
     char launcher_status[24];
@@ -170,7 +150,7 @@ typedef struct {
     time_t pair_locked_until;
     time_t pair_notify_after; /* Monotonic seconds; notification requests share one cooldown. */
     int port;
-    bool desktop, listen_all, state_failed, autoboot;
+    bool desktop, listen_all, state_failed, autoboot, startup_complete;
     bool delete_archives; /* Remove a compressed download once its files are in place. */
     bool extract_archives; /* Extract compressed downloads; off keeps new ones as archives. */
     bool download_notifications; /* Show notifications on this PS5 ("downloadNotifications" in state.json). */
@@ -194,10 +174,7 @@ typedef struct {
     time_t debrid_next_create; /* Persisted TorBox submission pacing, including rejected requests. */
 } Orbit;
 extern Orbit orbit;
-static inline int64_t range_boundary(int64_t size, unsigned count, unsigned index) {
-    /* Avoid multiplying a potentially large file size before division. */
-    return (size / count) * index + ((size % count) * index) / count;
-}
+int64_t range_boundary(int64_t size, unsigned count, unsigned index);
 void copy_text(char *to, size_t cap, const char *s);
 /* Valid UTF-8 without control characters. */
 bool utf8_text(const char *s);
@@ -229,7 +206,9 @@ void catalog_load_cache(void);
 int catalog_start(void);
 void catalog_stop(void);
 cJSON *catalog_status(void);
+void catalog_startup_json_locked(cJSON *out);
 int catalog_refresh(char *error, size_t cap);
+int catalog_retry_startup(char *error, size_t cap);
 bool provider_supported(const Release *release);
 bool provider_url_supported(const Release *release);
 bool provider_browser_supported(const Release *release);
@@ -276,7 +255,8 @@ bool storage_rebind_locked(Job *job);
 int storage_open(const Job *job);
 int storage_open_path(const Job *job, const char *path);
 int storage_check_writable(int directory);
-void *download_worker(void *unused);
+int download_workers_start(unsigned count, size_t stack_size);
+void download_workers_join(void);
 cJSON *jobs_json_locked(void);
 int job_create_replacement_locked(const Release *release, const Storage *drive,
                                   const struct LibraryReplacement *replacement, bool preview,
@@ -329,12 +309,8 @@ void storage_hold_clear(int which);
 bool storage_hold_conflict_locked(const Job *job);
 bool storage_path_downloading_locked(const char *path);
 int history_clear_locked(const cJSON *input, char *error, size_t cap);
+void favorites_reconcile_catalogue_locked(void);
 cJSON *favorites_json_locked(void);
-int favorite_set_locked(const cJSON *input, char *error, size_t cap);
-/* Browse's saved filters, shared by every app (docs/api.md#saved-filters). */
-cJSON *saved_filters_json_locked(void);
-void saved_filters_load_locked(const cJSON *saved);
-int saved_filters_change_locked(const cJSON *input, char *error, size_t cap);
 int read_regular_file(const char *path, size_t max, unsigned char **data, size_t *length);
 int autoboot_install(const unsigned char *image, size_t length, const char *version);
 void autoboot_saved_version(char *version, size_t cap);
@@ -360,7 +336,6 @@ int integration_set(const char *manager, bool enabled, char *error, size_t cap);
 int api_start(void);
 void api_stop(void);
 /* The active IPv4 LAN address, or empty when no usable route is available. Sends no traffic. */
-void orbit_lan_address(char *out, size_t cap);
 int library_start(void);
 void library_stop(void);
 cJSON *library_snapshot(bool refresh);
@@ -372,7 +347,6 @@ cJSON *library_space_games(const char *root);
 cJSON *library_action_result(const char *request);
 /* Ask ShadowMount to scan soon: Files put a game image or folder in homebrew. */
 void library_auto_scan(void);
-int pairing_notify(void);
 int notify_console(const char *text);
 /* Events the owner can be notified about, on this PS5 and through ntfy. */
 enum {
@@ -411,7 +385,5 @@ int art_get(const char *game_id, const char *kind, bool catalogue_only, const ch
 void diagnostics_event_locked(const char *phase, const Job *job, long http_status, int curl_code);
 void diagnostics_begin(void);
 void diagnostics_stage(const char *phase, const char *status, int result);
-cJSON *diagnostics_snapshot(void);
 /* Saves the report on a drive; 0 with {path, storageId, label} in *result, or an HTTP status. */
-int diagnostics_export(const cJSON *input, cJSON **result, char *error, size_t cap);
 #endif

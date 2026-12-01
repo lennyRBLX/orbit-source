@@ -3,14 +3,11 @@ use anyhow::{Context, Result, ensure};
 use flate2::{Compression, GzBuilder};
 use regex::Regex;
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashSet},
-    fmt::Write as _,
-    fs,
-    io::Write as _,
-    path::Path,
-};
+use std::{fmt::Write as _, fs, io::Write as _, path::Path};
 use walkdir::WalkDir;
+
+#[path = "../../notification_messages.rs"]
+pub(crate) mod notification_messages;
 
 fn json(path: impl AsRef<Path>) -> Result<Value> {
     Ok(serde_json::from_slice(
@@ -55,11 +52,13 @@ pub fn launcher() -> Result<()> {
         .context("invalid httpPort")?;
     let mut manifest = json("launcher/sce_sys/param.json")?;
     manifest["deeplinkUri"] = format!("http://127.0.0.1:{port}/").into();
+    let manifest = serde_json::to_string_pretty(&manifest)? + "\n";
+    header("launcher-manifest.json", &manifest)?;
     let mut out = String::new();
     array(
         &mut out,
         "launcher_manifest",
-        (serde_json::to_string_pretty(&manifest)? + "\n").as_bytes(),
+        manifest.as_bytes(),
     );
     array(
         &mut out,
@@ -76,51 +75,10 @@ pub fn launcher() -> Result<()> {
 }
 
 pub fn messages() -> Result<()> {
-    let mut tables = BTreeMap::new();
-    for entry in fs::read_dir("i18n")? {
-        let path = entry?.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("json") {
-            let lang = path
-                .file_stem()
-                .unwrap()
-                .to_str()
-                .context("invalid language filename")?;
-            if lang != "en" {
-                tables.insert(lang.to_string(), json(path)?);
-            }
-        }
-    }
-    let pattern = Regex::new(r#"MESSAGE\("((?:[^"\\]|\\.)*)"\)"#)?;
-    let source = fs::read_to_string("backend/notify.c")?;
-    let mut rows = Vec::new();
-    let mut seen = HashSet::new();
-    for capture in pattern.captures_iter(&source) {
-        let english = capture.get(1).unwrap().as_str();
-        if seen.insert(english) {
-            let values = tables
-                .values()
-                .map(|table| {
-                    table[english]
-                        .as_str()
-                        .map(literal)
-                        .unwrap_or_else(|| "NULL".into())
-                })
-                .collect::<Vec<_>>();
-            rows.push(format!("{{{},{{{}}}}}", literal(english), values.join(",")));
-        }
-    }
-    let langs = tables
-        .keys()
-        .map(|k| literal(k))
-        .collect::<Vec<_>>()
-        .join(",");
-    header(
-        "messages.h",
-        &format!(
-            "#ifndef ORBIT_MESSAGES_H\n#define ORBIT_MESSAGES_H\n#include <stddef.h>\n#define ORBIT_MESSAGE_LANGUAGES {}\nstatic const char *const orbit_message_languages[ORBIT_MESSAGE_LANGUAGES] = {{{langs}}};\nstatic const struct {{ const char *english; const char *text[ORBIT_MESSAGE_LANGUAGES]; }} orbit_messages[] = {{{}}};\n#endif\n",
-            tables.len(),
-            rows.join(",")
-        ),
+    let rust = notification_messages::render(Path::new(".")).map_err(anyhow::Error::from_boxed)?;
+    write(
+        Path::new("build/generated/notification_messages.rs"),
+        rust.as_bytes(),
     )
 }
 

@@ -107,6 +107,16 @@ impl Launcher {
 }
 
 pub fn launcher() -> Result<()> {
+    ensure!(
+        Command::new(super::native::gmake())
+            .args([
+                "build/orbit-launcher-test",
+                "build/orbit-launcher-platform-test"
+            ])
+            .status()?
+            .success(),
+        "building the Rust launcher test drivers failed"
+    );
     let f = Launcher::new()?;
     f.check(Registration::Success, false, "result 1 1 1")?;
     let title = f.apps.join("ORBT00001/sce_sys");

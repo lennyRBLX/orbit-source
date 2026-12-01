@@ -107,9 +107,7 @@ fn compiler(platform: &str, tool: &str) -> Result<PathBuf> {
     ensure!(platform == "host", "expected host or ps5");
     let (var, default) = match tool {
         "clang" => ("HOST_CC", "clang"),
-        "clang++" => ("HOST_CXX", "clang++"),
         "ar" => ("AR", "ar"),
-        "objcopy" => ("OBJCOPY", "llvm-objcopy"),
         _ => bail!("unknown compiler tool {tool}"),
     };
     if let Some(value) = env::var_os(var) {
@@ -215,144 +213,8 @@ pub fn payload() -> Result<()> {
 
 const SDK_HASH: &str = "a9cc9929f21b2b2c5d5b309f3bab4997067c45281c0622cf4838b1aecba66fcb";
 
-pub fn decoder(kind: &str, platform: &str) -> Result<()> {
-    let root = env::current_dir()?;
-    let output = root.join(".deps").join(format!("{kind}-{platform}"));
-    fs::create_dir_all(&output)?;
-    let cxx = compiler(platform, "clang++")?;
-    let ar = compiler(platform, "ar")?;
-    if kind == "7zip" {
-        let archive = source("7z2603-src.7z", "7z2603-src.7z")?;
-        let src = root.join(".deps/7zip");
-        let project = src.join("CPP/7zip/Bundles/Format7zF");
-        if !project.join("makefile.gcc").is_file() {
-            fs::create_dir_all(&src)?;
-            if cfg!(target_os = "macos") {
-                run(Command::new("tar")
-                    .arg("-xf")
-                    .arg(archive)
-                    .arg("-C")
-                    .arg(src))?;
-            } else {
-                run(Command::new("7z")
-                    .args(["x", "-y", "-bso0"])
-                    .arg(format!("-o{}", src.display()))
-                    .arg(archive))?;
-            }
-        }
-        crate::dependencies::patch_decoder()?;
-        let library = output.join("liborbit7zip.a");
-        let mut make = Command::new(gmake());
-        make.current_dir(&project)
-            .args(["-f", "makefile.gcc", "-f"])
-            .arg(root.join("tools/7zip-orbit.mak"))
-            .args([
-                "orbit-static",
-                "ST_MODE=1",
-                "DISABLE_RAR=1",
-                "CFLAGS_WARN_WALL=-Wall -Wextra",
-                "CXX_WARN_FLAGS=",
-                "CFLAGS_BASE_LIST=-c -ffunction-sections -fdata-sections",
-            ])
-            .arg(format!("-j{}", jobs()))
-            .arg(format!("CC={}", compiler(platform, "clang")?.display()))
-            .arg(format!("CXX={}", cxx.display()))
-            .arg(format!("AR={}", ar.display()))
-            .arg(format!("O={}", output.display()));
-        if platform == "ps5" {
-            make.arg("ORBIT_PS5=1");
-        }
-        run(&mut make)?;
-        let mut objcopy = Command::new(compiler(platform, "objcopy")?);
-        for sym in [
-            "Alloc",
-            "Construct",
-            "DecodeSymbol",
-            "Free",
-            "Init",
-            "MakeEscFreq",
-            "Update1",
-            "Update1_0",
-            "Update2",
-        ] {
-            let prefix = if platform == "host" && cfg!(target_os = "macos") {
-                "_"
-            } else {
-                ""
-            };
-            objcopy
-                .arg("--redefine-sym")
-                .arg(format!("{prefix}Ppmd8_{sym}={prefix}Orbit7zip_Ppmd8_{sym}"));
-        }
-        let temp = tempfile::tempdir_in(&output)?;
-        let renamed = temp.path().join("liborbit7zip.a");
-        run(objcopy.arg(output.join("orbit-objects.a")).arg(&renamed))?;
-        fs::rename(renamed, library)?;
-        return Ok(());
-    }
-    ensure!(kind == "unrar", "unknown decoder {kind}");
-    let temp = tempfile::tempdir_in(&output)?;
-    let src = output.join("src");
-    unpack(
-        &source("unrarsrc-7.2.7.tar.gz", "unrarsrc-7.2.7.tar.gz")?,
-        &src,
-    )?;
-    let mut objects = Vec::new();
-    if platform == "ps5" {
-        let rt = "compiler-rt-18.1.3.src";
-        let model = format!("{rt}/lib/builtins/cpu_model");
-        run(Command::new("tar")
-            .current_dir(temp.path())
-            .arg("-xf")
-            .arg(source(&format!("{rt}.tar.xz"), &format!("{rt}.tar.xz"))?)
-            .arg(format!("{model}/x86.c"))
-            .arg(format!("{model}/cpu_model.h")))?;
-        let out = temp.path().join("cpu_model.o");
-        run(Command::new(compiler(platform, "clang")?)
-            .args(["-O2", "-DNDEBUG", "-c"])
-            .arg(temp.path().join(model).join("x86.c"))
-            .arg("-o")
-            .arg(&out))?;
-        objects.push(out);
-    }
-    let names = "rar strlist strfn pathfn smallfn global file filefn filcreat archive arcread unicode system
-        crypt crc rawread encname resource match timefn rdwrfn consio options errhnd rarvm secpassword
-        rijndael getbits sha1 sha256 blake2s hash extinfo extract volume list find unpack headers
-        threadpool rs16 cmddata ui largepage filestr scantree dll qopen".split_whitespace().collect::<Vec<_>>();
-    for batch in names.chunks(jobs()) {
-        std::thread::scope(|scope| -> Result<()> {
-            let mut compiles = Vec::new();
-            for name in batch {
-                let obj = temp.path().join(format!("{name}.o"));
-                objects.push(obj.clone());
-                let mut cmd = Command::new(&cxx);
-                cmd.args([
-                    "-O3",
-                    "-std=c++11",
-                    "-w",
-                    "-DRARDLL",
-                    "-DRAR_SMP",
-                    "-D_FILE_OFFSET_BITS=64",
-                    "-D_LARGEFILE_SOURCE",
-                    "-ffunction-sections",
-                    "-fdata-sections",
-                    "-c",
-                ])
-                .arg(src.join(format!("{name}.cpp")))
-                .arg("-o")
-                .arg(obj);
-                compiles.push(scope.spawn(move || run(&mut cmd)));
-            }
-            for child in compiles {
-                child.join().expect("compiler thread stopped")?;
-            }
-            Ok(())
-        })?;
-    }
-    let library = temp.path().join("libunrar.a");
-    run(Command::new(ar).arg("rcs").arg(&library).args(objects))?;
-    fs::rename(library, output.join("libunrar.a"))?;
-    Ok(())
+pub fn test_archives() -> Result<()> {
+    run(Command::new(gmake()).arg("test-archives"))
 }
 
 const ARCHIVE_FLAGS: &[&str] = &[
@@ -364,7 +226,7 @@ const ARCHIVE_FLAGS: &[&str] = &[
     "--disable-bsdunzip",
     "--disable-acl",
     "--disable-xattr",
-    "--without-openssl",
+    "--with-openssl",
     "--without-xml2",
     "--without-expat",
     "--without-iconv",
@@ -437,6 +299,8 @@ pub fn libraries(platform: &str) -> Result<()> {
         "LDFLAGS",
         format!("-L{}", installed.join("lib").display()).into(),
     ));
+    let archive_uses_openssl = ps5 || !cfg!(target_os = "macos");
+    let archive_crypto_marker = installed.join("lib/orbit-libarchive-openssl");
     let make = gmake();
     for (name, alias, lib, flags) in [
         (
@@ -513,7 +377,9 @@ pub fn libraries(platform: &str) -> Result<()> {
         if !ps5 && !matches!(lib, "libmicrohttpd.a" | "libarchive.a") {
             continue;
         }
+        let require_zip_crypto = lib == "libarchive.a" && archive_uses_openssl;
         if installed.join("lib").join(lib).is_file()
+            && (!require_zip_crypto || archive_crypto_marker.is_file())
             && env::var_os("ORBIT_REBUILD_DEPS").as_deref() != Some("1".as_ref())
         {
             continue;
@@ -559,6 +425,14 @@ pub fn libraries(platform: &str) -> Result<()> {
             }
         }
         run(&mut configure)?;
+        if require_zip_crypto {
+            let config = fs::read_to_string(temp.path().join("config.h"))?;
+            ensure!(
+                config.contains("#define HAVE_LIBCRYPTO 1")
+                    && config.contains("#define HAVE_PKCS5_PBKDF2_HMAC_SHA1 1"),
+                "libarchive needs OpenSSL libcrypto to open encrypted ZIP files"
+            );
+        }
         let mut build = command(&make);
         build.arg(format!("-j{}", jobs()));
         match lib {
@@ -581,6 +455,9 @@ pub fn libraries(platform: &str) -> Result<()> {
             install.arg(format!("DESTDIR={}", path.display()));
         }
         run(&mut install)?;
+        if require_zip_crypto {
+            fs::write(&archive_crypto_marker, b"OpenSSL ZIP support\n")?;
+        }
     }
     Ok(())
 }

@@ -72,11 +72,9 @@ bool remote_download_confirm_missing(const char *url, atomic_bool *cancel);
 int remote_download_verify(Release *release, const char *url, atomic_bool *cancel,
                            char *error, size_t cap);
 typedef enum {
-    REMOTE_METADATA_NONE, REMOTE_METADATA_FOUND, REMOTE_METADATA_MISSING, REMOTE_METADATA_INTERACTIVE,
-    REMOTE_METADATA_CHALLENGE, REMOTE_METADATA_TIMEOUT, REMOTE_METADATA_NETWORK, REMOTE_METADATA_HTTP,
-    REMOTE_METADATA_REDIRECT, REMOTE_METADATA_TOO_LARGE, REMOTE_METADATA_NO_SIZE,
-    REMOTE_METADATA_AMBIGUOUS, REMOTE_METADATA_UNSUPPORTED,
-    REMOTE_METADATA_ARCHIVE_LOGIN,
+#define METADATA_STATUS(native, rust, value) REMOTE_METADATA_##native = value,
+#include "remote_metadata_fields.h"
+#undef METADATA_STATUS
 } RemoteMetadataStatus;
 const char *remote_metadata_status(RemoteMetadataStatus status);
 const char *remote_patch_artwork_term(const Release *release);
@@ -88,16 +86,11 @@ cJSON *remote_pspkg_public_fields(const char *url, RemoteMetadataStatus *status,
 const char *remote_pspkg_content_kind(const char *label, const char *filename, const char *group,
                                       const char *edition);
 typedef struct {
-    RemoteMetadataStatus status;
-    unsigned confidence, candidate_count;
-    long http_status;
-    bool attempted, archive_requires_login;
-    int64_t candidates[12];
-    char effective_host[254];
-    char filename[160];
-    char format[24], compression[16];
-    int64_t size;
-    bool exact;
+#define METADATA_FIELD(type, name) type name;
+#define METADATA_ARRAY(type, name, capacity) type name[capacity];
+#include "remote_metadata_fields.h"
+#undef METADATA_FIELD
+#undef METADATA_ARRAY
 } RemoteFileMetadata;
 const char *remote_pspkg_route(const char *url, bool intermediate, atomic_bool *cancel,
                                char *out, size_t cap, RemoteFileMetadata *metadata);

@@ -1,9 +1,9 @@
 // What a download is doing and what can be done with it, shared by every
 // layout of Downloads (Store's list and the other interfaces' views).
-import type { Job, Storage, System } from "./types";
+import { bytes, type Game, type Job, type Storage, type System } from "./types";
 import { t } from "./i18n";
 
-export const statusLabels: Record<Job["status"], string> = {
+const statusLabels: Record<Job["status"], string> = {
   queued: /* i18n */ "Queued",
   downloading: /* i18n */ "Downloading",
   retrying: /* i18n */ "Retrying",
@@ -16,6 +16,22 @@ export const statusLabels: Record<Job["status"], string> = {
   complete: /* i18n */ "Complete",
   cancelled: /* i18n */ "Cancelled",
 };
+export function jobStatusLabel(job: Job) {
+  return t(statusLabels[job.status] || job.status);
+}
+export function jobStatusWithRemoval(job: Job) {
+  if (job.removingFiles) return t("Deleting downloaded files…");
+  return job.removalError ? t(job.removalError) : jobStatusLabel(job);
+}
+export function jobVerificationLabel(job: Job) {
+  return job.verification === "sha256" ? t("SHA-256 verified") : t("Size verified");
+}
+export function jobIdentity(job: Job, game: Game | undefined) {
+  const release = game?.releases.find((r) => r.id === job.releaseId);
+  const title = (release && game?.title) || job.title || game?.title || job.filename;
+  return { release, title };
+}
+
 export type DownloadView = "Active" | "Finished" | "Failed" | "Cancelled";
 export const downloadViews: DownloadView[] = [
   /* i18n */ "Active",
@@ -24,16 +40,24 @@ export const downloadViews: DownloadView[] = [
   /* i18n */ "Cancelled",
 ];
 // Time left at this speed: minutes, then hours and minutes past the first hour.
-export function timeLeft(speed: string, seconds: number) {
+function timeLeft(speed: string, seconds: number) {
   const minutes = Math.ceil(seconds / 60);
   return minutes < 60
     ? t("{speed}/s · {minutes} min remaining", { speed, minutes })
     : t("{speed}/s · {hours} h {minutes} min remaining", { speed, hours: Math.floor(minutes / 60), minutes: minutes % 60 });
 }
 // A retry's wait: seconds, then minutes once it's two minutes or more.
-export function retryWait(seconds: number) {
+function retryWait(seconds: number) {
   return seconds < 120 ? t("Retrying in {seconds} s", { seconds }) : t("Retrying in {minutes} min", { minutes: Math.ceil(seconds / 60) });
 }
+export function jobTiming(job: Job, done: number, total: number) {
+  if (job.status === "retrying") {
+    const seconds = Math.ceil(job.retryAt - Date.now() / 1000);
+    return seconds > 0 ? retryWait(seconds) : t("Waiting to retry…");
+  }
+  if (job.speed > 0) return timeLeft(bytes(job.speed), (total - done) / job.speed);
+}
+
 export const inactive = (job: Job) => ["complete", "cancelled"].includes(job.status);
 export const waiting = (job: Job) => ["queued", "paused", "retrying"].includes(job.status);
 export const running = (job: Job) =>

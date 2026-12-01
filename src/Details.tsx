@@ -1,16 +1,18 @@
 import { Artwork } from "./Artwork";
-import { catalogueAnchor, useCurrentGameVersion, type TitleDetails } from "./catalog";
+import { GameTitle } from "./GameTitle";
+import { useCurrentGameVersion, useProviderMetadata, type TitleDetails } from "./catalog/collect";
 import { GameInsights } from "./GameInsights";
+import { GameDetailFacts, GameDetailThumbnail, GamePreviews, GameRatings } from "./GameDetailsMedia";
+import { mergeInsights } from "./insights";
 import { AddonInfo } from "./AddonInfo";
-import { api } from "./api";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./components";
 import { openFreeSpace } from "./FreeSpace";
-import { GameSheet, PadSymbol, type SheetView } from "./GameSheet";
+import { GameSheet, type SheetView } from "./GameSheet";
+import { PadSymbol } from "./PadSymbol";
 import { useDebrid, torboxAvailable } from "./Debrid";
 import {
   bytes,
-  formatVersion,
   type Release,
   releaseProvider,
   releaseSize,
@@ -24,9 +26,9 @@ import {
   type LibraryTarget,
 } from "./types";
 import { defaultDrive, downloadSpacePlan, releaseState } from "./collection";
-import { gamePlatform, gamePlatformLabel } from "./platform";
+import { gamePlatform, gamePlatforms, type PlayStationPlatform } from "./platform";
 import type { BrowserSelection } from "./browserHandoff";
-import { formatDate, genreName, placeName, t } from "./i18n";
+import { genreName, placeName, t } from "./i18n";
 import { firmwareLabel, firmwareWarning } from "./firmware";
 import { rich } from "./Rich";
 import "./details.css";
@@ -36,8 +38,8 @@ import { CrossbarList, type XbRow } from "./interfaces/CrossbarList";
 import { Glyph } from "./interfaces/Glyph";
 import { PnGroup, PnTile } from "./interfaces/PanoramaParts";
 import { menuKeys } from "./interfaces/menuKeys";
-import type { BrowseFilters } from "./browse";
-import { downloadArchiveLabel, downloadFormatLabel, downloadSections, preferredRelease, pspkgDownloadOptions, rememberChoice, sortDownloadLinks } from "./downloadChoice";
+import type { BrowseFilters } from "./catalog/qualify";
+import { downloadArchiveLabel, downloadFormatLabel, downloadSections, isCurrentDownloadVersion, preferredRelease, pspkgDownloadOptions, rememberChoice, sortDownloadLinks } from "./downloadChoice";
 import {
   CinemaEverything,
   CrossbarEverything,
@@ -54,10 +56,8 @@ const noCatalog: BundleCatalog = {
   watchBundle: () => () => undefined,
 };
 export function Details({
-  addonCount = 0, openAddons,
   initialSelection,
   browseFilters,
-  browseTorbox,
   back,
   game,
   titleDetails,
@@ -81,13 +81,9 @@ export function Details({
 }: {
   // Add-ons and Download all, for Get everything.
   catalog?: BundleCatalog;
-  addonCount?: number;
-  openAddons?: () => void;
   initialSelection?: BrowserSelection;
   // The filters Browse had when the game was opened: its matching option comes first.
   browseFilters?: BrowseFilters;
-  // The sources TorBox can download now, for Browse's "TorBox available" source.
-  browseTorbox?: ReadonlySet<string>;
   back: () => void;
   game: Game;
   titleDetails: { data?: TitleDetails; loading: boolean; error?: string };
@@ -118,9 +114,7 @@ export function Details({
   const [destination, setDestination] = useState(
       initialSelection?.storageId || "",
     ),
-    [releaseId, setReleaseId] = useState(
-      () => initialSelection?.releaseId || preferredRelease(game.releases, browseFilters, undefined, browseTorbox).id,
-    ),
+    [releaseId, setReleaseId] = useState(initialSelection?.releaseId || ""),
     [pending, setPending] = useState(false),
     [error, setError] = useState("");
   const [downloadAgain, setDownloadAgain] = useState(false);
@@ -131,15 +125,19 @@ export function Details({
   const page = useRef<HTMLElement>(null);
   const tagline = game.tagline?.trim();
   const description = game.description?.trim();
-  const addonAccess = !game.addonId && addonCount > 0 && <button className="addon-access" onClick={openAddons}>{t("Add-ons ({count})", { count: addonCount })}</button>;
   const debrid = useDebrid(!!system?.paired);
   const [deliveryChoice, setDelivery] = useState<"direct" | "torbox" | null>(null);
+  const [platformChoice, setPlatformChoice] = useState<PlayStationPlatform>();
+  const [pspkgReturnGameId] = useState(() => {
+    const url = new URL(window.location.href);
+    return url.hash === "#pspkg" ? url.searchParams.get("game") : null;
+  });
   const iface = useInterfacePrefs().prefs.name;
   // Cinema shows About in place of the download choices.
   const [showAbout, setShowAbout] = useState(false);
   // Crossbar: the focused row and the choice menu that's open.
   const [xbRow, setXbRow] = useState<string | undefined>();
-  const [xbMenu, setXbMenu] = useState<"version" | "using" | "save" | "everything" | null>(null);
+  const [xbMenu, setXbMenu] = useState<"platform" | "version" | "using" | "save" | "everything" | null>(null);
   const openDownloadLinks = useCallback(() => {
     if (iface === "store") setSheet("source");
     else if (iface === "cinema") setSheet("downloads");
@@ -147,12 +145,11 @@ export function Details({
     else page.current?.querySelector<HTMLElement>(".pn-versions")?.scrollIntoView({ block: "nearest", inline: "start" });
   }, [iface]);
   useEffect(() => {
-    const url = new URL(window.location.href);
-    if (url.hash === "#pspkg" && url.searchParams.get("game") === game.id) {
+    if (window.location.hash === "#pspkg" && game.releases.some(r => r.gameId === pspkgReturnGameId)) {
       openDownloadLinks();
-      window.history.replaceState(window.history.state, "", url.pathname + url.search);
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
     }
-  }, [game.id, openDownloadLinks]);
+  }, [game.releases, openDownloadLinks, pspkgReturnGameId]);
   // Cinema: the sheet takes the focus as it rises (its start button, the
   // chosen version, delivery and drive beside it; or the facts), and hands
   // it back to the button that raised it, as on the PS5 app.
@@ -187,58 +184,31 @@ export function Details({
       document.querySelector<HTMLElement>(".xb-game .xb-row.on .xb-row-main")?.focus({ preventScroll: true });
   }, [xbMenu]);
   const community = titleDetails.data;
+  const insights = mergeInsights(community?.insights, game.insights);
   const [pspkgListing, setPspkgListing] = useState("");
-  const packagedAnchor = catalogueAnchor(game, browseFilters?.platform);
+  const downloadPlatforms = gamePlatforms([...game.releases, ...(community?.releases ?? [])]);
+  const showPlatformChoice = downloadPlatforms.length > 1;
+  const handoff = platformChoice ? undefined : initialSelection;
+  const handoffRelease = handoff && (community?.releases.find(r => r.id === handoff.releaseId) ??
+    game.releases.find(r => r.id === handoff.releaseId));
+  const returnListing = pspkgReturnGameId ? community?.pspkg.find(listing =>
+    listing.gameId === pspkgReturnGameId && listing.id === browser?.pspkgReleaseId) : undefined;
+  const requestedPlatform = platformChoice ?? (handoffRelease && gamePlatform(handoffRelease)) ?? returnListing?.platform;
+  const downloadPlatform = requestedPlatform && downloadPlatforms.includes(requestedPlatform)
+    ? requestedPlatform : downloadPlatforms[0];
+  const platformReleases = game.releases.filter(r => gamePlatform(r) === downloadPlatform);
+  const packagedAnchor = platformReleases.find(r => r.catalogueOnly);
   const isPspkgListing = (r: Release) => r.sourceId === "remote" && r.provider === "PSPKG";
   const communityOptions = [
-    ...game.releases.map((r) => community?.releases.find((extra) => extra.id === r.id) ?? r),
+    ...platformReleases.map((r) => community?.releases.find((extra) => extra.id === r.id) ?? r),
     ...(community?.releases.filter((r) => !game.releases.some((existing) => existing.id === r.id)) ?? []),
-  ].filter(r => !r.catalogueOnly && !isPspkgListing(r));
-  type ProviderFile = {
-    id: string;
-    status: string;
-    sizeOnly?: boolean;
-    mirrorSizeConflict?: boolean;
-    sizeBytes: number;
-    exact: boolean;
-    mirrorCount?: number;
-  } &
-    Partial<Pick<Release, "filename" | "filenameHint" | "resolvedVersion" | "format" | "compression" | "provider" |
-      "torboxHosts" | "torboxCached" | "torboxSizeBytes" | "torboxPending" | "browserAvailable" | "directAvailable" | "sizeEstimateBytes">>;
-  const [providerFiles, setProviderFiles] = useState<Record<string, ProviderFile>>({});
+  ].filter(r => gamePlatform(r) === downloadPlatform && !r.catalogueOnly && !isPspkgListing(r));
   const torboxRevision = debrid.status?.connected && !debrid.status.busy ? debrid.status.revision : undefined;
   const metadataIds = communityOptions
     .filter((r) => r.providerMetadata)
     .map((r) => r.id)
     .join(",");
-  useEffect(() => {
-    setProviderFiles({});
-    if (!system?.paired || !metadataIds) return;
-    const ids = metadataIds.split(",");
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let offset = 0;
-    async function poll() {
-      const batch = ids.slice(offset, offset + 32).join(",");
-      try {
-        const info = await api<{ pending: boolean; files: ProviderFile[] }>(
-          `/community-metadata?ids=${encodeURIComponent(batch)}`,
-          undefined, { signal: controller.signal },
-        );
-        if (controller.signal.aborted) return;
-        setProviderFiles((current) => ({
-          ...current,
-          ...Object.fromEntries(info.files.map((file) => [file.id, file])),
-        }));
-        if (!info.pending) offset += 32;
-      } catch {
-        // Retry the current batch while this title remains open.
-      }
-      if (!controller.signal.aborted && offset < ids.length) timer = setTimeout(poll, 1200);
-    }
-    void poll();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [metadataIds, system?.paired, torboxRevision]);
+  const providerFiles = useProviderMetadata(metadataIds, system, torboxRevision);
   const catalogueOptions = communityOptions.map((r) => {
     const file = providerFiles[r.id];
     if (!file) return r;
@@ -267,17 +237,16 @@ export function Details({
       metadataSizeOnly: file.sizeOnly,
     };
   });
-  const catalogueListings = game.releases.filter(isPspkgListing);
-  const listings = community?.pspkg.length ? community.pspkg :
-    catalogueListings.map(({ id, title }) => ({ id, title, titleIdMatch: false }));
-  const lookupGameId = packagedAnchor?.gameId ?? game.id;
-  const pspkgHere = browser?.pspkgGameId === lookupGameId ||
-    (!browser?.pspkgGameId && listings.some((listing) => listing.id === browser?.pspkgReleaseId)) ? browser : null;
-  const listingId = listings.find((listing) => listing.id === pspkgListing)?.id ||
-    listings.find(listing => listing.id === pspkgHere?.pspkgReleaseId)?.id ||
-    listings.find((listing) => listing.titleIdMatch)?.id || listings[0]?.id;
+  const listings = community?.pspkgIndexed ? community.pspkg.filter(listing => listing.platform === downloadPlatform) : [];
+  const browsingListing = listings.find(listing => listing.id === browser?.pspkgReleaseId &&
+    (!browser?.pspkgGameId || browser.pspkgGameId === listing.gameId));
+  const pspkgHere = browsingListing ? browser : null;
+  const listing = listings.find(option => option.id === pspkgListing) ?? browsingListing ??
+    listings.find(option => option.titleIdMatch) ?? listings[0];
+  const listingId = listing?.id;
+  const listingGameId = listing?.gameId ?? packagedAnchor?.gameId ?? game.id;
   const fetched = listingId && pspkgHere?.pspkgReleaseId === listingId
-    ? pspkgDownloadOptions(game, listingId, pspkgHere.pspkgLinks ?? []) : [];
+    ? pspkgDownloadOptions(game, listingId, pspkgHere.pspkgLinks ?? [], downloadPlatform, listingGameId) : [];
   const options = [
     ...catalogueOptions.filter((option) => !fetched.length || option.id !== listingId),
     ...fetched,
@@ -295,19 +264,23 @@ export function Details({
     option.torboxCached && torboxAvailable(debrid.status, option) ? prefix + t("Cached") : "";
   // Preserve the game and its library actions when every download option is missing.
   const gameOptions = availableReleases.filter(r => !r.pspkgContentKind || r.pspkgContentKind === "game");
+  const sourceFilters = browseFilters && { ...browseFilters, platform: "" };
   const release = availableReleases.find((r) => r.id === releaseId) ||
-    (gameOptions.length ? preferredRelease(gameOptions, browseFilters, undefined, browseTorbox) : undefined) ||
+    (gameOptions.length ? preferredRelease(gameOptions, sourceFilters) : undefined) ||
     availableReleases[0] || catalogueOptions.find((r) => r.id === releaseId) ||
-    catalogueOptions[0] || packagedAnchor || game.releases[0];
+    catalogueOptions[0] || packagedAnchor || platformReleases[0];
   const selectedOptionAvailable = availableReleases.some(r =>
-    r.id === release.id && (!initialSelection || r.id === releaseId) &&
-    (r.id !== initialSelection?.releaseId || r.browserAvailable));
+    r.id === release.id && (!handoff || r.id === releaseId) &&
+    (r.id !== handoff?.releaseId || r.browserAvailable));
   const isPspkg = !selectedOptionAvailable && !!listingId;
   const noDownloadOptions = !selectedOptionAvailable && (release.catalogueOnly || isPspkgListing(release));
   const version = releaseVersion(release);
+  const genre = genreName(game.genre || "");
   const currentVersion = useCurrentGameVersion(game.addonId || release.homebrew ||
-    (packagedAnchor && !community && titleDetails.loading) ? "" : lookupGameId,
+    (packagedAnchor && !community && titleDetails.loading) ? "" : release.gameId,
     gamePlatform(release), release.id, system);
+  const latestLabel = (option: Release) =>
+    isCurrentDownloadVersion(option, currentVersion) && <><b>{t("Latest")}</b>{" · "}</>;
   const archiveLabel = downloadArchiveLabel(release);
   const canTorbox = torboxAvailable(debrid.status, release) && (!release.providerMissing || !!release.torboxCached);
   const delivery = canTorbox && (release.providerMissing || deliveryChoice !== "direct") ? "torbox" : "direct";
@@ -367,14 +340,14 @@ export function Details({
   // Download doesn't fit on this drive: it opens Not enough space instead.
   const short = !!drive && !enough;
   useEffect(() => {
-    if (!initialSelection && releases.length && release.id !== releaseId)
+    if (!handoff && releases.length && release.id !== releaseId)
       setReleaseId(release.id);
-  }, [initialSelection, releases.length, release.id, releaseId]);
+  }, [handoff, releases.length, release.id, releaseId]);
   useEffect(() => {
     setError("");
     setDownloadAgain(false);
     setDelivery(null);
-  }, [releaseId]);
+  }, [downloadPlatform, releaseId]);
   useEffect(() => {
     window.scrollTo(0, 0);
     if (initialSelection) return;
@@ -441,12 +414,12 @@ export function Details({
       setPending(false);
     }
   }
-  async function fetchLinks(id = listingId) {
-    if (!id) return;
+  async function fetchLinks() {
+    if (!listingId) return;
     setPending(true);
     setError("");
     try {
-      await fetchPspkgLinks(id, lookupGameId);
+      await fetchPspkgLinks(listingId, listingGameId);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -456,6 +429,12 @@ export function Details({
   function chooseRelease(id: string) {
     setReleaseId(id);
     setSheet("downloads");
+  }
+  function choosePlatform(platform: PlayStationPlatform) {
+    if (platform === downloadPlatform) return;
+    setPlatformChoice(platform);
+    setReleaseId("");
+    setPspkgListing("");
   }
   function toggleFavorite() {
     if (game.addonId) return;
@@ -552,18 +531,24 @@ export function Details({
     </button>
   );
   const fetchStatus = pspkgHere?.pspkgReleaseId === listingId && pspkgStatus(pspkgHere?.pspkgStatus);
+  const listingSelect = showPspkg && listings.length > 1 && (
+    <select
+      className={iface === "store" ? "pspkg-listing" : "pspkg-listing pspkg-listing-context"}
+      aria-label={t("PSPKG listing")}
+      value={listingId}
+      disabled={pending || !!browser?.active}
+      onChange={(event) => setPspkgListing(event.target.value)}
+    >
+      {listings.map((listing) => (
+        <option key={listing.id} value={listing.id}>
+          {listing.title}{listing.titleIdMatch ? ` · ${t("Matching title ID")}` : ""}
+        </option>
+      ))}
+    </select>
+  );
   const pspkgContext = !game.addonId && (
     <>
-      {currentVersion && <p className="game-current-version">
-        {t("Current game version {version}", { version: formatVersion(currentVersion.version) })}
-        {currentVersion.titleId && ` · ${currentVersion.titleId}`}
-      </p>}
-      {listings.length > 1 && (
-        <select className="pspkg-listing" aria-label={t("PSPKG listing")} value={listingId}
-          disabled={pending || !!browser?.active} onChange={(event) => setPspkgListing(event.target.value)}>
-          {listings.map((listing) => <option key={listing.id} value={listing.id}>{listing.title}{listing.titleIdMatch ? ` · ${t("Matching title ID")}` : ""}</option>)}
-        </select>
-      )}
+      {iface !== "store" && listingSelect}
       {fetchStatus && <p role="status">{fetchStatus}</p>}
     </>
   );
@@ -640,7 +625,22 @@ export function Details({
     </dl>
   );
   const downloadSettings = (
-    <div className="sheet-settings">
+    <div className="sheet-settings" data-platform-choice={showPlatformChoice || undefined}>
+      {showPlatformChoice && (
+        <button
+          className="sheet-setting"
+          data-setting="platform"
+          disabled={pending || browser?.active}
+          onClick={() => setSheet("platform")}
+        >
+          <span className="sheet-setting-icon"><Icon name="layers" /></span>
+          <span>
+            <small>{t("Platform")}</small>
+            <strong>{downloadPlatform.toUpperCase()}</strong>
+          </span>
+          <Icon name="chevron" />
+        </button>
+      )}
       <button
         className="sheet-setting"
         data-setting="source"
@@ -723,28 +723,9 @@ export function Details({
   }
   const facts = (
     <>
-      <GameInsights insights={game.insights} />
-      {(game.publisher || game.releaseDate) && (
-        <dl className="facts game-facts">
-          {game.publisher && (
-            <div>
-              <dt>{t("Publisher")}</dt>
-              <dd><bdi>{game.publisher}</bdi></dd>
-            </div>
-          )}
-          {game.releaseDate && (
-            <div>
-              <dt>{t("Release date")}</dt>
-              <dd>
-                {formatDate(new Date(game.releaseDate), {
-                  dateStyle: "medium",
-                  timeZone: "UTC",
-                })}
-              </dd>
-            </div>
-          )}
-        </dl>
-      )}
+      <GameDetailFacts game={game} publisher />
+      <GameRatings game={game} metacritic={insights?.metacritic} />
+      <GameInsights insights={insights} showMetacritic={false} />
       <dl className="facts release-facts">
         {(release.format !== "Unknown" || release.compression || archiveLabel) && (
           <div>
@@ -801,10 +782,10 @@ export function Details({
       : pending;
   // The notes Store shows around its download button, for Crossbar and Panorama.
   const noteList: { key: string; text: string; warn?: boolean }[] = [
-    ...(initialSelection
+    ...(handoff
       ? [{ key: "handoff", text: t("Your game and source are selected from the app. Check the save location, then open the download page below.") }]
       : []),
-    ...(initialSelection && !selectedOptionAvailable && !titleDetails.loading
+    ...(handoff && !selectedOptionAvailable && !titleDetails.loading
       ? [{ key: "gone", warn: true, text: t("The selected source is no longer available. Choose another download option to continue.") }]
       : []),
     ...(noDownloadOptions && titleDetails.error
@@ -849,7 +830,7 @@ export function Details({
         ))}
       </>
     );
-    const valueRow = (key: "version" | "using" | "save", glyph: "layers" | "cloud" | "drive", label: string, value: string, enabled = true): XbRow => ({
+    const valueRow = (key: "platform" | "version" | "using" | "save", glyph: "layers" | "cloud" | "drive", label: string, value: string, enabled = true): XbRow => ({
       key,
       compact: true,
       disabled: !enabled,
@@ -930,6 +911,9 @@ export function Details({
             },
           ]
         : []),
+      ...(showPlatformChoice
+        ? [valueRow("platform", "layers", t("Platform"), downloadPlatform.toUpperCase(), !pending && !browser?.active)]
+        : []),
       valueRow("version", "layers", t("Version"), [selectedContent, releaseProvider(release), downloadFormatLabel(release)].filter(Boolean).join(" · "), !pending && !browser?.active),
       ...(showDownload && !isPspkg ? [valueRow("using", "cloud", t("Download using"), methodLabel, !pending && !browser?.active)] : []),
       ...(showDownload && system?.paired
@@ -968,13 +952,21 @@ export function Details({
       },
     ].filter(row => !game.addonId || row.key !== "favourite");
     const menuItems =
+      xbMenu === "platform" ? downloadPlatforms.map(platform => ({
+        key: platform,
+        on: downloadPlatform === platform,
+        title: platform.toUpperCase(),
+        sub: "",
+        choose: () => choosePlatform(platform),
+        disabled: pending || !!browser?.active,
+      })) :
       xbMenu === "version"
         ? sections.flatMap(({kind, options}) => options.map((option, index) => ({
             key: option.id,
             heading: index === 0 && sectionTitle(kind),
             on: release.id === option.id,
             title: `${releaseProvider(option)} · ${downloadFormatLabel(option)}`,
-            sub: [
+            sub: <>{latestLabel(option)}{[
               displaySize(option),
               optionFile(option),
               cacheLabel(option),
@@ -984,7 +976,7 @@ export function Details({
               firmwareLabel(option),
             ]
               .filter(Boolean)
-              .join(" · "),
+              .join(" · ")}</>,
             choose: () => setReleaseId(option.id),
             disabled: false,
           })))
@@ -1016,7 +1008,7 @@ export function Details({
               <button className="xb-crumb" onClick={back}>
                 {section || t("Back")}
               </button>{" "}
-              <span aria-hidden="true">›</span> <span id="product-title">{game.addonId && game.baseGameTitle ? `${game.baseGameTitle} · ` : ""}{game.title}</span>
+              <span aria-hidden="true">›</span> <span id="product-title"><GameTitle logo={game.textLogo}>{game.addonId && game.baseGameTitle ? `${game.baseGameTitle} · ` : ""}{game.title}</GameTitle></span>
             </p>
             {pspkgContext}
             <CrossbarList rows={rows} current={xbRow} setCurrent={setXbRow} ariaLabel={game.title} />
@@ -1036,7 +1028,7 @@ export function Details({
                 onKeyDown={(e) => menuKeys(e, () => setXbMenu(null))}
               >
                 <span className="xb-menu-title">
-                  {xbMenu === "version" ? t("Version") : xbMenu === "using" ? t("Download using") : t("Save to")}
+                  {xbMenu === "platform" ? t("Platform") : xbMenu === "version" ? t("Version") : xbMenu === "using" ? t("Download using") : t("Save to")}
                 </span>
                 {menuItems.map((item, i) => (
                   <Fragment key={item.key}>
@@ -1075,12 +1067,16 @@ export function Details({
               <div className="xb-card xb-steps">{instructions}</div>
             ) : (
               <>
-                <span className="xb-preview-art">
-                  <Artwork game={game} kind="hero" priority src={game.hero || game.cover} fallbackSrc={game.heroFallback} alt="" decoding="async" referrerPolicy="no-referrer" />
-                </span>
+                <GameDetailThumbnail game={game} fallback={
+                  <span className="xb-preview-art">
+                    <Artwork game={game} kind="hero" priority src={game.hero || game.cover} fallbackSrc={game.heroFallback} alt="" decoding="async" referrerPolicy="no-referrer" />
+                  </span>
+                } />
+                <GameRatings game={game} metacritic={insights?.metacritic} />
+                <GameDetailFacts game={game} />
+                <GamePreviews game={game} />
                 {tagline && <h2><bdi>{tagline}</bdi></h2>}
                 {description && <p className="xb-preview-text"><bdi>{description}</bdi></p>}
-                {addonAccess}
               </>
             )}
             <AddonInfo item={{...game, ...release}} library={library} contents />
@@ -1123,9 +1119,12 @@ export function Details({
             className={`pn-feature pn-game-download${showPspkg ? " with-pspkg" : ""}`}
             foot={
               <>
+                <GameRatings game={game} metacritic={insights?.metacritic} />
+                <GameDetailFacts game={game} />
+                <GamePreviews game={game} />
                 {tagline && <p className="pn-game-tagline"><bdi>{tagline}</bdi></p>}
                 {description && <p className="pn-game-text"><bdi>{description}</bdi></p>}
-                {addonAccess}<AddonInfo item={{...game, ...release}} library={library} contents />
+                <AddonInfo item={{...game, ...release}} library={library} contents />
                 {pspkgContext}
                 {noteList.length ? (
                   noteList.map((n) => (
@@ -1133,24 +1132,22 @@ export function Details({
                       {n.text}
                     </p>
                   ))
-                ) : (
-                  <p className="pn-kicker pn-game-meta">
-                    {[genreName(game.genre || ""), game.releaseDate?.slice(0, 4), gamePlatformLabel(release), releaseProvider(release)]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </p>
+                ) : genre && (
+                  <p className="pn-kicker pn-game-meta">{genre}</p>
                 )}
                 <p className="pn-group-fine">{t("Saves a file to your console. Installation and launching are separate.")}</p>
               </>
             }
           >
-            <PnTile size="large" game={game} art={game.hero || game.cover} fallback={game.heroFallback || game.cover} />
+            <GameDetailThumbnail game={game} fallback={
+              <PnTile size="large" game={game} art={game.hero || game.cover} fallback={game.heroFallback || game.cover} />
+            } />
             <PnTile
               size="wide"
               tone={primaryDisabled ? "dark" : "accent"}
               glyph={mainGlyph}
               title={mainLabel}
-              sub={showDownload && useBrowser && initialSelection ? undefined : primaryDetail}
+              sub={showDownload && useBrowser && handoff ? undefined : primaryDetail}
               disabled={primaryDisabled}
               label={mainLabel}
               onClick={mainAction}
@@ -1269,6 +1266,15 @@ export function Details({
               )}
             </PnGroup>
           )}
+          {showPlatformChoice && (
+            <PnGroup title={t("Platform")}>
+              {downloadPlatforms.map(platform => (
+                <PnTile key={platform} size="wide" tone="dark" glyph="layers"
+                  title={platform.toUpperCase()} current={downloadPlatform === platform} check={downloadPlatform === platform}
+                  disabled={pending || browser?.active} onClick={() => choosePlatform(platform)} />
+              ))}
+            </PnGroup>
+          )}
           {sections.map(({kind, options}, i) => (
             <PnGroup key={kind} className="pn-versions" title={sectionTitle(kind) || t("Versions")} foot={i === sections.length - 1 && <p className="pn-group-fine">{t("Available from your enabled sources.")}</p>}>
               {options.map((option) => {
@@ -1280,10 +1286,10 @@ export function Details({
                     tone="dark"
                     kicker={releaseProvider(option)}
                     title={`${downloadFormatLabel(option)} · ${displaySize(option)}`}
-                    sub={[cacheLabel(option), releaseVersion(option) && t("version {version}", { version: releaseVersion(option) }), option.region,
+                    sub={<>{latestLabel(option)}{[cacheLabel(option), releaseVersion(option) && t("version {version}", { version: releaseVersion(option) }), option.region,
                       optionFile(option), presence && t(presence.label), firmwareLabel(option)]
                       .filter(Boolean)
-                      .join(" · ")}
+                      .join(" · ")}</>}
                     check={release.id === option.id}
                     current={release.id === option.id}
                     disabled={pending || browser?.active}
@@ -1325,27 +1331,33 @@ export function Details({
           : t("Download")
         : actionLabel;
     return (
-      <section ref={page} className={`product native-game cn-game${sheetUp ? " cn-sheet-up" : ""}`} aria-labelledby="product-title">
+      <section ref={page} className={`product native-game cn-game${sheetUp ? " cn-sheet-up" : ""}`} aria-labelledby="cn-product-title">
         <div className="cn-game-page" inert={sheetUp || undefined}>
           <CinemaStage
-            kicker={[game.addonId && game.baseGameTitle, genreName(game.genre || ""), game.releaseDate?.slice(0, 4), gamePlatformLabel(release), archiveLabel || release.compression ? downloadFormatLabel(release).split(" · ")[0] : release.browserAvailable ? releaseProvider(release) : ""]
+            kicker={[game.addonId && game.baseGameTitle, genre]
               .filter(Boolean)
               .join(" · ")}
             title={game.title}
+            textLogo={game.textLogo}
+            titleId="cn-product-title"
           />
           <div className="cn-game-intro">
+            <GameDetailThumbnail game={game} />
+            <GameRatings game={game} metacritic={insights?.metacritic} />
+            <GameDetailFacts game={game} />
+            <GamePreviews game={game} />
             {pspkgContext}
             {tagline && <p className="cn-sheet-tagline"><bdi>{tagline}</bdi></p>}
             {description && <p className="cn-body"><bdi>{description}</bdi></p>}
-                {addonAccess}<AddonInfo item={{...game, ...release}} library={library} contents />
-            {initialSelection && (
+            <AddonInfo item={{...game, ...release}} library={library} contents />
+            {handoff && (
               <p className="cn-note">
                 {t(
                   "Your game and source are selected from the app. Check the save location, then open the download page below.",
                 )}
               </p>
             )}
-            {initialSelection && !selectedOptionAvailable && !titleDetails.loading && (
+            {handoff && !selectedOptionAvailable && !titleDetails.loading && (
               <p className="cn-note warn" role="alert">
                 {t("The selected source is no longer available. Choose another download option to continue.")}
               </p>
@@ -1376,7 +1388,7 @@ export function Details({
             <div className="cn-actions">
               <button
                 className="cn-button primary hub-primary"
-                disabled={pending || !!(system?.paired && showDownload && noDownloadOptions)}
+                disabled={pending || !!(system?.paired && showDownload && noDownloadOptions && !showPlatformChoice)}
                 onClick={() => (system?.paired && showDownload ? setSheet("downloads") : primaryAction())}
                 aria-haspopup={system?.paired && showDownload ? "dialog" : undefined}
               >
@@ -1477,6 +1489,23 @@ export function Details({
                   <p className="cn-footnote">{t("Saves a file to your console. Installation and launching are separate.")}</p>
                 </div>
                 <div className="cn-sheet-right">
+                  {showPlatformChoice && (
+                    <>
+                      <p className="cn-section-label">{t("Platform")}</p>
+                      <div className="cn-cards cn-choices">
+                        {downloadPlatforms.map(platform => (
+                          <button key={platform} className="cn-choice" aria-pressed={downloadPlatform === platform}
+                            disabled={pending || browser?.active} onClick={() => choosePlatform(platform)}>
+                            <strong>{platform.toUpperCase()}</strong>
+                            {downloadPlatform === platform && <Glyph name="check" size={16} stroke={2.4} />}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                  {showPlatformChoice && showPspkg && (
+                    <div className="cn-actions">{listingSelect}{fetchButton}</div>
+                  )}
                   {sections.map(({kind, options}) => (
                     <Fragment key={kind}>
                       <p className="cn-section-label">{sectionTitle(kind) || t("Version")}</p>
@@ -1496,6 +1525,7 @@ export function Details({
                               <strong>{downloadFormatLabel(option)}</strong>
                               {optionFile(option) && <small>{optionFile(option)}</small>}
                               <small>
+                                {latestLabel(option)}
                                 {displaySize(option)}
                                 {cacheLabel(option, " · ")}
                                 {releaseVersion(option) && ` · ${t("version {version}", { version: releaseVersion(option) })}`}
@@ -1519,7 +1549,7 @@ export function Details({
                       {t("Compressed download. Orbit checks the files and available space before extraction. A password may be required.")}
                     </p>
                   )}
-                  <GameInsights insights={game.insights} />
+                  <GameInsights insights={insights} showMetacritic={false} />
             <AddonInfo item={release} library={library} />
                   {release.notes && <p className="cn-note">{release.notes}</p>}
                   {showDownload && !isPspkg && (
@@ -1626,77 +1656,72 @@ export function Details({
             id="product-title"
             className={game.title.length > 34 ? "long-title" : undefined}
           >
-            {game.title}
+            <GameTitle logo={game.textLogo}>{game.title}</GameTitle>
           </h1>
+          <GameRatings game={game} metacritic={insights?.metacritic} />
+          <GameDetailFacts game={game} />
           {tagline && <p className="hub-tagline"><bdi>{tagline}</bdi></p>}
           {description && <p className="hub-description"><bdi>{description}</bdi></p>}
-                {addonAccess}<AddonInfo item={{...game, ...release}} library={library} contents />
-          <p className="hub-release">
-            {selectedContent && <>{selectedContent}<span>·</span></>}
-            {releaseProvider(release)}
-            <span>·</span>
-            {downloadFormatLabel(release)}
-            <span>·</span>
-            {displaySize(release)}
-            <span>·</span>
-            <span>{gamePlatformLabel(release)}</span>
-            {game.genre && (
-              <>
-                <span>·</span>
-                <span>{genreName(game.genre)}</span>
-              </>
-            )}
-            {game.releaseDate && (
-              <>
-                <span>·</span>
-                <time dateTime={game.releaseDate}>{game.releaseDate.slice(0, 4)}</time>
-              </>
-            )}
-          </p>
+          <AddonInfo item={{...game, ...release}} library={library} contents />
+          {(selectedContent || genre) && (
+            <p className="hub-release">
+              {selectedContent && <span>{selectedContent}</span>}
+              {selectedContent && genre && <span>·</span>}
+              {genre && <span>{genre}</span>}
+            </p>
+          )}
         </div>
         <div className="hub-launch">
           {system?.paired && related && !downloadAgain && <p className="hub-status">{relatedStatus}</p>}
-          <div className={`hub-actions${showPspkg ? " with-pspkg" : ""}`}>
-            <button
-              className="primary hub-primary"
-              data-long-label={actionLabel.length > 34 || undefined}
-              disabled={pending || !!(system?.paired && showDownload && noDownloadOptions)}
-              onClick={() => primaryAction(true)}
-              aria-haspopup={
-                showDownload && system?.paired ? "dialog" : undefined
-              }
-            >
-              <Icon name="download" />
-              <span>{mainLabel}</span>
-            </button>
-            {fetchButton}
-            {offerEverything && (
-              <button className="hub-everything" aria-haspopup="dialog" onClick={() => setSheet("everything")}>
-                <Icon name="layers" />
-                <span>{t("Get everything")}</span>
+          <div className="hub-actions">
+            <div className="hub-action-group hub-download-actions">
+              <button
+                className="primary hub-primary"
+                data-long-label={actionLabel.length > 34 || undefined}
+                disabled={pending || !!(system?.paired && showDownload && noDownloadOptions && !showPlatformChoice)}
+                onClick={() => primaryAction(true)}
+                aria-haspopup={
+                  showDownload && system?.paired ? "dialog" : undefined
+                }
+              >
+                <Icon name="download" />
+                <span>{showPlatformChoice && noDownloadOptions && !titleDetails.loading && system?.paired && showDownload
+                  ? t("Download options") : mainLabel}</span>
               </button>
-            )}
-            {!game.addonId && <button
-              className="hub-round"
-              data-command="favorite"
-              aria-label={
-                favorite ? t("Saved to favourites") : t("Add to favourites")
-              }
-              aria-pressed={favorite}
-              disabled={pending || !!game.addonId}
-              onClick={toggleFavorite}
-            >
-              <Icon name={favorite ? "heartFill" : "heart"} />
-            </button>}
-            <button
-              className="hub-round"
-              data-command="details"
-              aria-label={t("About this game")}
-              aria-haspopup="dialog"
-              onClick={() => setSheet("about")}
-            >
-              <Icon name="more" />
-            </button>
+            </div>
+            {showPspkg && <div className="hub-action-group hub-pspkg-actions">
+              {listingSelect && <div className="hub-listing-field">{listingSelect}</div>}
+              {fetchButton}
+            </div>}
+            <div className="hub-action-group">
+              {!game.addonId && <button
+                className="hub-round"
+                data-command="favorite"
+                aria-label={
+                  favorite ? t("Saved to favourites") : t("Add to favourites")
+                }
+                aria-pressed={favorite}
+                disabled={pending}
+                onClick={toggleFavorite}
+              >
+                <Icon name={favorite ? "heartFill" : "heart"} />
+              </button>}
+              {offerEverything && (
+                <button className="hub-everything" aria-haspopup="dialog" onClick={() => setSheet("everything")}>
+                  <Icon name="layers" />
+                  <span>{t("Get everything")}</span>
+                </button>
+              )}
+              <button
+                className="hub-round"
+                data-command="details"
+                aria-label={t("About this game")}
+                aria-haspopup="dialog"
+                onClick={() => setSheet("about")}
+              >
+                <Icon name="more" />
+              </button>
+            </div>
           </div>
           {!sheet && error && (
             <p className="form-error" role="alert">
@@ -1704,7 +1729,8 @@ export function Details({
             </p>
           )}
         </div>
-        <div className="game-pad-hints" aria-label={t("Controls")}>
+        <GamePreviews game={game} />
+        <div className="pad-hints game-pad-hints" aria-label={t("Controls")}>
           <span>
             <PadSymbol name="cross" />
             {t("Select")}
@@ -1733,6 +1759,8 @@ export function Details({
                 ? t("Get everything")
                 : sheet === "storage"
                 ? t("Save to")
+                : sheet === "platform"
+                ? t("Platform")
                 : sheet === "source"
                   ? t("Source")
                   : sheet === "delivery"
@@ -1771,6 +1799,21 @@ export function Details({
                 )}
                 {facts}
               </div>
+            ) : sheet === "platform" ? (
+              <div className="sheet-choices">
+                {downloadPlatforms.map(platform => (
+                  <button key={platform} className="sheet-choice" aria-pressed={downloadPlatform === platform}
+                    data-initial-focus={downloadPlatform === platform || undefined}
+                    disabled={pending || browser?.active}
+                    onClick={() => {
+                      choosePlatform(platform);
+                      setSheet("downloads");
+                    }}>
+                    <span className="sheet-choice-check">{downloadPlatform === platform && <Icon name="check" />}</span>
+                    <strong>{platform.toUpperCase()}</strong>
+                  </button>
+                ))}
+              </div>
             ) : sheet === "source" ? (
               <div className="sheet-choices">
                 <p className="sheet-note">
@@ -1778,6 +1821,15 @@ export function Details({
                     ? t("Choose a source and format for this game.")
                     : t("Available from your enabled sources.")}
                 </p>
+                {showPlatformChoice && showPspkg && (
+                  <>
+                    <div className="hub-action-group">
+                      {listingSelect}
+                      {fetchButton}
+                    </div>
+                    {fetchStatus && <p role="status">{fetchStatus}</p>}
+                  </>
+                )}
                 {sections.map(({kind, options}) => (
                   <Fragment key={kind}>
                     {sectionTitle(kind) && <h3 className="sheet-choice-heading">{sectionTitle(kind)}</h3>}
@@ -1801,6 +1853,7 @@ export function Details({
                             </strong>
                             {optionFile(option) && <small>{optionFile(option)}</small>}
                             <small>
+                              {latestLabel(option)}
                               {option.titleId}
                               {releaseVersion(option) &&
                                 ` · ${t("version {version}", { version: releaseVersion(option) })}`}
@@ -1934,14 +1987,14 @@ export function Details({
               </div>
             ) : (
               <>
-                {initialSelection && (
+                {handoff && (
                   <p className="notice">
                     {t(
                       "Your game and source are selected from the app. Check the save location, then open the download page below.",
                     )}
                   </p>
                 )}
-                {initialSelection && !selectedOptionAvailable && !titleDetails.loading && (
+                {handoff && !selectedOptionAvailable && !titleDetails.loading && (
                   <p className="form-error" role="alert">
                     {t(
                       "The selected source is no longer available. Choose another download option to continue.",

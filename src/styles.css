@@ -323,33 +323,58 @@ footer {
   color: var(--text-3);
   font-size: 0.8rem;
 }
-.controller-hints {
+.pad-hints {
+  --pad-size: 1.35rem;
   display: flex;
   align-items: center;
-  gap: 1.6rem;
-  margin-inline-start: auto;
+  flex-wrap: wrap;
+  gap: 1.35rem;
+  color: #f4f4f4;
 }
-.controller-hints > span,
-.controller-hints > button {
-  display: flex;
+.pad-hints > span,
+.pad-hints > button {
+  display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  padding: 0;
+  padding: 0.2rem 0;
   background: none;
-  color: var(--text);
   font-size: 0.85rem;
   font-weight: 400;
+  border-radius: 4px;
 }
-.controller-hints b {
-  display: grid;
+.pad-hints .pad-symbol {
+  inline-size: var(--pad-size);
+  block-size: var(--pad-size);
+  flex: none;
+}
+.pad-hints .pad-shoulder {
+  display: inline-grid;
   place-items: center;
-  width: 1.5rem;
-  height: 1.5rem;
-  border: 1.5px solid currentColor;
-  border-radius: 50%;
-  font-size: 1.1rem;
-  font-weight: 400;
+  inline-size: auto;
+  min-inline-size: calc(var(--pad-size) + 0.4rem);
+  padding-inline: 0.22rem;
+  border-radius: 0.3rem;
+  background: #f4f4f4;
+  color: #080808;
+  font: inherit;
+  font-size: 0.82em;
+  font-weight: 600;
   line-height: 1;
+}
+.controller-hints {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+@media (max-width: 760px) {
+  .pad-hints {
+    --pad-size: 1.1rem;
+    gap: 0.85rem;
+  }
+  .pad-hints > span,
+  .pad-hints > button {
+    font-size: 0.72rem;
+    gap: 0.3rem;
+  }
 }
 
 /* Key art: the focused game fills the screen behind everything. */
@@ -521,7 +546,7 @@ footer {
   color: var(--text-3);
   font-size: 0.9rem;
 }
-.game-tile[aria-current="true"] .cover {
+html:not(.pointer) .game-tile[aria-current="true"] .cover {
   box-shadow:
     0 0 0 2px rgba(255, 255, 255, 0.75),
     0 12px 30px rgba(0, 0, 0, 0.35);
@@ -578,10 +603,20 @@ html:not(.pointer) .game-tile:focus {
     transform 0.18s var(--ease),
     box-shadow 0.18s;
 }
-.cover img {
+.cover > img {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+.app img.catalogue-card-art {
+  object-fit: contain;
+  object-position: left top;
+}
+.catalogue-page:not([hidden]) {
+  display: contents;
+}
+.catalogue-page[hidden] {
+  display: none;
 }
 /* Shown when linked artwork cannot load. */
 img[data-fallback] {
@@ -1327,7 +1362,7 @@ html.pointer .queue-row:hover,
   border-radius: 12px;
   object-fit: cover;
 }
-.queue-row > img.queue-placeholder {
+.queue-row > img[src="/orbit.svg"] {
   padding: 1rem;
   background: var(--night-1);
   object-fit: contain;
@@ -1591,9 +1626,6 @@ html.pointer .queue-row:hover,
     flex-direction: column-reverse;
     align-items: flex-start;
     gap: 0.6rem;
-  }
-  .controller-hints {
-    margin-inline-start: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -2786,7 +2818,7 @@ html:not(.pointer) .library-card:focus .library-cover {
 html:not(.pointer) .game-tile:focus .tile-title {
   font-weight: 600;
 }
-.game-tile[aria-current="true"] .cover {
+html:not(.pointer) .game-tile[aria-current="true"] .cover {
   box-shadow: 0 0 0 2px #ffffffa0;
 }
 .app.discover main {
@@ -2796,14 +2828,42 @@ html:not(.pointer) .game-tile:focus .tile-title {
   position: absolute;
   height: 40rem;
 }
+.discover-art-blur {
+  position: absolute;
+  inset: 0;
+  filter: blur(16px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 38%, #000 73%);
+  mask-image: linear-gradient(to bottom, transparent 38%, #000 73%);
+}
 .discover .backdrop::after {
   background:
     linear-gradient(90deg, #080808 0%, #080808d9 28%, #08080800 65%),
     linear-gradient(0deg, #000000 0%, #00000099 18%, #00000000 42%);
 }
+.iface-store.discover .backdrop {
+  --hero-shade-rgb: 8, 8, 8;
+  -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent);
+  mask-image: linear-gradient(to bottom, #000 58%, transparent);
+}
+.iface-store.discover .backdrop.game-themed {
+  --hero-shade-rgb: var(--game-fade-rgb);
+}
+.iface-store.discover .backdrop::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: linear-gradient(90deg, rgba(var(--hero-shade-rgb), 0.96), rgba(var(--hero-shade-rgb), 0.76) 28%, rgba(var(--hero-shade-rgb), 0) 65%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 35%, transparent 80%);
+  mask-image: linear-gradient(to bottom, #000 35%, transparent 80%);
+}
+.iface-store.discover .backdrop::after {
+  z-index: 2;
+  background: linear-gradient(to top, rgba(var(--hero-shade-rgb), 0.5), rgba(var(--hero-shade-rgb), 0) 42%);
+}
 .discover .hero {
-  height: 24.5rem;
-  min-height: 0;
+  --hero-title-gap: 1rem;
+  min-height: 24.5rem;
   max-width: none;
   flex: none;
   justify-content: flex-start;
@@ -2814,20 +2874,31 @@ html:not(.pointer) .game-tile:focus .tile-title {
   letter-spacing: 0.22em;
   font-size: 0.82rem;
   color: var(--text-2);
-  margin-bottom: 1rem;
+  margin-bottom: var(--hero-title-gap);
 }
 .discover .hero h1 {
-  height: 10.6rem;
-  max-width: 31rem;
+  width: 100%;
+  height: auto;
+  max-width: 47rem;
   margin: 0;
   font-size: 3.65rem;
   font-weight: 600;
   line-height: 1.02;
   -webkit-line-clamp: 3;
 }
+.discover .hero .game-title-logo:not([hidden]) {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  max-height: min(3.1em, 31vh);
+  object-position: left center;
+}
+html[dir="rtl"] .discover .hero .game-title-logo:not([hidden]) {
+  object-position: right center;
+}
 .discover .hero .tagline {
-  margin: 1rem 0 1.3rem;
-  height: 1.5em;
+  margin: 0.75rem 0 0;
+  height: auto;
   max-width: 37rem;
   -webkit-line-clamp: 1;
   color: var(--text-2);
@@ -2837,6 +2908,7 @@ html:not(.pointer) .game-tile:focus .tile-title {
   display: flex;
   align-items: center;
   gap: 1.1rem;
+  margin-block-start: var(--hero-title-gap);
 }
 .hero-actions .primary {
   background: #ffffff;
@@ -3000,15 +3072,10 @@ html.pointer .library-tabs button:hover:not([aria-pressed="true"]) {
   flex-wrap: wrap;
   margin: 1.25rem 0;
 }
-.controller-hints kbd {
-  border: 1.5px solid currentColor;
-  border-radius: 0.3rem;
-  padding: 0.15rem 0.4rem;
-  font: inherit;
-}
 .screen-browse footer,
 .screen-discover footer,
-.screen-library footer {
+.screen-library footer,
+.screen-downloads footer {
   position: fixed;
   bottom: 0;
   inset-inline-start: 0;
@@ -3021,11 +3088,15 @@ footer button {
   pointer-events: auto;
 }
 .screen-library footer,
-.screen-discover footer {
+.screen-discover footer,
+.screen-downloads footer {
   inset-inline-start: auto;
   width: max-content;
   max-width: 100%;
   padding-inline-start: 1.5rem;
+}
+.screen-downloads main {
+  padding-block-end: 2.5rem;
 }
 /* Keep all six filters readable before the narrow-screen disclosure takes over. */
 @media (min-width: 701px) and (max-width: 1600px) {
@@ -3126,22 +3197,28 @@ footer button {
     position: static;
   }
   .discover .hero {
-    height: 23rem;
+    min-height: 23rem;
     padding-top: 1.5rem;
   }
   .discover .hero h1 {
     font-size: 2.6rem;
-    height: 9rem;
-    max-width: 90%;
+    max-width: 95%;
   }
   .discover .hero .tagline {
     font-size: 1rem;
     max-width: 95%;
-    height: 3em;
     -webkit-line-clamp: 2;
   }
   .discover .backdrop {
     height: 38rem;
+  }
+  .iface-store.discover .backdrop-layer.wide {
+    height: min(62vh, 100%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent);
+    mask-image: linear-gradient(to bottom, #000 72%, transparent);
+  }
+  .iface-store.discover .backdrop-layer.wide img {
+    height: 100%;
   }
   .discover .collection .game-tile {
     flex-basis: 42vw;
@@ -3179,14 +3256,19 @@ footer button {
     font-size: 0.75rem;
   }
   .screen-library footer,
-  .screen-discover footer {
+  .screen-discover footer,
+  .screen-downloads footer {
     width: auto;
     padding-inline-start: var(--gutter);
   }
   .screen-browse footer,
   .screen-discover footer,
-  .screen-library footer {
+  .screen-library footer,
+  .screen-downloads footer {
     position: static;
+  }
+  .screen-downloads main {
+    padding-block-end: 0;
   }
 }
 
@@ -3283,10 +3365,8 @@ html.pointer .debrid-settings input:focus {
 .addon-requirements { margin-block:1.2rem; padding:1rem; background:rgba(128,128,128,.1); border-radius:.6rem; }
 .addon-requirements dl { display:grid; grid-template-columns:minmax(8rem,auto) 1fr; gap:.35rem 1rem; }
 .addon-requirements dd { margin:0; overflow-wrap:anywhere; }
-.addon-access { margin-block:.8rem; }
 
 /* Add-ons share Browse's controls and tiles, with room for DLC identity. */
-.browse-base-name { align-self: center; padding: 0 12px; color: var(--muted); font-size: 16px; }
 .browse-grid .addon-tile { align-self: stretch; padding-bottom: 14px; border-bottom: 1px solid var(--line); border-radius: 12px 12px 0 0; }
 .tile-addon-info { display: grid; gap: 5px; margin-top: 7px; color: var(--muted); font-size: 15px; line-height: 1.4; }
 .tile-addon-info > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3297,26 +3377,6 @@ html.pointer .debrid-settings input:focus {
 .pn-shell .addon-tile .tile-title { bottom: 58px; }
 .pn-shell .addon-tile .tile-addon-info { position: absolute; bottom: 14px; inset-inline-start: 18px; inset-inline-end: 18px; z-index: 2; color: rgba(255,255,255,.8); }
 .pn-shell .addon-tile .tile-addon-info > span { font-size: 13px; }
-/* Saved filters, after the filters: a cell of their grid, a chip in the other looks. */
-.saved-filters-open {
-  min-height: 44px;
-}
-.saved-filters-heading {
-  margin: 1.6rem 0 0;
-  font-size: 1rem;
-  font-weight: 600;
-}
-/* A saved filter: the row applies it; Delete sits beside it. */
-.saved-filter {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-}
-.saved-filter .storage-game {
-  flex: 1;
-  min-width: 0;
-}
-
 .history-files { max-height: 35vh; overflow: auto; margin-block: 1rem; }
 .history-files p { overflow-wrap: anywhere; }
 
@@ -3386,40 +3446,70 @@ html.pointer .debrid-settings input:focus {
 .verification-issues span { display:block; font-size:.8rem; color:#b8b8b8; }
 
 .insight-summary { display:flex; gap:.55rem; flex-wrap:wrap; font-size:.75rem; line-height:1.4; color:var(--text-2,#ccc); }
+.insight-score {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+}
 .game-insights { margin:1rem 0; padding:1rem 0; border-block:1px solid #ffffff18; }
 .game-insights a { color:inherit; text-decoration:none; }
 .game-insights a:hover,.game-insights a:focus-visible { text-decoration:underline; text-underline-offset:.18em; }
 .game-insights dl { display:flex; flex-wrap:wrap; gap:1rem 2rem; margin:.7rem 0; }
 .game-insights dt,.game-insights small { color:var(--text-3,#aaa); font-size:.8rem; }
 .game-insights dd { margin:.35rem 0; }
+.metacritic-logo {
+  width: 1.4em;
+  height: auto;
+  vertical-align: middle;
+}
+:is(.insight-score, .game-rating, .game-insights) .metacritic-logo {
+  margin-inline-end: 0.3em;
+}
+.metacritic-score {
+  display: inline-grid;
+  place-items: center;
+  min-inline-size: 1.8em;
+  min-block-size: 1.5em;
+  padding-inline: 0.2em;
+  border-radius: 0.25em;
+  color: #111;
+  line-height: 1;
+  vertical-align: middle;
+}
+.metacritic-score[data-tone="positive"] {
+  background: #00ce7a;
+}
+.metacritic-score[data-tone="mixed"] {
+  background: #ffbd3f;
+}
+.metacritic-score[data-tone="negative"] {
+  background: #ff6874;
+}
 
-.browse-pagination {
-  display: flex;
-  align-items: center;
-  gap: 0.65rem;
-  margin-block: 0.75rem;
-  font-size: 0.85rem;
+/* Keep the text heading in the accessibility tree while its artwork is visible. */
+.game-title-logo {
+  display: inline-block;
+  width: auto;
+  max-width: min(100%, 11em);
+  height: auto;
+  max-height: min(2.05em, 20vh);
+  object-fit: contain;
+  vertical-align: middle;
+  filter: drop-shadow(0 2px 8px rgb(0 0 0 / 0.55));
 }
-.browse-pagination span {
-  min-width: 7rem;
-  text-align: center;
+.game-title-logo[hidden] {
+  display: none;
 }
-.browse-pagination button {
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--panel);
-  padding: 0.4rem 0.85rem;
+/* Cinema's fixed-height stage leaves room for one line above its rails. */
+.cn-stage-fixed .game-title-logo {
+  max-height: 1em;
+  vertical-align: top;
 }
-.browse-pagination button:disabled {
-  opacity: 0.42;
+.xb-breadcrumb .game-title-logo {
+  max-height: 2em;
 }
-.pn-browse-bar .browse-pagination {
-  order: 4;
-  margin-block: 0;
-}
-.cn-browse .browse-pagination {
-  margin-block: 0;
-}
-.xb-browse > .browse-pagination {
-  margin-inline: var(--gutter);
+.pn-word .game-title-logo {
+  max-width: min(78vw, 520px);
+  max-height: 1em;
+  vertical-align: top;
 }

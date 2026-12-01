@@ -1,0 +1,29 @@
+[package]
+name = "orbit-native-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+
+[features]
+catalog = []
+library = []
+
+[dependencies]
+libc = "0.2"
+orbit-archive = { path = "../../crates/orbit-archive", features = ["backend"] }
+serde_json = "1"
+
+[build-dependencies]
+bindgen = "0.72"
+cc = "1"
+
+[[bin]]
+name = "orbit-remote-catalog-test"
+path = "../../tests/remote_catalog_driver.rs"
+required-features = ["catalog"]
+
+[[bin]]
+name = "orbit-library-replacement-test"
+path = "../../tests/library_replacement_driver.rs"
+required-features = ["library"]

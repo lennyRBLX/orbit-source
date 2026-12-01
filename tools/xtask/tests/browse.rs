@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 fn run(fixtures: &Value, expression: &str) -> Value {
     support::evaluate(&format!(
         r#"
-        import {{browseGames, choiceCounts, defaultFilters, discoverRows, searchGames}} from "./src/browse.ts";
+        import {{browseGames, catalogueFranchises, choiceCounts, defaultFilters, discoverRows, searchGames}} from "./src/catalog/qualify.ts";
         import {{gameState, groupById, installedGameIds}} from "./src/collection.ts";
-        import {{groupGames, groupBrowseGames}} from "./src/catalog.ts";
+        import {{groupGames, groupBrowseGames}} from "./src/catalog/categorize.ts";
         const data = {fixtures}, ids = a => a.map(x => x.id);
         const favorites = new Set(["one","three"]), installed = new Set(["one"]), hosts = new Set(["example.org"]);
         const browse = (games, filters) => browseGames(games, {{...defaultFilters, ...filters}}, favorites, installed, hosts);
@@ -28,10 +28,10 @@ fn games() -> Value {
     ps4["platform"] = json!("ps4");
     ps4["sizeBytes"] = json!(100e9);
     json!([
-        {"id":"one","title":"Alpha","baseGameTitle":"Base","genre":"RPG / Racing","releases":[us,eu,eu],
+        {"id":"one","title":"Alpha","baseGameTitle":"Base","genre":"RPG / Racing","collections":["Series B","Series A","Series A"],"releases":[us,eu,eu],
          "insights":{"metacritic":{"score":80},"howLongToBeat":{"mainMinutes":300,"extrasMinutes":1200}}},
         {"id":"two","title":"Beta","releases":[homebrew]},
-        {"id":"three","title":"Delta","addonType":"content-pack","releases":[ps4]},
+        {"id":"three","title":"Delta","addonType":"content-pack","collections":["Series A"],"releases":[ps4]},
         {"id":"empty","title":"No options","releases":[]}
     ])
 }
@@ -39,14 +39,14 @@ fn games() -> Value {
 #[test]
 fn filter_counts_match_the_games_displayed_for_each_choice() {
     let choices = json!({"platform":["","ps4","ps5","homebrew"],"source":["","a","b","torbox"],
-        "format":["","PKG","ZIP","ZSTD"],"tags":["","exclusive"],"genres":["","Role Playing Games","Driving/Racing"],
+        "franchise":["","Series A","Series B"],"format":["","PKG","ZIP","ZSTD"],"tags":["","exclusive"],"genres":["","Role Playing Games","Driving/Racing"],
         "region":["","USA","EUR","unknown"],"size":["","small","medium","large","huge"],
         "hideInstalled":["","hide"],"addonType":["","content-pack"],"minimumScore":["","70","80","90"],
         "playtimeRange":["","under5","5to10","20to40"]});
     let selections = json!([{},{"query":"ppsa111","tags":["exclusive"],"source":["a"]},
         {"collection":"favorites","region":"EUR","size":"medium"},
         {"platform":"ps5","source":["torbox"],"format":["ZIP","obsolete"],"playStyle":"extras"},
-        {"genres":["Driving/Racing"],"hideInstalled":true},{"minimumScore":"80","playtimeRange":"5to10"}]);
+        {"franchise":"Series A","genres":["Driving/Racing"],"hideInstalled":true},{"minimumScore":"80","playtimeRange":"5to10"}]);
     let result = run(
         &json!({"games":games(),"choices":choices,"selections":selections}),
         r#"
@@ -65,20 +65,84 @@ fn filter_counts_match_the_games_displayed_for_each_choice() {
 }
 
 #[test]
-fn search_sort_and_regional_title_ids() {
+fn browse_region_choices_use_catalogue_markets_and_count_each_card_once() {
+    let result = run(
+        &Value::Null,
+        r#"(() => {
+          const row = (gameId, releaseRegions, extra = {}) => ({
+            gameId, title: gameId, platform: "ps5", catalogueOnly: true,
+            downloadFacets: [["PKG", "", "remote", "example.org", 1]],
+            releaseRegions, ...extra,
+          });
+          const games = groupGames([
+            row("multi", ["USA", "EUR"], {region: "USA"}),
+            row("multi", ["EUR"], {platform: "ps4"}),
+            row("japan", ["JPN"]), row("asia", ["ASIA"]),
+            row("korea", ["KOR"]), row("china", ["CHN"]), row("world", ["WORLD"]),
+            row("legacy", undefined, {region: "USA"}), row("unknown", []),
+          ]);
+          const values = ["", "USA", "EUR", "JPN", "ASIA", "KOR", "CHN", "WORLD", "unknown"];
+          const counts = choiceCounts(games, defaultFilters, favorites, installed, "region", values);
+          return {
+            results: values.map(region => [counts.get(region), ids(browse(games, {region}))]),
+            combined: ids(browse(games, {platform: "ps4", region: "EUR", format: ["PKG"]})),
+            mismatch: ids(browse(games, {platform: "ps4", region: "USA", format: ["PKG"]})),
+          };
+        })()"#,
+    );
+    assert_eq!(
+        result["results"],
+        json!([
+            [8, ["asia", "china", "japan", "korea", "legacy", "multi", "unknown", "world"]],
+            [3, ["legacy", "multi", "world"]],
+            [2, ["multi", "world"]],
+            [2, ["japan", "world"]],
+            [4, ["asia", "china", "korea", "world"]],
+            [2, ["korea", "world"]],
+            [2, ["china", "world"]],
+            [1, ["world"]],
+            [1, ["unknown"]]
+        ])
+    );
+    assert_eq!(result["combined"], json!(["multi"]));
+    assert_eq!(result["mismatch"], json!([]));
+}
+
+#[test]
+fn browse_keeps_franchises_and_regional_search_after_grouping() {
     let result = run(
         &games(),
         r#"(() => {
+        const rows = [
+          {...data[0].releases[0], gameId:"one", title:"Alpha"},
+          {...data[0].releases[1], gameId:"regional", title:"Alpha", collections:["Series B","Series A"]},
+          {...data[2].releases[0], gameId:"three", title:"Delta", collections:["Series A"]},
+        ];
+        const games = groupBrowseGames(groupGames(rows)).games;
+        const names = catalogueFranchises(games);
+        const counts = choiceCounts(games, defaultFilters, favorites, installed, "franchise", names);
         const sorted = browse(data,{sort:"size-desc"});
         const renamed = {...data[0],title:"Renamed",releases:[data[0].releases[0]]};
-        return [ids(sorted),searchGames(sorted,"   ") === sorted,
-          ids(searchGames(sorted,"  PpSa22222 ")),ids(searchGames(sorted,"alpha base ppsa11111")),
-          ids(browse(data,{region:"USA",query:"ppsa22222"})),ids(searchGames([renamed],"alpha")),
-          ids(searchGames([renamed],"renamed"))];
+        return {
+          franchises: [names,[...counts],ids(browse(games,{franchise:"Series B"})),ids(browse(games,{franchise:"Missing"}))],
+          search: [ids(sorted),searchGames(sorted,"   ") === sorted,
+            ids(searchGames(sorted,"  PpSa22222 ")),ids(searchGames(sorted,"alpha base ppsa11111")),
+            ids(browse(data,{region:"USA",query:"ppsa22222"})),ids(searchGames([renamed],"alpha")),
+            ids(searchGames([renamed],"renamed"))],
+        };
     })()"#,
     );
     assert_eq!(
-        result,
+        result["franchises"],
+        json!([
+            ["Series A", "Series B"],
+            [["Series A", 2], ["Series B", 1]],
+            ["one"],
+            []
+        ])
+    );
+    assert_eq!(
+        result["search"],
         json!([
             ["three", "one", "two"],
             true,
@@ -92,7 +156,7 @@ fn search_sort_and_regional_title_ids() {
 }
 
 #[test]
-fn installed_games_match_available_base_packages_on_the_right_platform() {
+fn library_matches_drive_availability_and_active_downloads() {
     let result = run(
         &games(),
         r#"(() => {
@@ -101,10 +165,20 @@ fn installed_games_match_available_base_packages_on_the_right_platform() {
           {id:"addon",releases:[{...eu,addonId:"extra"}]},{id:"legacy",releases:[{titleId:"CUSA77777"}]}];
         const library=[{titleId:eu.titleId,platform:"ps5",onDrive:true},
           {titleId:eu.titleId,platform:"ps4",onDrive:false,installed:false},{titleId:"CUSA77777",platform:"ps4",installed:true}];
-        return [[...installedGameIds(catalog,library)],installedGameIds(catalog,[]).size];
+
+        const r={...us,id:"main",filename:"one.pkg"}, alt={...r,id:"alt",filename:"alt.pkg"};
+        const game={releases:[r,alt]}, job={releaseId:alt.id,titleId:alt.titleId,format:alt.format,filename:alt.filename,total:alt.sizeBytes};
+        const complete={...job,status:"complete"},active={...job,status:"downloading"};
+        const copy={...r,path:"/folder/one.pkg",onDrive:true};
+        const badge=jobs=>gameState(game,groupById(jobs,j=>j.releaseId),groupById([copy],l=>l.titleId));
+        return {
+          installed: [[...installedGameIds(catalog,library)],installedGameIds(catalog,[]).size],
+          badges: [badge([complete,active]).job===active,badge([complete]).libraryGame===copy,badge([active,{...active}]).job===active],
+        };
     })()"#,
     );
-    assert_eq!(result, json!([["regional", "legacy"], 0]));
+    assert_eq!(result["installed"], json!([["regional", "legacy"], 0]));
+    assert_eq!(result["badges"], json!([true, true, true]));
 }
 
 #[test]
@@ -135,19 +209,4 @@ fn home_rails_limit_picks_and_keep_stable_ties() {
         result,
         json!([seq("pin", 40), seq("latest", 20), mixed, seq("latest", 20)])
     );
-}
-
-#[test]
-fn badges_choose_active_job_and_available_library_copy() {
-    let result = run(
-        &games(),
-        r#"(() => {
-        const r={...data[0].releases[0],id:"main",filename:"one.pkg"}, alt={...r,id:"alt",filename:"alt.pkg"};
-        const game={releases:[r,alt]}, job={releaseId:alt.id,titleId:alt.titleId,format:alt.format,filename:alt.filename,total:alt.sizeBytes};
-        const complete={...job,status:"complete"},active={...job,status:"downloading"}, library=[{...r,path:"/folder/one.pkg",onDrive:true}];
-        const badge=jobs=>gameState(game,groupById(jobs,j=>j.releaseId),groupById(library,l=>l.titleId));
-        return [badge([complete,active]).job===active,badge([complete]).libraryGame===library[0],badge([active,{...active}]).job===active];
-    })()"#,
-    );
-    assert_eq!(result, json!([true, true, true]));
 }

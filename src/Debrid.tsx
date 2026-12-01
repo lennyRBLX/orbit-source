@@ -3,7 +3,7 @@ import { api } from "./api";
 import { torboxSizeAllowed, type Release } from "./types";
 import { t } from "./i18n";
 import { rich } from "./Rich";
-import { releaseHasTorboxHost } from "./browse";
+import { releaseHasTorboxHost } from "./catalog/qualify";
 export interface DebridStatus {
   provider: "torbox";
   available: boolean;
@@ -29,12 +29,6 @@ export function torboxAvailable(status: DebridStatus | null, release: Release) {
     torboxSizeAllowed(release.torboxSizeBytes) &&
     !!availableHost(status, release)
   );
-}
-// The sources TorBox can download right now: torboxAvailable for each of their options.
-export function torboxSources(status: DebridStatus | null): ReadonlySet<string> {
-  return new Set(status?.connected && status.available && !status.busy
-    ? [...status.hosts.filter((h) => h.available).map((h) => h.sourceId),
-       ...(status.domains || []).map((h) => h.host)] : []);
 }
 export function useDebrid(enabled = true) {
   const [status, setStatus] = useState<DebridStatus | null>(null);

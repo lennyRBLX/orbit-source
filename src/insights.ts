@@ -1,6 +1,13 @@
 export interface GameInsights {
-  metacritic?: { score: number; platform: string; url: string; checkedAt: string; snapshotAt?: string; dataSource?: string; license?: string };
-  howLongToBeat?: { mainMinutes?: number; extrasMinutes?: number; completionistMinutes?: number; edition: string; url: string; checkedAt: string; snapshotAt?: string; dataSource?: string; license?: string };
+  metacritic?: { score: number; platform?: string; url?: string; checkedAt?: string; snapshotAt?: string; dataSource?: string; license?: string };
+  howLongToBeat?: { mainMinutes?: number; extrasMinutes?: number; completionistMinutes?: number; edition?: string; url?: string; checkedAt?: string; snapshotAt?: string; dataSource?: string; license?: string };
+}
+export function mergeInsights(preferred?: GameInsights, fallback?: GameInsights): GameInsights | undefined {
+  if (!preferred || !fallback) return preferred ?? fallback;
+  return {
+    metacritic: preferred.metacritic ?? fallback.metacritic,
+    howLongToBeat: preferred.howLongToBeat ?? fallback.howLongToBeat,
+  };
 }
 export const scoreChoices = ["", "60", "70", "80", "90"];
 export const timeChoices = ["", "under5", "5to10", "10to20", "20to40", "40plus"];

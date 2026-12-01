@@ -1,13 +1,6 @@
 use super::*;
 use flate2::{Compression, write::GzEncoder};
-use sha2::{Digest, Sha256};
-
-const NAMES: [&str; 4] = [
-    "games.pb.gz",
-    "release_locations.pb.gz",
-    "addons.pb.gz",
-    "franchises.pb.gz",
-];
+use orbit_archive::catalog_wire::{self, Header, PART_NAMES as NAMES};
 
 pub(super) fn varint(bytes: &mut Vec<u8>, mut value: u64) {
     while value >= 128 {
@@ -29,12 +22,16 @@ pub(crate) fn string(bytes: &mut Vec<u8>, tag: u64, value: impl AsRef<[u8]>) {
     bytes.extend(value);
 }
 
-fn package_bytes(header: &[u8], rows: &[Vec<u8>]) -> Result<Vec<u8>> {
+fn package_bytes(header: &[u8], rows: &[Vec<u8>], expected: &Header) -> Result<Vec<u8>> {
     let mut message = Vec::new();
     string(&mut message, 1, header);
     for row in rows {
         string(&mut message, 2, row);
     }
+    let mut original = rows.iter();
+    catalog_wire::visit_package(&message, expected, rows.len(), |row| {
+        original.next().is_some_and(|value| value == row)
+    })?;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(&message)?;
     Ok(encoder.finish()?)
@@ -58,6 +55,11 @@ impl WireArchives {
         integer(&mut header, 1, 1);
         string(&mut header, 2, &source_hash);
         integer(&mut header, 3, revision);
+        let expected = Header {
+            revision: revision.try_into()?,
+            probes: 0,
+            source_hash: &source_hash,
+        };
         let mut result = Self {
             manifest: json!({
                 "schemaVersion": 1, "sourceManifestSha256": source_hash,
@@ -69,10 +71,10 @@ impl WireArchives {
                 },
             }),
             files: [
-                package_bytes(&header, packages[0])?,
-                package_bytes(&header, packages[1])?,
-                package_bytes(&header, packages[2])?,
-                package_bytes(&header, packages[3])?,
+                package_bytes(&header, packages[0], &expected)?,
+                package_bytes(&header, packages[1], &expected)?,
+                package_bytes(&header, packages[2], &expected)?,
+                package_bytes(&header, packages[3], &expected)?,
             ],
         };
         result.update_digests();
@@ -86,7 +88,7 @@ impl WireArchives {
             .map(|(name, file)| {
                 (
                     name.to_owned(),
-                    json!({"bytes": file.len(), "sha256": format!("{:x}", Sha256::digest(file))}),
+                    json!({"bytes": file.len(), "sha256": catalog_wire::digest(file).iter().map(|byte| format!("{byte:02x}")).collect::<String>()}),
                 )
             })
             .collect::<serde_json::Map<_, _>>()

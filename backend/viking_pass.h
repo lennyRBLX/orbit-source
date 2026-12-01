@@ -18,7 +18,7 @@ const char *viking_pass_state(void);
  * checking wait for vikingfile.com on the calling thread; never call it under
  * orbit.mutex. */
 int viking_pass_action(const cJSON *input, char *error, size_t cap);
-/* For viking_session.c: the saved pass, and the result of a check that used it. */
+/* For the Viking session: the saved pass, and the result of a check that used it. */
 bool viking_pass_value(char *out, size_t cap);
 void viking_pass_note(const char *value, VikingState state);
 /* Accepts "value", "PHPSESSID=value", quotes and a trailing ";". */

@@ -7,11 +7,9 @@ use sha2::{Digest, Sha256};
 use std::ops::Range;
 
 use super::bytes::{Bytes, cbc_decrypt};
-use super::classify::Entry;
 use super::range::Archive;
+use orbit_archive::{Entry, RAR4_SIGNATURE as RAR4, RAR5_SIGNATURE as RAR5, is_special_mode};
 
-pub const RAR4: &[u8] = b"Rar!\x1a\x07\x00";
-pub const RAR5: &[u8] = b"Rar!\x1a\x07\x01\x00";
 const MAX_RECORDS: usize = 100_005;
 const MAX_HEADER: u64 = 2 * 1024 * 1024;
 const MAX_KDF_POWER: u8 = 20;
@@ -256,8 +254,7 @@ fn file5(header: &Header) -> Result<File5> {
     let directory = flags & 1 != 0;
     let mut encrypted = false;
     let mut crypt = None;
-    let mut special =
-        os == 1 && !matches!(mode & 0xf000, 0 | 0x4000 | 0x8000) || os == 0 && mode & 0x400 != 0;
+    let mut special = os == 1 && is_special_mode(mode as u32) || os == 0 && mode & 0x400 != 0;
     for extra in extras(&header.extra) {
         let (kind, mut field) = extra?;
         match kind {
@@ -319,7 +316,7 @@ fn file4(header: &Header) -> Result<Entry> {
     };
     let directory = header.flags & 0xe0 == 0xe0;
     let special = if matches!(os, 3 | 5) {
-        !matches!(mode & 0xf000, 0 | 0x4000 | 0x8000)
+        is_special_mode(mode as u32)
     } else {
         mode & 0x400 != 0
     };

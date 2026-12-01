@@ -6,12 +6,11 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 
 use super::bytes::{Bytes, cbc_decrypt};
-use super::classify::Entry;
 use super::range::Archive;
+use orbit_archive::seven_header::{SIGNATURE_HEADER_SIZE, StartHeader, StartHeaderError};
+use orbit_archive::{Entry, MAX_ENTRIES, is_special_seven};
 
-pub const MAGIC: &[u8] = b"7z\xbc\xaf\x27\x1c";
 const MAX_HEADER: u64 = 64 * 1024 * 1024;
-const MAX_ENTRIES: usize = 500_000;
 const MAX_KDF_POWER: u8 = 20;
 const AES: &[u8] = b"\x06\xf1\x07\x01";
 const COPY: &[u8] = b"\x00";
@@ -463,25 +462,32 @@ fn decode_stream(fp: &Archive<'_>, mut reader: impl Read, expected: u64) -> Resu
 }
 
 pub fn inspect(fp: &mut Archive<'_>, passwords: &[&str]) -> Result<Manifest> {
-    ensure!(fp.size >= 32, "incomplete_7z_header");
-    let start = fp.read(0, 32, false)?;
-    ensure!(&start[..6] == MAGIC, "not_7z");
-    ensure!(start[6] == 0, "unsupported_7z_version");
-    let mut fields = Bytes::new(&start[8..]);
-    let crc = fields.u32()?;
-    ensure!(crc32fast::hash(fields.rest) == crc, "invalid_7z_start_crc");
-    let offset = fields.u64()?;
-    let size = fields.u64()?;
-    let next_crc = fields.u32()?;
-    let next = offset
-        .checked_add(32)
+    ensure!(
+        fp.size >= SIGNATURE_HEADER_SIZE as u64,
+        "incomplete_7z_header"
+    );
+    let start = fp.read(0, SIGNATURE_HEADER_SIZE as u64, false)?;
+    let header = StartHeader::parse(&start).map_err(|error| {
+        anyhow!(match error {
+            StartHeaderError::Incomplete => "incomplete_7z_header",
+            StartHeaderError::Signature => "not_7z",
+            StartHeaderError::Version => "unsupported_7z_version",
+            StartHeaderError::Checksum => "invalid_7z_start_crc",
+        })
+    })?;
+    let StartHeader::Present(header) = header else {
+        bail!("invalid_7z_start_crc");
+    };
+    let range = header
+        .range(fp.size)
         .ok_or_else(|| anyhow!("invalid_7z_header_bounds"))?;
     ensure!(
-        (1..=MAX_HEADER).contains(&size) && next <= fp.size && size == fp.size - next,
+        (1..=MAX_HEADER).contains(&header.size()) && range.end == fp.size,
         "invalid_7z_header_bounds"
     );
-    let data = fp.read(next, size, false)?;
-    ensure!(crc32fast::hash(&data) == next_crc, "invalid_7z_next_crc");
+    let next = range.start;
+    let data = fp.read(next, header.size(), false)?;
+    ensure!(header.verifies(&data), "invalid_7z_next_crc");
     match data[0] {
         1 => manifest(&data, next),
         0x17 => {
@@ -534,7 +540,7 @@ pub fn inspect(fp: &mut Archive<'_>, passwords: &[&str]) -> Result<Manifest> {
             let packed_start = streams
                 .pack
                 .offset
-                .checked_add(32)
+                .checked_add(SIGNATURE_HEADER_SIZE as u64)
                 .ok_or_else(|| anyhow!("invalid_7z_header_bounds"))?;
             let packed_size = streams.pack.sizes[0];
             ensure!(
@@ -684,7 +690,7 @@ fn manifest(data: &[u8], payload_end: u64) -> Result<Manifest> {
         let mut position = streams
             .pack
             .offset
-            .checked_add(32)
+            .checked_add(SIGNATURE_HEADER_SIZE as u64)
             .ok_or_else(|| anyhow!("invalid_7z_payload_bounds"))?;
         ensure!(position <= payload_end, "invalid_7z_payload_bounds");
         let one_pack_per_folder = streams.pack.sizes.len() == streams.folders.len();
@@ -740,11 +746,7 @@ fn manifest(data: &[u8], payload_end: u64) -> Result<Manifest> {
         } else {
             false
         };
-        let dos_directory = attr & 0x10 != 0;
-        let mode = (attr >> 16) & 0xf000;
-        let special = attr & (0x40 | 0x400) != 0
-            || (attr & 0x8000 != 0 && !matches!(mode, 0 | 0x4000 | 0x8000))
-            || !directory && (dos_directory || mode == 0x4000);
+        let special = is_special_seven(attr, directory);
         entries.push(Entry {
             path,
             size_bytes,

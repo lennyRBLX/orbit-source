@@ -1,8 +1,7 @@
 #ifndef ORBIT_LINKS_H
 #define ORBIT_LINKS_H
 #include "orbit.h"
-/* Download links the user pastes, for files outside the catalogue (see links.c). */
-#define ORBIT_MAX_LINKS 20
+/* Download links the user pastes, for files outside the catalogue. */
 /* The request body allowance for POST /api/v1/links: 20 links of up to 2 KB each. */
 #define ORBIT_LINKS_BODY (64 * 1024)
 int links_start(void);
@@ -28,6 +27,6 @@ void link_filename(const char *disposition, const char *final_url, const char *u
 /* Fills compression, format and archive_unverified from the file name: one-part
  * ZIP, 7z and RAR archives unpack; parts of a split archive stay as they are. */
 void link_kind(Release *release);
-/* Whether a saved link download's release is one links.c could have made. */
+/* Whether a saved link download's release matches an accepted link. */
 bool link_release_valid(const Release *release);
 #endif

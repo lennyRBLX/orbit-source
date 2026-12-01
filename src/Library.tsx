@@ -7,6 +7,7 @@ import {
   type Storage,
 } from "./types";
 import { ReplacementProgress } from "./LibraryVersions";
+import { LibraryStorageFacts } from "./LibraryStorageFacts";
 import type { LibraryModel } from "./useLibrary";
 import {
   GameActions,
@@ -542,38 +543,7 @@ function Inventory({
               <dt>{t("Location")}</dt>
               <dd>{placeName(current.location)}</dd>
             </div>
-            <div>
-              <dt>{t("Source path")}</dt>
-              <dd className="library-path">
-                {current.path || t("Not reported")}
-              </dd>
-            </div>
-            {current.runtimePath && current.runtimePath !== current.path && (
-              <div>
-                <dt>{t("Game path")}</dt>
-                <dd className="library-path">{current.runtimePath}</dd>
-              </div>
-            )}
-            <div>
-              <dt>{t("Source size")}</dt>
-              <dd>
-                {current.sizeBytes !== null
-                  ? bytes(current.sizeBytes)
-                  : current.sizeStatus === "unavailable"
-                    ? t("Unavailable")
-                    : snapshot?.measuring
-                      ? t("Measuring…")
-                      : t("Not measured")}
-              </dd>
-            </div>
-            <div>
-              <dt>{t("Size reported by console")}</dt>
-              <dd>
-                {current.installedSizeBytes === null
-                  ? t("Not reported")
-                  : bytes(current.installedSizeBytes)}
-              </dd>
-            </div>
+            <LibraryStorageFacts game={current} measuring={snapshot?.measuring} />
           </dl>
         </Modal>
       )}

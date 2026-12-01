@@ -6,6 +6,7 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+orbit-archive = { path = "../../crates/orbit-archive", features = ["serde"] }
 anyhow = "1"
 icu_collator = "2.4"
 icu_locale = "2.4"
@@ -27,7 +28,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }
 tiny_http = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking","json","rustls-tls"] }
-zip = { version = "4", default-features = false, features = ["deflate"] }
+zip = { version = "4", default-features = false, features = ["deflate", "aes-crypto"] }
 base64 = "0.22"
 fancy-regex = "0.16"
 aes = "0.8"
@@ -36,8 +37,6 @@ lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std"] 
 pbkdf2 = "0.12"
 percent-encoding = "2"
 sha1 = "0.10"
-unicode-casefold = "0.2"
-unicode-normalization = "0.1"
 encoding_rs = "0.8"
 html5ever = "0.35"
 

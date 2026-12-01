@@ -1,4 +1,9 @@
 /* Opening screen. One entrance, then a light orbiting the ring and a slow glow behind it. */
+.opening-screen {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+}
 .loader {
   position: relative;
   display: grid;

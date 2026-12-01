@@ -44,4 +44,7 @@ int pspkg_compare_versions(const char *a, const char *b);
 void pspkg_scan_links(const unsigned char *bytes, size_t length, const char *platform,
                       const char *game_id, PspkgLink *links, size_t *count, size_t cap);
 
+#ifdef ORBIT_TEST
+void pspkg_enable_test_origin(void);
+#endif
 #endif

@@ -6,7 +6,7 @@
 
 - App manifest and icon: `/user/app/ORBT00001/sce_sys/param.json` and `icon0.png`. The manifest uses `deeplinkUri`, like Payload Manager's own icon; nothing is written under `/system_ex`.
 - Ownership and successful-registration records: `/data/orbit-store/launcher-owned-v1` and `launcher-ready-v1`. `launcher-files-v1` holds a fingerprint of the manifest and icon that were last registered.
-- Runtime embedding: `runtime_image.c` places `build/orbit_runtime.elf` inside `orbit_store.elf`; the backend saves it as `/data/orbit-store/orbit_store.elf`.
+- Runtime embedding: The Makefile embeds `build/orbit_runtime.elf` in `orbit_store.elf`; the backend saves it as `/data/orbit-store/orbit_store.elf`.
 
 First-time setup uses the platform application-registration API. On later runs Orbit checks for its system-created registration metadata and restores a missing Media entry. The installer never changes a pre-existing unknown title, and never writes through a symlink or over a directory. Inside a title Orbit owns, files left by an older build or by a failed attempt are replaced with complete copies (temporary file, then rename), so a registered icon is never left without its manifest or icon. If the ownership records were lost (for example after `/data/orbit-store` was reset), an existing `ORBT00001` is adopted only when it holds nothing but `sce_sys/param.json` and `icon0.png` and its manifest is Orbit's local-deeplink manifest; anything else is reported as `check-existing-title` with `EEXIST`.
 

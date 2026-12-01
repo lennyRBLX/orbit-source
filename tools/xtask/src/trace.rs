@@ -35,6 +35,10 @@ fn patch(path: &Path, out: &Path, edits: &[(&str, &str)]) -> Result<()> {
     fs::write(out, source)?;
     Ok(())
 }
+fn startup_main(source: &str) -> String {
+    format!("#define ORBIT_STARTUP_TRACE\n{source}")
+}
+
 fn checked(cmd: &mut Command) -> Result<()> {
     ensure!(
         cmd.status()
@@ -96,13 +100,9 @@ pub fn run(argv: &[&str]) -> Result<()> {
     if args.launcher_imports_only {
         fs::write(out.join("orbit-main.c"), format!("{DECL}{IMPORT_MAIN}"))?;
     } else {
-        patch(Path::new("backend/main.c"), &out.join("orbit-main.c"), MAIN)?;
+        let main = fs::read_to_string("backend/main.c")?;
+        fs::write(out.join("orbit-main.c"), startup_main(&main))?;
     }
-    patch(
-        Path::new("backend/state.c"),
-        &out.join("orbit-state.c"),
-        STATE,
-    )?;
     let diag = out.join("boottrace.c");
     fs::copy("diagnostics/boottrace.c", &diag)?;
     sources.push(diag);
@@ -152,7 +152,7 @@ pub fn run(argv: &[&str]) -> Result<()> {
     } else {
         "build/orbit_startup_trace.elf"
     };
-    let mut make = Command::new("make");
+    let mut make = Command::new(crate::native::gmake());
     make.arg(format!("TRACE_DIR={}", out.display()))
         .arg(format!("TRACE_ELF={artifact}"));
     if args.launcher_imports_only {
@@ -165,69 +165,6 @@ pub fn run(argv: &[&str]) -> Result<()> {
     Ok(())
 }
 
-const MAIN: &[(&str, &str)] = &[
-    (
-        "#include <curl/curl.h>",
-        "#include <curl/curl.h>\n#include <openssl/err.h>",
-    ),
-    (
-        "int main(int argc, char **argv) {",
-        "int orbit_fs_probe(int);\nint main(int argc, char **argv) {\n    orbit_trace(\"main: stdio\");",
-    ),
-    (
-        "    if (orbit.port < 1024",
-        "    orbit_trace(\"main: catalogue\");\n    if (orbit.port < 1024",
-    ),
-    (
-        "    if (mkdir(orbit.state_dir,",
-        "    orbit_trace(\"main: state directory\");\n    if (mkdir(orbit.state_dir,",
-    ),
-    (
-        "    orbit.state_fd = open(",
-        "    orbit_trace(\"main: open state directory\");\n    orbit.state_fd = open(",
-    ),
-    (
-        "    int lock = openat(",
-        "    if (orbit_fs_probe(orbit.state_fd)) return 1;\n    orbit_trace(\"main: open instance lock\");\n    int lock = openat(",
-    ),
-    (
-        "    int busy = flock(",
-        "    orbit_trace(\"main: lock instance\");\n    int busy = flock(",
-    ),
-    (
-        "    random_hex(random, 4);",
-        "    orbit_trace(\"main: secure randomness\");\n    random_hex(random, 4);",
-    ),
-    (
-        "    pthread_attr_t worker_attr;",
-        "    orbit_trace(\"main: worker thread\");\n    pthread_attr_t worker_attr;",
-    ),
-    (
-        "    while (!stopping) {",
-        "    orbit_trace(\"main: ready\");\n    for (int seconds=0; !stopping && seconds<20; ++seconds) {",
-    ),
-    (
-        "    diagnostics_stage(\"https\", startup_result",
-        r#"    orbit_trace_number("curl_global_init", startup_result);
-    if (startup_result) {
-        unsigned long ssl_error;
-        char ssl_text[256];
-        while ((ssl_error = ERR_get_error()) != 0) {
-            ERR_error_string_n(ssl_error, ssl_text, sizeof ssl_text);
-            orbit_trace(ssl_text);
-        }
-    }
-    diagnostics_stage("https", startup_result"#,
-    ),
-    (
-        "        diagnostics_stage(\"saved-state\", startup_result",
-        "        orbit_trace_number(\"state_load\", startup_result);\n        diagnostics_stage(\"saved-state\", startup_result",
-    ),
-    (
-        "    diagnostics_stage(\"listener\", \"started\", 0);",
-        "    orbit_trace(\"main: HTTP server\");\n    diagnostics_stage(\"listener\", \"started\", 0);",
-    ),
-];
 const DECL: &str = r#"void orbit_trace(const char *);
 void orbit_trace_number(const char *, long);
 void orbit_trace_init(void);
@@ -307,40 +244,31 @@ const RTLD: &[(&str, &str)] = &[
         "  orbit_trace(\"CRT: initializing module\");\n  orbit_trace(ctx->soname);\n  return ctx->init(ctx, argc, argv, envp);",
     ),
 ];
-const STATE: &[(&str, &str)] = &[
-    (
-        "    int fd = openat(orbit.state_fd, \"state.json\", O_RDONLY | O_NOFOLLOW);",
-        "    int fd = openat(orbit.state_fd, \"state.json\", O_RDONLY | O_NOFOLLOW);\n    orbit_trace_number(\"state file fd\", fd);\n    orbit_trace_number(\"state open errno\", errno);",
-    ),
-    (
-        "    if (fstat(fd, &st) || st.st_size < 1 || st.st_size > 1024 * 1024) {",
-        "\n    int stat_result = fstat(fd, &st);\n    orbit_trace_number(\"state fstat\", stat_result);\n    orbit_trace_number(\"state fstat errno\", errno);\n    if (!stat_result) {\n        orbit_trace_number(\"state size\", st.st_size);\n        orbit_trace_number(\"state mode\", st.st_mode);\n    }\n    if (stat_result || st.st_size < 1 || st.st_size > 1024 * 1024) {",
-    ),
-    (
-        "    cJSON *o = p == n ? cJSON_Parse(s) : NULL;",
-        "    orbit_trace_number(\"state bytes read\", p);\n    cJSON *o = p == n ? cJSON_Parse(s) : NULL;\n    orbit_trace_number(\"state parsed\", o != NULL);\n    if (o) orbit_trace_number(\"state schema\", json_int(o, \"schema\"));",
-    ),
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn markers_match_current_backend_sources() -> Result<()> {
-        let mut main = include_str!("../../../backend/main.c").to_owned();
-        for (old, new) in MAIN {
-            replace(&mut main, old, new)?;
-        }
-        assert!(main.contains("orbit_fs_probe(orbit.state_fd)"));
-        assert!(main.contains("seconds<20"));
+    fn trace_entry_retains_service_diagnostics() {
+        let main = startup_main(include_str!("../../../backend/main.c"));
+        let boot = include_str!("../../../crates/orbit-archive/src/backend/boot.rs");
+        let service = include_str!("../../../crates/orbit-archive/src/backend/service.rs");
+        assert!(main.starts_with("#define ORBIT_STARTUP_TRACE\n"));
+        assert!(main.contains("orbit_fs_probe(state_fd)"));
+        assert!(main.contains("orbit_boot_run(argc, argv, &platform)"));
+        assert!(boot.contains("orbit_service_run(&config)"));
+        assert!(main.contains("return 20;"));
         assert!(main.contains("ERR_get_error()"));
 
-        let mut state = include_str!("../../../backend/state.c").to_owned();
-        for (old, new) in STATE {
-            replace(&mut state, old, new)?;
+        for marker in [
+            "state_load",
+            "curl_global_init",
+            "main: HTTP server",
+            "main: worker thread",
+            "main: ready",
+        ] {
+            assert!(service.contains(&format!("trace(c\"{marker}\"")));
         }
-        assert!(state.contains("orbit_trace_number(\"state schema\""));
-        Ok(())
+        assert!(service.contains("orbit_service_trace_seconds()"));
     }
 }

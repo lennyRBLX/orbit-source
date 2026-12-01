@@ -1,0 +1,13 @@
+{
+  "DOWNLOAD_FAILED": "Download failed: {title}",
+  "DOWNLOAD_FINISHED": "Download finished: {title}",
+  "INSTALL_FAILED": "Installation failed: {title}",
+  "INSTALLED": "Installed: {title}",
+  "INSTALLED_DELETED": "Installed: {title}. The downloaded package was deleted.",
+  "INSTALLED_KEPT": "Installed: {title}. The downloaded package was kept.",
+  "NTFY_TEST": "Orbit Store can send you notifications here.",
+  "RESTART_FAILED": "Orbit stopped but could not start again. Run it from your payload manager.",
+  "SHUTDOWN_FAILED": "Automatic shutdown failed. The PS5 is still on. Start Orbit again.",
+  "SHUTDOWN_PENDING": "Orbit will turn off this PS5 in 60 seconds. Cancel automatic shutdown in Orbit to keep it on.",
+  "UPDATE_AVAILABLE": "Orbit {version} is available"
+}

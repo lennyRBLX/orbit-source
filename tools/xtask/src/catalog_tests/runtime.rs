@@ -9,6 +9,11 @@ pub const CASES: &[Case] = &[
         startup,
     ),
     ("protobuf_refresh_is_atomic_and_keeps_saved_jobs", refresh),
+    ("protobuf_refresh_honors_retry_after", retry_after),
+    (
+        "saved_queue_restores_durable_ranges_and_backs_up_legacy_state",
+        restore_saved_queue,
+    ),
 ];
 
 fn archives(server: &Fixture, revision: u64, change_route: bool) -> Result<WireArchives> {
@@ -33,9 +38,24 @@ fn archives(server: &Fixture, revision: u64, change_route: bool) -> Result<WireA
     string(&mut game, 9, "PPSA10001");
     string(&mut game, 10, "https://images.example.org/cover.png");
     string(&mut game, 11, "https://images.example.org/screenshot.png");
+    string(&mut game, 11, "https://images.example.org/screenshot-2.png");
     string(&mut game, 12, "https://images.example.org/fallback.png");
     string(&mut game, 13, "2026-11-01");
     string(&mut game, 14, "2026-11-02");
+    string(&mut game, 15, "https://images.example.org/title.png");
+    string(&mut game, 16, "#672D9B");
+    string(&mut game, 17, "https://images.example.org/detail.png");
+    string(&mut game, 18, "https://images.example.org/background.png");
+    string(&mut game, 19, "Fixture Studio");
+    string(&mut game, 20, "ESRB Teen");
+    varint(&mut game, 21 * 8 + 5);
+    game.extend(4.75_f32.to_le_bytes());
+    integer(&mut game, 22, 1240);
+    string(&mut game, 23, "https://images.example.org/alternate.png");
+    string(&mut game, 27, "EUR");
+    string(&mut game, 27, "USA");
+    string(&mut game, 28, "GB");
+    string(&mut game, 28, "US");
     let mut key = Vec::new();
     integer(&mut key, 1, 2);
     string(&mut key, 2, "package-fixture");
@@ -46,7 +66,11 @@ fn archives(server: &Fixture, revision: u64, change_route: bool) -> Result<WireA
     } else {
         "base.pkg"
     };
-    string(&mut link, 1, server.url(&format!("/{file}")));
+    string(
+        &mut link,
+        1,
+        server.url(&format!("/{file}#A%20package%20[PPSA12345].pkg")),
+    );
     string(&mut link, 2, "A package Part 2.pkg");
     integer(&mut link, 3, 300);
     string(&mut link, 4, "1.02");
@@ -108,6 +132,35 @@ fn settled(service: &Driver) -> Value {
     }
 }
 
+fn retry_after(suite: &Suite) -> Result<()> {
+    for (header, seconds) in [
+        ("120", 120),
+        ("Fri, 01 Jan 2100 00:00:00 GMT", 7 * 86_400),
+        ("120garbage", 60),
+    ] {
+        let server = Fixture::new()?;
+        let directory = tempfile::tempdir()?;
+        server.download(
+            "/data/manifest.json",
+            Reply::new(503, []).header("rEtRy-AfTeR", header),
+        );
+        let service = suite.driver_with(
+            directory.path(),
+            &[(
+                "ORBIT_TEST_CATALOG_MANIFEST_URL",
+                &server.url("/data/manifest.json"),
+            )],
+        )?;
+        let status = settled(&service);
+        ensure!(
+            status["checkAfter"].as_i64().unwrap() - status["checkedAt"].as_i64().unwrap()
+                == seconds,
+            "unexpected catalogue cooldown for {header}: {status}"
+        );
+    }
+    Ok(())
+}
+
 fn startup(suite: &Suite) -> Result<()> {
     let server = Fixture::new()?;
     let directory = tempfile::tempdir()?;
@@ -131,6 +184,7 @@ fn startup(suite: &Suite) -> Result<()> {
     };
     assert_eq!(row["gameId"], "package-fixture");
     assert_eq!(row["catalogueOnly"], true);
+    assert_eq!(row["releaseRegions"], json!(["EUR", "USA"]));
     assert_eq!(row["collections"], json!(["Archive Collection"]));
     assert_eq!(row["downloadFormats"], json!(["PKG"]));
     assert_eq!(
@@ -139,7 +193,10 @@ fn startup(suite: &Suite) -> Result<()> {
     );
     assert_eq!(row["sizeEstimateBytes"], 300);
     assert!(row.get("cover").is_none());
-    assert!(row.get("thumbnailUrls").is_none());
+    assert!(row.get("previewUrls").is_none());
+    let title_logo = "/api/v1/art/package-fixture/text-logo";
+    assert_eq!(row["textLogo"], title_logo);
+    assert_eq!(row["themeColor"], "#672D9B");
     assert!(row.get("url").is_none());
     let summary = call!(service, "catalog-page", ids = row["id"]);
     assert_eq!(
@@ -154,15 +211,32 @@ fn startup(suite: &Suite) -> Result<()> {
         summary["games"][0]["insights"]["metacritic"]["checkedAt"],
         "2026-11-01"
     );
-    assert!(summary["games"][0].get("thumbnailUrls").is_none());
+    assert!(summary["games"][0].get("previewUrls").is_none());
     assert_eq!(server.paths().len(), 6);
 
     let details = call!(service, "catalog-detail", id = row["id"]);
     assert_eq!(details["pspkgIndexed"], true);
+    assert_eq!(details["textLogo"], title_logo);
+    assert_eq!(details["releaseDate"], "2026-10-10");
+    assert_eq!(details["themeColor"], "#672D9B");
+    assert_eq!(details["developerName"], "Fixture Studio");
+    assert_eq!(details["maturityLabel"], "ESRB Teen");
+    assert_eq!(details["playStationRating"], 4.75);
+    assert_eq!(details["playStationRatingCount"], 1240);
+    assert_eq!(details["releaseRegions"], json!(["EUR", "USA"]));
+    assert_eq!(details["playStationStoreCountries"], json!(["GB", "US"]));
+    assert_eq!(details["keyArt"], "/api/v1/art/package-fixture/key-art");
+    assert_eq!(
+        details["backgroundUrl"],
+        "/api/v1/art/package-fixture/background"
+    );
     assert_eq!(details["pspkg"][0]["id"], "pspkg-ps5-456");
     assert_eq!(
-        details["thumbnailUrls"],
-        json!(["https://images.example.org/screenshot.png"])
+        details["previewUrls"],
+        json!([
+            "/api/v1/art/package-fixture/preview-0",
+            "/api/v1/art/package-fixture/preview-1",
+        ])
     );
     let choice = &details["releases"][0];
     assert_eq!(choice["sizeBytes"], 300);
@@ -220,6 +294,24 @@ fn refresh(suite: &Suite) -> Result<()> {
     assert_eq!(call!(service, "catalog-detail", id = anchor), details);
     assert_eq!(fs::read(&persisted)?, cache);
 
+    // Even a well-formed package cannot publish two records for one game ID.
+    use orbit_archive::catalog_wire::{self, PART_LIMITS, Value as WireValue};
+    let mut message = vec![0; catalog_wire::inflated_size(&base.files[0], PART_LIMITS[0])?];
+    catalog_wire::inflate(&base.files[0], &mut message)?;
+    let mut fields = message.as_slice();
+    let (1, WireValue::Bytes(_)) = catalog_wire::field(&mut fields)? else {
+        anyhow::bail!("missing fixture header");
+    };
+    let (2, WireValue::Bytes(game)) = catalog_wire::field(&mut fields)? else {
+        anyhow::bail!("missing fixture game");
+    };
+    let repeated = [game.to_vec(), game.to_vec()];
+    let duplicate = WireArchives::new(REVISION + 1, [&repeated, &[], &[], &[]], 2, 0, 0)?;
+    duplicate.serve(&server);
+    assert_eq!(call!(service, "catalog-refresh"), 202);
+    assert_eq!(settled(&service)["revision"], REVISION);
+    assert_eq!(fs::read(&persisted)?, cache);
+
     next.serve(&server);
     assert_eq!(call!(service, "catalog-refresh"), 202);
     assert_eq!(settled(&service)["revision"], REVISION + 1);
@@ -234,6 +326,88 @@ fn refresh(suite: &Suite) -> Result<()> {
     assert_eq!(call!(offline, "resave-state"), 0);
     let saved = load(directory.path().join("state.json"))?;
     assert_eq!(saved["jobs"][0]["release"]["url"], server.url("/base.pkg"));
+    Ok(())
+}
+
+fn restore_saved_queue(suite: &Suite) -> Result<()> {
+    let server = Fixture::new()?;
+    let directory = tempfile::tempdir()?;
+    archives(&server, REVISION, false)?.serve(&server);
+    let service = open(suite, directory.path(), &server)?;
+    assert_eq!(settled(&service)["revision"], REVISION);
+    let anchor = call!(service, "catalogue")[0]["id"].clone();
+    let detail = call!(service, "catalog-detail", id = anchor);
+    let release = &detail["releases"][0]["id"];
+    assert_eq!(call!(service, "save-job", id = release), 0);
+    drop(service);
+
+    let path = directory.path().join("state.json");
+    let mut state = load(&path)?;
+    state["schema"] = json!(3);
+    state["jobs"][0]["etag"] = json!(r#""stable""#);
+    state["jobs"][0]["rangeReceived"] = json!([7, 11]);
+    state["jobs"][0]["status"] = json!("downloading");
+    let saved = serde_json::to_vec_pretty(&state)?;
+    fs::write(&path, &saved)?;
+    let offline = suite.driver(directory.path())?;
+    let jobs = call!(offline, "jobs");
+    assert_eq!(jobs[0]["received"], 18);
+    assert_eq!(jobs[0]["status"], "paused");
+    let backup = fs::read_dir(directory.path())?
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("state-before-buffered-")
+        })
+        .context("missing byte-exact legacy backup")?;
+    assert_eq!(fs::read(backup.path())?, saved);
+    assert_eq!(call!(offline, "resave-state"), 0);
+    drop(offline);
+
+    let written = load(&path)?;
+    assert_eq!(written["schema"], 4);
+    assert_eq!(written["jobs"][0]["rangeReceived"], json!([7, 11]));
+
+    // A multi-range queue without a strong validator cannot be resumed safely.
+    state["schema"] = json!(7);
+    state["jobs"][0]["etag"] = json!(r#"W/"weak""#);
+    let rejected = serde_json::to_vec(&state)?;
+    fs::write(&path, &rejected)?;
+    let result = Command::new(&suite.binary).arg(directory.path()).output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid saved queue"));
+    assert_eq!(fs::read(&path)?, rejected);
+
+    // Completed flexible layouts must remain readable by builds that allow one range.
+    // Keep the pinned inode as decimal text so large values survive the JSON boundary.
+    let inode = "9007199254740993";
+    state["jobs"][0]["inode"] = json!(inode);
+    state["jobs"][0]["etag"] = json!(r#""stable""#);
+    state["jobs"][0]["rangeReceived"] = json!([100, 100, 100]);
+    state["jobs"][0]["status"] = json!("complete");
+    fs::write(&path, serde_json::to_vec(&state)?)?;
+    let complete = suite.driver(directory.path())?;
+    let row = &call!(complete, "jobs")[0];
+    assert_eq!(row["status"], "complete");
+    assert_eq!(row["received"], 300);
+    for private in [
+        "rangeReceived",
+        "release",
+        "root",
+        "etag",
+        "device",
+        "inode",
+    ] {
+        assert!(row.get(private).is_none(), "public queue exposes {private}");
+    }
+    assert_eq!(call!(complete, "resave-state"), 0);
+    drop(complete);
+    let saved = load(&path)?;
+    assert_eq!(saved["schema"], 4);
+    assert_eq!(saved["jobs"][0]["rangeReceived"], json!([300]));
+    assert_eq!(saved["jobs"][0]["inode"], inode);
     Ok(())
 }
 
@@ -471,6 +645,18 @@ pub(super) fn real_http() -> Result<()> {
     );
     let games = host.get("catalog")?;
     let addons = host.get("addons")?;
+    let franchises: std::collections::BTreeSet<_> = rows(&games)
+        .iter()
+        .filter_map(|game| game["collections"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    ensure!(
+        Some(franchises.len() as u64) == manifest["counts"]["franchises"].as_u64(),
+        "game catalogue exposes {} franchises, expected {}",
+        franchises.len(),
+        manifest["counts"]["franchises"]
+    );
     let game = rows(&games)
         .iter()
         .find(|g| {
@@ -530,9 +716,9 @@ pub(super) fn real_http() -> Result<()> {
             .context("public provider test game")?;
         let platform = text(&row["platform"]);
         let release = text(&row["id"]);
-        public_host.get(&format!("community-title?release={release}"))?;
+        let details = public_host.get(&format!("community-title?release={release}"))?;
         let mut failures = Vec::new();
-        for (label, route) in [
+        let mut routes = vec![
             (
                 "cover",
                 format!("art/{game_id}/cover?catalogueOnly=1&request=public-cover"),
@@ -547,7 +733,20 @@ pub(super) fn real_http() -> Result<()> {
                     "game-version?gameId={game_id}&platform={platform}&releaseId={release}&request=public-version"
                 ),
             ),
+        ];
+        for (label, url) in [
+            ("key art", &details["keyArt"]),
+            ("background", &details["backgroundUrl"]),
+            ("preview", &details["previewUrls"][0]),
         ] {
+            if let Some(path) = text(url).strip_prefix("/api/v1/") {
+                routes.push((
+                    label,
+                    format!("{path}?catalogueOnly=1&request=public-detail"),
+                ));
+            }
+        }
+        for (label, route) in routes {
             match public_host.public_provider(&route, label != "version") {
                 Ok(result) => println!("{game_id} {label}: {result}"),
                 Err(error) => failures.push(format!("{label}: {error:#}")),

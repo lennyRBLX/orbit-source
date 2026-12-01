@@ -2,8 +2,9 @@ use anyhow::{Result, anyhow, bail, ensure};
 use regex::bytes::Regex;
 use serde_json::{Value, json};
 
-use super::classify::{Entry, TITLES, extension};
+use super::classify::{TITLES, extension};
 use super::range::Archive;
+use orbit_archive::Entry;
 
 pub fn probe(
     fp: &mut Archive<'_>,

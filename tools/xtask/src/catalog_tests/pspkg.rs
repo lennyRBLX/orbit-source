@@ -22,6 +22,14 @@ pub const CASES: &[Case] = &[
         handoff_candidates,
     ),
     (
+        "pspkg_verified_session_keeps_cookies_and_post_on_one_endpoint",
+        verified_session,
+    ),
+    (
+        "pspkg_public_routes_report_challenge_missing_and_unsafe_redirects",
+        public_route_status,
+    ),
+    (
         "pspkg_job_persists_stable_page_and_separate_provider",
         saved_job,
     ),
@@ -253,6 +261,88 @@ fn handoff_candidates(suite: &Suite) -> Result<()> {
             call!(service, "pspkg-candidate", url = url),
             expected,
             "{url}"
+        );
+    }
+    Ok(())
+}
+
+fn verified_session(suite: &Suite) -> Result<()> {
+    let server = Fixture::new()?;
+    let path = "/ps5/download.php?game_id=123&edition_id=5&link_id=42";
+    let endpoint = format!("{path}&browser_type=other");
+    let provider = "https://vikingfile.com/f/game123456";
+    let page = server.url("/ps5/download-fixture-123.html");
+    server.download(
+        &endpoint,
+        Reply::html(r#"<script>const CSRF_TOKEN = "fixture"; const TOTAL = 0;</script>"#)
+            .header("Set-Cookie", "verification=fixture; Path=/ps5"),
+    );
+    server.post(
+        &endpoint,
+        Reply::json(json!({"success":true,"url":provider})),
+    );
+    let directory = tempfile::tempdir()?;
+    let service = suite.driver(directory.path())?;
+    assert_eq!(
+        call!(
+            service,
+            "pspkg-verified",
+            page = &page,
+            url = server.url(path),
+            edition = "99"
+        ),
+        Value::Null
+    );
+    assert!(server.requests().is_empty());
+    assert_eq!(
+        call!(
+            service,
+            "pspkg-verified",
+            page = &page,
+            url = server.url(path),
+            edition = "5"
+        ),
+        json!({"status":"","target":provider})
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, endpoint);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].cookie, None);
+    assert_eq!(requests[1].path, endpoint);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].cookie.as_deref(), Some("verification=fixture"));
+    Ok(())
+}
+
+fn public_route_status(suite: &Suite) -> Result<()> {
+    let server = Fixture::new()?;
+    let verified = "/pspkg-provider/buzzheavier.com/example";
+    server.download(
+        verified,
+        Reply::html("<p>Awaiting verification</p>").header("cf-mitigated", "challenge"),
+    );
+    server.download("/missing", Reply::new(410, []));
+    server.download(
+        "/invalid",
+        Reply::new(302, []).header("Location", "http://127.0.0.1:1/blocked"),
+    );
+    let directory = tempfile::tempdir()?;
+    let driver = suite.driver(directory.path())?;
+    for (path, status, target) in [
+        (verified, "verify-required", server.url(verified)),
+        ("/missing", "missing-page", String::new()),
+        ("/invalid", "unsafe-url", String::new()),
+    ] {
+        assert_eq!(
+            call!(
+                driver,
+                "pspkg-route",
+                url = server.url(path),
+                intermediate = true
+            ),
+            json!({"status":status,"target":target}),
+            "{path}"
         );
     }
     Ok(())

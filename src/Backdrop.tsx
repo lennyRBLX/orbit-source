@@ -1,11 +1,16 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useState, type CSSProperties } from "react";
 import { Artwork } from "./Artwork";
+import { hasPlayStationKeyArt, PlayStationKeyArt } from "./PlayStationKeyArt";
+import { gameArtwork, type ArtworkInput } from "./artworkRoute";
+import { catalogueAnchor } from "./catalog/qualify";
 import type { Game } from "./types";
 
 type Props = {
   games: Game[];
   active: string;
   settle?: boolean;
+  preview?: boolean;
+  discoverHero?: boolean;
   detailGame?: Game;
 };
 
@@ -13,123 +18,112 @@ export const Backdrop = memo(function Backdrop({
   games,
   active,
   settle = false,
+  preview = false,
+  discoverHero = false,
   detailGame,
 }: Props) {
-  if (settle && !detailGame) return <SettledBackdrop games={games} active={active} />;
-  const game = detailGame ?? (active ? games.find((g) => g.id === active) : undefined);
-  const thumbnails = detailGame ? [...(detailGame.thumbnailUrls ?? []), detailGame.thumbnail] : [];
-  const banners = detailGame
-    ? [...thumbnails, game?.heroFallback, game?.artworkLayout === "wide" ? game.hero : undefined]
+  const [shown, setShown] = useState(active);
+  useEffect(() => {
+    if (!settle || !active || detailGame) {
+      setShown(detailGame?.id || active);
+      return;
+    }
+    // Don't fetch and decode a new banner for every step along a Discover row.
+    const timer = window.setTimeout(() => setShown(active), 300);
+    return () => window.clearTimeout(timer);
+  }, [active, settle, detailGame?.id]);
+  const game = detailGame ?? (active && settle ? games.find((g) => g.id === shown) : undefined)
+    ?? (active ? games.find((g) => g.id === active) : undefined);
+  const keyArt = !!detailGame && hasPlayStationKeyArt(detailGame);
+  const showBanners = !keyArt && (preview || !!detailGame);
+  const anchor = game && showBanners ? catalogueAnchor(game) : undefined;
+  const archiveThumbnail = anchor && gameArtwork(anchor.baseGameId || anchor.gameId, "thumbnail");
+  const banners: ArtworkInput[] = game && showBanners
+    ? [
+      ...[game.keyArt, game.backgroundUrl, game.thumbnailUrl, game.thumbnail, archiveThumbnail]
+        .map(src => ({ src, kind: "thumbnail" as const })),
+      { src: game.artworkLayout === "wide" ? game.hero : undefined, kind: "hero" as const },
+      { src: game.heroFallback, kind: "hero" as const },
+    ].filter(({ src }) => src && src !== game.cover && src !== game.coverFallback)
     : [];
+  const theme = detailGame ? detailGame.themeColor : discoverHero ? game?.themeColor : undefined;
+  const style = theme && /^#[0-9a-f]{6}$/i.test(theme) ? themeFadeStyle(theme) : undefined;
   return (
-    <div className="backdrop" aria-hidden="true">
+    <div className={`backdrop${style ? " game-themed" : ""}`} style={style} aria-hidden="true">
       {game && (
         <GameBackdrop
-          key={JSON.stringify([game.id, game.cover, game.coverFallback, banners])}
+          key={JSON.stringify([game.id, game.cover, game.coverFallback, banners, keyArt])}
           game={game}
           banners={banners}
-          thumbnails={thumbnails}
+          keyArt={keyArt}
+          discoverHero={discoverHero}
         />
       )}
     </div>
   );
 });
 
-function SettledBackdrop({ games, active }: Props) {
-  const [shown, setShown] = useState(active);
-  useEffect(() => {
-    // Keep focus/title changes immediate, but don't fetch and decode a new
-    // full-screen banner for every repeat while moving along a Discover row.
-    const timer = window.setTimeout(() => setShown(active), 300);
-    return () => window.clearTimeout(timer);
-  }, [active]);
-  return (
-    <Backdrop
-      games={games}
-      active={games.some((game) => game.id === shown) ? shown : active}
-    />
-  );
+function themeFadeStyle(theme: string): CSSProperties {
+  const rgb = [1, 3, 5].map((start) => Number.parseInt(theme.slice(start, start + 2), 16));
+  // Keep white text readable even when the artwork's dominant color is bright.
+  const scale = Math.min(1, 105 / Math.max(...rgb));
+  return {
+    "--game-fade-rgb": rgb.map((channel) => Math.round(channel * scale)).join(", "),
+  } as CSSProperties;
 }
 
 function GameBackdrop({
   game,
   banners,
-  thumbnails,
+  keyArt,
+  discoverHero,
 }: {
   game: Game;
-  banners: (string | null | undefined)[];
-  thumbnails: (string | undefined)[];
+  banners: ArtworkInput[];
+  keyArt: boolean;
+  discoverHero: boolean;
 }) {
-  const [{ wide, attempt }, setImage] = useState({ wide: false, attempt: 0 });
-  const bannerImage = useRef<HTMLImageElement>(null);
-  const banner = banners.filter(
-    (url, index, urls) =>
-      !!url &&
-      url !== game.cover &&
-      url !== game.coverFallback &&
-      urls.indexOf(url) === index,
-  )[attempt];
-  const retry = () => {
-    // A late event from the previous image must not skip the next candidate.
-    setImage((current) =>
-      current.attempt === attempt
-        ? { attempt: current.attempt + 1, wide: false }
-        : current,
-    );
-  };
-  function imageReady(image: HTMLImageElement) {
-    if (
-      image.naturalHeight > 0 &&
-      image.naturalWidth >= image.naturalHeight * 1.4
-    )
-      setImage((current) =>
-        current.attempt === attempt && !current.wide
-          ? { ...current, wide: true }
-          : current,
-      );
-    else retry();
-  }
-  useEffect(() => {
-    const image = bannerImage.current;
-    if (!image || !banner) return;
-    // Discover -> details remounts this element using an already-cached URL.
-    // Do not depend solely on a new load event to reveal decoded artwork.
-    const revealCached = () => {
-      if (image.complete && image.naturalWidth > 0) imageReady(image);
-    };
-    revealCached();
-    const frame = window.requestAnimationFrame(revealCached);
-    return () => window.cancelAnimationFrame(frame);
-  }, [banner, attempt]);
+  const [wide, setWide] = useState(false);
+  const [blurSource, setBlurSource] = useState<string>();
   return (
     <>
-      {!wide && (
-        <div className="backdrop-layer ambient active">
-          <Artwork
-            game={game}
-            src={game.cover}
-            fallbackSrc={game.coverFallback}
-            alt=""
-            priority
-            decoding="async"
-            referrerPolicy="no-referrer"
-          />
-        </div>
-      )}
-      {!!banner && (
+      <div className={`backdrop-layer ambient${wide ? "" : " active"}`}>
+        <Artwork
+          game={game}
+          preferCatalogueCover
+          src={game.cover}
+          fallbackSrc={game.coverFallback}
+          alt=""
+          priority
+          decoding="async"
+          referrerPolicy="no-referrer"
+        />
+      </div>
+      {(keyArt || banners.length > 0) && (
         <div className={`backdrop-layer wide${wide ? " active" : ""}`}>
-          <Artwork
-            kind={thumbnails.includes(banner) ? "thumbnail" : "hero"}
-            priority
-            key={banner}
-            imageRef={bannerImage}
-            src={banner}
-            alt=""
-            decoding="async"
-            referrerPolicy="no-referrer"
-            onLoad={(event) => imageReady(event.currentTarget)}
-            onError={retry}
-          />
+          {keyArt ? (
+            <PlayStationKeyArt alt="" onLoad={() => setWide(true)} />
+          ) : (
+            <Artwork
+              sources={banners}
+              preferFirstSource={!!game.keyArt && banners[0]?.src === game.keyArt}
+              placeholder={null}
+              priority
+              alt=""
+              decoding="async"
+              referrerPolicy="no-referrer"
+              onArtworkLoad={(image) => {
+                if (!image.naturalHeight || image.naturalWidth < image.naturalHeight * 1.4)
+                  return false;
+                if (discoverHero) setBlurSource(image.currentSrc || image.src);
+                setWide(true);
+              }}
+              onError={() => setWide(false)}
+            />
+          )}
+          {wide && discoverHero && blurSource && (
+            <img className="discover-art-blur" src={blurSource} alt="" decoding="async" referrerPolicy="no-referrer" />
+          )}
         </div>
       )}
     </>

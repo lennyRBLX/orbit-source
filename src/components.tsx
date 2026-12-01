@@ -3,7 +3,9 @@ import { addonTypes } from "./AddonInfo";
 import { memo, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { Game, Storage } from "./types";
 import { bytes } from "./types";
-import { Artwork } from "./Artwork";
+import { TileArtwork } from "./Artwork";
+import { GameCardHover } from "./GameCardHover";
+import { gamePlatformLabels } from "./platform";
 import { formatDate, placeName, t } from "./i18n";
 export function Icon({
   name,
@@ -197,6 +199,7 @@ export const GameTile = memo(function GameTile({
   priority = false,
   featured = false,
   status,
+  hoverTitle = false,
 }: {
   game: Game;
   open: (game: Game) => void;
@@ -206,34 +209,27 @@ export const GameTile = memo(function GameTile({
   priority?: boolean;
   featured?: boolean;
   status?: string;
+  hoverTitle?: boolean;
 }) {
+  const platforms = gamePlatformLabels(game);
   return (
     <button
-      className={`game-tile${game.addonId ? " addon-tile" : ""}`}
+      className={`game-tile${game.addonId ? " addon-tile" : ""}${hoverTitle ? " hover-title" : ""}`}
       data-game={game.id}
       onClick={() => open(game)}
       onFocus={() => onFocus?.(game.id)}
-      aria-label={`${t("View {title}", { title: game.title })}${status ? `, ${t(status)}` : ""}`}
+      aria-label={[t("View {title}", { title: game.title }), ...platforms, ...(status ? [t(status)] : [])].join(", ")}
       aria-current={featured ? "true" : undefined}
     >
       <span className="cover">
-        <Artwork
-          game={game}
-          src={game.cover}
-          fallbackSrc={game.coverFallback}
-          alt=""
-          width="600"
-          height="600"
-          priority={priority}
-          decoding="async"
-          referrerPolicy="no-referrer"
-        />
+        <TileArtwork game={game} priority={priority} />
+        <GameCardHover title={game.title} platforms={platforms} />
       </span>
-      <span className="tile-title"><bdi>{game.title}</bdi></span>
-      <InsightSummary insights={game.insights} />
+      {!hoverTitle && <span className="tile-title"><bdi>{game.title}</bdi></span>}
+      <InsightSummary insights={game.insights} showMetacriticLogo={!hoverTitle} />
       {game.addonId && <span className="tile-addon-info"><span><bdi>{game.baseGameTitle}</bdi></span><span>{t(addonTypes[game.addonType || "content-pack"])}</span></span>}
-      {(game.homebrew || game.platform === "ps4") && (
-        <span className="tile-platform">{game.homebrew ? t("Homebrew") : "PS4"}</span>
+      {game.homebrew && !hoverTitle && (
+        <span className="tile-platform">{t("Homebrew")}</span>
       )}
       {status && <span className="tile-collection-state">{t(status)}</span>}
       {favorite && (

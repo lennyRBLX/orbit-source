@@ -125,37 +125,3 @@ pub fn sqlite() -> Result<()> {
     }
     Ok(())
 }
-
-pub fn patch_decoder() -> Result<()> {
-    for (name, marker, patch) in [
-        (
-            "AesOpt.c",
-            "#ifdef USE_INTEL_AES\n",
-            "/* PS5's Zen 2 CPU has AES-NI but no VAES; its toolchain omits those intrinsics. */\n#ifdef ORBIT7ZIP_PS5\n#undef USE_INTEL_VAES\n#define Z7_USE_VAES_HW_STUB\n#endif\n\n",
-        ),
-        (
-            "Sha512Opt.c",
-            "#ifdef USE_HW_SHA\n",
-            "#ifdef ORBIT7ZIP_PS5\n#undef USE_HW_SHA\n#define Z7_USE_HW_SHA_STUB\n#endif\n\n",
-        ),
-    ] {
-        let path = Path::new(".deps/7zip/C").join(name);
-        let source = fs::read_to_string(&path)?.replace("\r\n", "\n");
-        if source.contains(patch) {
-            continue;
-        }
-        ensure!(source.contains(marker), "missing patch marker in {name}");
-        let permissions = fs::metadata(&path)?.permissions();
-        fs::set_permissions(
-            &path,
-            fs::Permissions::from_mode(permissions.mode() | 0o200),
-        )?;
-        write(
-            &path,
-            source
-                .replacen(marker, &format!("{patch}{marker}"), 1)
-                .as_bytes(),
-        )?;
-    }
-    Ok(())
-}

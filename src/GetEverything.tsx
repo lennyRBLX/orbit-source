@@ -30,7 +30,8 @@ import {
   type ChecklistRow,
   type RowProgress,
 } from "./bundle";
-import { fetchTitleDetails } from "./catalog";
+import { fetchTitleDetails } from "./catalog/collect";
+import { metadataScope, METADATA_BATCH_SIZE } from "./catalog/metadataCache";
 import { rememberChoice } from "./downloadChoice";
 import { placeName, t } from "./i18n";
 import { Icon } from "./components";
@@ -92,37 +93,37 @@ export function useEverything({
     addonOptions(catalog.addons, { titleId, platform }, true),
   [catalog.addons, game.addonId, catalogueOnly, titleId, platform]);
   const ids = open ? [...new Set(addonAnchors.flatMap(({ releases }) => releases.map(r => r.id)))].join(",") : "";
-  const key = ids ? JSON.stringify([ids, release.titleId, system?.instanceId, system?.catalogueRevision]) : "";
+  const scope = metadataScope(system);
+  const key = ids ? JSON.stringify([ids, release.titleId, scope]) : "";
   const [loaded, setLoaded] = useState<{ key: string; releases: Map<string, Release[]>; error?: string }>();
   useEffect(() => {
     if (!ids) {
       setLoaded(undefined);
       return;
     }
-    const controller = new AbortController();
+    let live = true;
     async function hydrate() {
       const releases = new Map<string, Release[]>();
       const anchors = ids.split(",");
       try {
-        for (let offset = 0; offset < anchors.length; offset += 4) {
-          if (controller.signal.aborted) return;
-          const batch = anchors.slice(offset, offset + 4);
+        for (let offset = 0; offset < anchors.length; offset += METADATA_BATCH_SIZE) {
+          if (!live) return;
+          const batch = anchors.slice(offset, offset + METADATA_BATCH_SIZE);
           await Promise.all(batch.map(async id => {
-            const details = await fetchTitleDetails(id, controller.signal);
+            const details = await fetchTitleDetails(id, scope);
             releases.set(id, details.releases.filter(r => !r.catalogueOnly));
           }));
         }
-        if (!controller.signal.aborted) setLoaded({ key, releases });
+        if (live) setLoaded({ key, releases });
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (!live) return;
         setLoaded({ key, releases: new Map(),
           error: error instanceof Error ? error.message : t("Orbit could not complete this request.") });
-        controller.abort();
       }
     }
     void hydrate();
-    return () => controller.abort();
-  }, [ids, key]);
+    return () => { live = false; };
+  }, [ids, key, scope]);
   const hydration = loaded?.key === key ? loaded : undefined;
   const loading = !!ids && !hydration;
   const addons = useMemo(() => {

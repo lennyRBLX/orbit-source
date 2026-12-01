@@ -387,7 +387,7 @@ html:not(.pointer) .iface-panorama .primary:focus {
 .pn-shell .backdrop {
   opacity: 0.18;
 }
-.pn-shell .backdrop::after {
+.pn-shell .backdrop:not(.game-themed)::after {
   background: linear-gradient(180deg, rgba(12, 13, 16, 0.2), #0c0d10 72%) !important;
 }
 .pn-head {
@@ -655,7 +655,7 @@ html.pointer .pn-tile.pn-game-tile.has-art:hover::after {
   opacity: 1;
 }
 html:not(.pointer) .pn-shell .game-tile:focus,
-.pn-shell .game-tile[aria-current="true"] {
+html:not(.pointer) .pn-shell .game-tile[aria-current="true"] {
   box-shadow: 0 0 0 4px #ffffff;
   z-index: 3;
 }
@@ -663,9 +663,6 @@ html:not(.pointer) .pn-shell .game-tile:focus .cover,
 html.pointer .pn-shell .game-tile:hover .cover {
   transform: none;
   box-shadow: none;
-}
-html.pointer .pn-shell .game-tile:hover {
-  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.6);
 }
 .pn-browse {
   padding: 0;
@@ -733,8 +730,7 @@ html:not(.pointer) .pn-browse-bar .browse-selects .select-trigger:focus,
   color: #ffffff;
   box-shadow: none;
 }
-.pn-browse-bar .browse-selects .reset-filters,
-.pn-browse-bar .browse-selects .saved-filters-open {
+.pn-browse-bar .browse-selects .reset-filters {
   border-radius: 0;
   color: var(--pn-acc);
 }
@@ -799,12 +795,12 @@ html[data-interface="cinema"] body {
   font-family: "Inter Tight", system-ui, sans-serif;
   font-weight: 600;
 }
-.cn-shell .backdrop::after {
+.cn-shell .backdrop:not(.game-themed)::after {
   background:
     linear-gradient(0deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0.5) 34%, rgba(0, 0, 0, 0) 62%),
     linear-gradient(90deg, rgba(0, 0, 0, 0.8) 0%, rgba(0, 0, 0, 0.42) 38%, rgba(0, 0, 0, 0) 64%) !important;
 }
-.cn-shell.cn-dim .backdrop::after {
+.cn-shell.cn-dim .backdrop:not(.game-themed)::after {
   background: rgba(0, 0, 0, 0.82) !important;
 }
 .cn-head {
@@ -1016,8 +1012,7 @@ html:not(.pointer) .cn-filterline .browse-selects .select-trigger:focus,
   color: #0b0907;
   box-shadow: none;
 }
-.cn-filterline .browse-selects .reset-filters,
-.cn-filterline .browse-selects .saved-filters-open {
+.cn-filterline .browse-selects .reset-filters {
   color: var(--cn-gold);
 }
 .cn-stage {
@@ -1182,7 +1177,7 @@ html:not(.pointer) .cn-actions .iface-favorite:focus {
   opacity: 0.72;
   transition: opacity 160ms ease, transform 160ms ease;
 }
-.cn-frame img {
+.cn-frame > img {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -1365,11 +1360,14 @@ html:not(.pointer) .cn-frame:focus {
 .cn-row .cn-frame {
   border-radius: 10px;
 }
-.cn-row .cn-frame.on,
+html:not(.pointer) .cn-row .cn-frame.on,
 html:not(.pointer) .cn-row .cn-frame:focus {
   box-shadow:
     0 0 0 3px var(--cn-paper),
     0 14px 32px rgba(0, 0, 0, 0.55);
+}
+html.pointer .cn-row .cn-frame.on {
+  box-shadow: none;
 }
 .cn-row .cn-badge {
   inset-inline-start: 0.5rem;
@@ -1909,7 +1907,6 @@ html:not(.pointer) .cn-sheet .cn-about:focus {
   font-size: 1.2em;
 }
 .cn-about .facts {
-  display: grid;
   grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
   gap: 0.9rem 1.4rem;
   margin: 0 0 1rem;
@@ -2868,8 +2865,7 @@ html:not(.pointer) .xb-browse-bar .browse-selects .select-trigger:focus,
   background: rgba(255, 255, 255, 0.22);
   box-shadow: inset 0 0 0 2px #ffffff;
 }
-.xb-browse-bar .browse-selects .reset-filters,
-.xb-browse-bar .browse-selects .saved-filters-open {
+.xb-browse-bar .browse-selects .reset-filters {
   color: #ffffff;
 }
 @media (max-width: 900px) {
@@ -2989,7 +2985,7 @@ html[data-interface="crossbar"][data-ribbons="night"] body {
   position: fixed;
   height: 100%;
 }
-.xb-art .backdrop::after {
+.xb-art .backdrop:not(.game-themed)::after {
   background: linear-gradient(158deg, rgba(0, 0, 0, 0.62), rgba(0, 0, 0, 0.38)) !important;
 }
 
@@ -3055,8 +3051,7 @@ html[data-interface]:not([data-interface="store"]) .screen-details {
   margin-inline-end: 0.4em;
   opacity: 0.6;
 }
-.iface-shell .browse-selects .reset-filters,
-.iface-shell .browse-selects .saved-filters-open {
+.iface-shell .browse-selects .reset-filters {
   position: static;
   display: inline-flex;
   align-items: center;
@@ -4562,7 +4557,6 @@ html.pointer .pn-back:hover {
   outline: none;
 }
 .pn-about .facts {
-  display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 1rem 1.4rem;
   margin: 0 0 1rem;

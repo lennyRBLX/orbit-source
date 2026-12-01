@@ -14,12 +14,14 @@ fn option(id: &str, extra: Value) -> Value {
 fn apply(data: Value, expression: &str) -> Value {
     support::evaluate(&format!(
         r#"
-        import {{groupBrowseGames,groupGames}} from "./src/catalog.ts";
-        import {{browseGames,choiceCounts,defaultFilters,releaseMatches}} from "./src/browse.ts";
+        import {{groupBrowseGames,groupGames}} from "./src/catalog/categorize.ts";
+        import {{browseGames,choiceCounts,defaultFilters,releaseMatches}} from "./src/catalog/qualify.ts";
         import {{releaseState}} from "./src/collection.ts";
         import {{formatLabel,releaseSize,releaseVersion}} from "./src/types.ts";
         import {{downloadArchiveLabel,downloadFormatLabel,downloadSections,preferredRelease,pspkgDownloadOptions,sortDownloadLinks}} from "./src/downloadChoice.ts";
         const d={data}, ids=a=>a.map(x=>x.id), set=(...args)=>new Set(args);
+        const deliveryOrder=rows=>[rows,rows.map(x=>({{...x,sourceId:"remote"}}))]
+            .map(items=>ids(sortDownloadLinks(items,r=>r.torboxAvailable!==false)));
         console.log(JSON.stringify({expression}));
     "#
     ))
@@ -44,28 +46,23 @@ fn dates_group_by_platform_and_use_the_best_regional_date() {
             json!({"gameId":id,"title":name,"releaseDate":date,"releaseDateSource":source}),
         ));
     }
-    for _ in 0..2 {
-        let result = apply(
-            json!(rows),
-            r#"(() => {
-            const {games,byId}=groupBrowseGames(groupGames(d)), regional=byId.get("Regional");
+    let result = apply(
+        json!(rows),
+        r#"[d,[...d].reverse()].map(rows => {
+            const {games,byId}=groupBrowseGames(groupGames(rows)), regional=byId.get("Regional");
             return [regional.releaseDate,regional.releaseDateSource,browseGames(games,defaultFilters,set()).map(g=>g.title)];
-        })()"#,
-        );
-        assert_eq!(
-            result,
-            json!([
-                "2020-05-01",
-                "atlas",
-                ["Alpha", "Newer", "Regional", "Upcoming", "Later", "Undated"]
-            ])
-        );
-        rows.reverse();
-    }
+        })"#,
+    );
+    let expected = json!([
+        "2020-05-01",
+        "atlas",
+        ["Alpha", "Newer", "Regional", "Upcoming", "Later", "Undated"]
+    ]);
+    assert_eq!(result, json!([expected, expected]));
 }
 
 #[test]
-fn regional_releases_filter_individually_on_a_shared_browse_card() {
+fn regional_and_platform_releases_filter_individually_on_a_shared_card() {
     let us = option(
         "us",
         json!({"region":"USA","title":"My Game","cover":"/api/v1/art/us/cover"}),
@@ -87,7 +84,7 @@ fn regional_releases_filter_individually_on_a_shared_browse_card() {
         r#"(() => {
         const catalog=groupGames(d),{games,byId}=groupBrowseGames(catalog),card=byId.get("regional");
         const filters={...defaultFilters,source:["remote"],query:"PPSA22222"};
-        return [ids(games),card===byId.get("curated"),ids(card.releases),ids(catalog[0].releases),
+        return [ids(games),card===byId.get("curated") && card===byId.get("ps4"),ids(card.releases),ids(catalog[0].releases),
            ids(browseGames(games,filters,set())),preferredRelease(card.releases,filters,null).id,
            ids(browseGames(games,{...filters,region:"USA"},set())),
            [...choiceCounts(games,defaultFilters,set(),set(),"platform",["","ps4","ps5"]).values()]];
@@ -96,14 +93,14 @@ fn regional_releases_filter_individually_on_a_shared_browse_card() {
     assert_eq!(
         result,
         json!([
-            ["curated", "ps4", "deluxe"],
+            ["curated", "deluxe"],
             true,
-            ["us", "eu"],
+            ["us", "eu", "ps4"],
             ["us"],
             ["curated"],
             "eu",
             [],
-            [3, 1, 2]
+            [2, 1, 2]
         ])
     );
 }
@@ -151,21 +148,6 @@ fn homebrew_filters_and_queue_match_use_the_specific_option() {
 }
 
 #[test]
-fn provider_labels_and_version_prefixes() {
-    let result = apply(
-        json!([{"version":"02.120"},{"version":"v02.120"},{"version":"VV02.120"},{"resolvedVersion":"02.120"},{"version":"01.00","resolvedVersion":"02.120"},{}]),
-        r#"[d.map(releaseVersion),[{format:"Unknown"},{format:"Unknown",compression:"zip"},{format:"PKG",compression:"rar"}].map(formatLabel)]"#,
-    );
-    assert_eq!(
-        result,
-        json!([
-            ["v02.120", "v02.120", "v02.120", "v02.120", "v01.00", ""],
-            ["Download", "ZIP", "RAR · PKG"]
-        ])
-    );
-}
-
-#[test]
 fn preferred_mirror_and_size_follow_delivery() {
     let data = json!([
         option("main", json!({})),
@@ -199,22 +181,11 @@ fn preferred_mirror_and_size_follow_delivery() {
     );
 }
 
-fn assert_order(rows: Value, expected: &[&str]) {
-    let result = apply(
-        rows,
-        r#"[d,d.map(x=>({...x,sourceId:"remote"}))].map(rows=>ids(sortDownloadLinks(rows,r=>r.torboxAvailable!==false)))"#,
-    );
-    assert_eq!(result, json!([expected, expected]));
-}
-
 #[test]
 fn options_order_by_title_id_version_delivery_and_format() {
-    assert_order(
-        json!([{"id":"missing","version":"4.0","format":"PKG","filename":"game.pkg"},{"id":"empty","titleId":"","version":"3.0","format":"PKG"},
+    let missing_ids = json!([{"id":"missing","version":"4.0","format":"PKG","filename":"game.pkg"},{"id":"empty","titleId":"","version":"3.0","format":"PKG"},
         {"id":"older","titleId":"PPSA11111","version":"1.0","format":"Game folder"},{"id":"blank","titleId":" ","version":"2.0","format":"PKG"},
-        {"id":"newer","titleId":"PPSA11111","version":"1.1","format":"Game folder"}]),
-        &["newer", "older", "missing", "empty", "blank"],
-    );
+        {"id":"newer","titleId":"PPSA11111","version":"1.1","format":"Game folder"}]);
     let fields = [
         ("folder", json!({"torboxCached":true})),
         (
@@ -253,25 +224,45 @@ fn options_order_by_title_id_version_delivery_and_format() {
             row
         })
         .collect::<Vec<_>>();
-    assert_order(
-        json!(rows),
-        &[
-            "newer",
-            "ffpkg",
-            "pkg",
-            "zstd",
-            "lz4",
-            "folder",
-            "available",
-            "unavailable",
-            "older",
-            "unknown",
-        ],
+    let availability = json!([{"id":"1","version":"2.0","format":"PKG","torboxAvailable":false},{"id":"2","version":"2.0","format":"ZSTD","torboxAvailable":true},
+        {"id":"3","version":"1.0","format":"PKG","torboxAvailable":true,"torboxCached":true},{"id":"4","version":"2.0","format":"Game folder","torboxAvailable":true,"torboxCached":true},
+        {"id":"5","version":"2.0","format":"FFPKG","torboxAvailable":true}]);
+    let result = apply(
+        json!({"missingIds":missing_ids,"ranks":rows,"availability":availability}),
+        "Object.fromEntries(Object.entries(d).map(([name, rows])=>[name,deliveryOrder(rows)]))",
     );
+    for (name, expected) in [
+        (
+            "missingIds",
+            json!(["newer", "older", "missing", "empty", "blank"]),
+        ),
+        (
+            "ranks",
+            json!([
+                "newer",
+                "ffpkg",
+                "pkg",
+                "zstd",
+                "lz4",
+                "folder",
+                "available",
+                "unavailable",
+                "older",
+                "unknown",
+            ]),
+        ),
+        ("availability", json!(["4", "5", "2", "1", "3"])),
+    ] {
+        assert_eq!(
+            result[name],
+            json!([expected, expected]),
+            "ordering case {name}"
+        );
+    }
 }
 
 #[test]
-fn filename_extensions_outrank_container_format() {
+fn labels_and_order_follow_filename_format_and_version() {
     let rows = json!([{"id":"zip","filename":"game.pkg.ZiP","format":"PKG"},{"id":"rar","filename":"game.RAR","format":"FFPKG"},
         {"id":"7z","filename":"game.7Z"},{"id":"partial","filename":"game.PKG.part"},{"id":"ffpkg","filename":"game.FfPkG"},
         {"id":"pkg","filename":"game.PkG","version":"v03.0.0"},{"id":"newer-archive","filename":"game.zip","version":"3.1"},
@@ -289,28 +280,40 @@ fn filename_extensions_outrank_container_format() {
             x
         })
         .collect::<Vec<_>>();
-    assert_order(
-        json!(rows),
-        &[
-            "newer-archive",
-            "cached-archive",
-            "ffpkg",
-            "pkg",
-            "zip",
-            "rar",
-            "7z",
-            "partial",
-            "unavailable-package",
-            "unknown-package",
-            "unknown-archive",
-        ],
-    );
+    let versions = json!([{"version":"02.120"},{"version":"v02.120"},{"version":"VV02.120"},{"resolvedVersion":"02.120"},{"version":"01.00","resolvedVersion":"02.120"},{}]);
     let result = apply(
-        json!(rows),
-        r#"[d.slice(0,3).map(downloadArchiveLabel),d.slice(0,3).map(downloadFormatLabel),downloadArchiveLabel({filename:"game.zip.001"})]"#,
+        json!({"files":rows,"versions":versions}),
+        r#"({
+            order: deliveryOrder(d.files),
+            archiveLabels: d.files.slice(0,3).map(downloadArchiveLabel),
+            formatLabels: d.files.slice(0,3).map(downloadFormatLabel),
+            multipartLabel: downloadArchiveLabel({filename:"game.zip.001"}) ?? null,
+            versions: d.versions.map(releaseVersion),
+            fallbacks: [{format:"Unknown"},{format:"Unknown",compression:"zip"},{format:"PKG",compression:"rar"}].map(formatLabel),
+        })"#,
     );
+    let order = json!([
+        "newer-archive",
+        "cached-archive",
+        "ffpkg",
+        "pkg",
+        "zip",
+        "rar",
+        "7z",
+        "partial",
+        "unavailable-package",
+        "unknown-package",
+        "unknown-archive",
+    ]);
     let labels = ["ZIP · Game folder", "RAR · Game folder", "7z · Game folder"];
-    assert_eq!(result, json!([labels, labels, null]));
+    assert_eq!(
+        result,
+        json!({
+            "order":[order,order], "archiveLabels":labels, "formatLabels":labels,
+            "multipartLabel":null, "versions":["v02.120", "v02.120", "v02.120", "v02.120", "v01.00", ""],
+            "fallbacks":["Download", "ZIP", "RAR · PKG"],
+        })
+    );
 }
 
 #[test]
@@ -348,11 +351,5 @@ fn pspkg_options_keep_their_own_delivery_state_and_queue_identity() {
                 ["unknown", ["unknown"]]
             ]
         ])
-    );
-    assert_order(
-        json!([{"id":"1","version":"2.0","format":"PKG","torboxAvailable":false},{"id":"2","version":"2.0","format":"ZSTD","torboxAvailable":true},
-        {"id":"3","version":"1.0","format":"PKG","torboxAvailable":true,"torboxCached":true},{"id":"4","version":"2.0","format":"Game folder","torboxAvailable":true,"torboxCached":true},
-        {"id":"5","version":"2.0","format":"FFPKG","torboxAvailable":true}]),
-        &["4", "5", "2", "1", "3"],
     );
 }

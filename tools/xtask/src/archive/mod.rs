@@ -11,6 +11,9 @@ mod tests;
 
 use anyhow::{Result, bail, ensure};
 use clap::{ArgAction, Parser, ValueEnum};
+use orbit_archive::{
+    CATALOG_PASSWORDS, RAR4_SIGNATURE, RAR5_SIGNATURE, SEVEN_SIGNATURE, title_id::Platform,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs::File;
@@ -78,12 +81,6 @@ impl Options {
     }
 }
 
-fn title_id_valid(title: &str) -> bool {
-    title.len() == 9
-        && (title.starts_with("PPSA") || title.starts_with("CUSA"))
-        && title.as_bytes()[4..].iter().all(u8::is_ascii_digit)
-}
-
 fn error_code(error: &anyhow::Error) -> String {
     let message = error.to_string();
     if message.len() <= 100
@@ -109,21 +106,17 @@ fn inspect(
     let mut seen = HashSet::new();
     let passwords: Vec<_> = password
         .into_iter()
-        .chain([
-            "www.DLPSGAME.COM",
-            "DLPSGAME.COM",
-            "[DLPSGAME.COM]",
-            "pippo",
-            "SuperPSX",
-            "downloadgameps3.com",
-            "hako",
-        ])
+        .chain(
+            CATALOG_PASSWORDS
+                .iter()
+                .map(|password| password.to_str().unwrap()),
+        )
         .filter(|password| seen.insert(*password))
         .collect();
 
-    let version5 = signature.starts_with(rar::RAR5);
+    let version5 = signature.starts_with(RAR5_SIGNATURE);
     let mut detail;
-    if compression != Compression::SevenZip && (version5 || signature.starts_with(rar::RAR4)) {
+    if compression != Compression::SevenZip && (version5 || signature.starts_with(RAR4_SIGNATURE)) {
         let mut manifest = rar::inspect(fp, version5, &passwords)?;
         detail = classify::classify(&mut manifest.entries, title)?;
         detail["compression"] = json!("rar");
@@ -139,7 +132,7 @@ fn inspect(
         if let Some(prefetch) = manifest.quick_open {
             detail["quickOpenPrefetch"] = prefetch;
         }
-    } else if compression != Compression::Rar && signature.starts_with(seven::MAGIC) {
+    } else if compression != Compression::Rar && signature.starts_with(SEVEN_SIGNATURE) {
         let mut manifest = seven::inspect(fp, &passwords)?;
         detail = classify::classify(&mut manifest.entries, title)?;
         detail["compression"] = json!("7z");
@@ -189,7 +182,10 @@ pub fn run(args: &[&str]) -> Result<()> {
     );
     let path = &options.file;
     let title = &options.title_id;
-    ensure!(title_id_valid(title), "invalid_title_id");
+    ensure!(
+        Platform::from_title_id(title.as_bytes()).is_some(),
+        "invalid_title_id"
+    );
     let password = options
         .password_file
         .as_ref()

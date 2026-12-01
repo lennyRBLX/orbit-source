@@ -28,9 +28,6 @@ impl<'a> Bytes<'a> {
     pub fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
     }
-    pub fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into()?))
-    }
 
     pub fn rar_int(&mut self) -> Result<u64> {
         let mut value = 0;

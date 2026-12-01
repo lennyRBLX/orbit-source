@@ -1,6 +1,7 @@
 import { releaseProvider } from "../types";
 import { useRetainedSelection } from "../QueuePosition";
 import { InstallationSummary } from "../Installation";
+import { downloadArtwork } from "../Artwork";
 // Panorama's Downloads: Active, Failed, Finished and Cancelled side by side as
 // groups of tiles. The first active download is a large tile; the focused
 // download shows its buttons on its tile, More opens a flyout with every
@@ -9,7 +10,7 @@ import { InstallationSummary } from "../Installation";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { bytes, formatLabel, type Game, type Job, type Storage, type System } from "../types";
 import { formatNumber, placeName, t, tn } from "../i18n";
-import { jobActions, progressOf, retryWait, statusLabels, timeLeft, type DownloadView, type JobAction, type JobCommand } from "../jobs";
+import { jobActions, jobIdentity, jobStatusWithRemoval, jobTiming, jobVerificationLabel, progressOf, type DownloadView, type JobAction, type JobCommand } from "../jobs";
 import { Glyph, type GlyphName } from "./Glyph";
 import { PnGroup, PnTile } from "./PanoramaParts";
 import { firstEnabled, menuKeys } from "./menuKeys";
@@ -39,7 +40,7 @@ export function PanoramaDownloads({
   groups,
   queuePositions,
   targetId,
-  gameByRelease,
+  gameForJob,
   drives,
   power,
   concurrent,
@@ -58,7 +59,7 @@ export function PanoramaDownloads({
   groups: Record<DownloadView, Job[]>;
   queuePositions: ReadonlyMap<string, number>;
   targetId: string | null;
-  gameByRelease: Map<string, Game>;
+  gameForJob: (job: Job) => Game | undefined;
   drives: Storage[];
   power?: System["power"];
   concurrent?: number;
@@ -109,10 +110,10 @@ export function PanoramaDownloads({
     else void run(job, command);
   };
   const facts = (job: Job) => {
-    const game = gameByRelease.get(job.releaseId);
-    const release = game?.releases.find((r) => r.id === job.releaseId);
+    const game = gameForJob(job);
+    const { release, title } = jobIdentity(job, game);
     const drive = drives.find((d) => d.id === job.storageId);
-    return { game, release, drive, title: game?.title || job.title || job.filename, actions: jobActions(job, { busy: !!busy, drives, queuePositions, power }) };
+    return { game, release, drive, title, actions: jobActions(job, { busy: !!busy, drives, queuePositions, power }) };
   };
   const label = (job: Job, a: JobAction) => (a.command === "cancel-dialog" && job.status !== "cancelled" ? t("Cancel download") : t(a.label));
   // A focused download's buttons on its tile, More with every action beside it.
@@ -168,20 +169,13 @@ export function PanoramaDownloads({
   const jobTile = (job: Job, size: "large" | "wide") => {
     const { game, release, drive, title, actions } = facts(job);
     const { extracting, done, total, percent } = progressOf(job);
-    const status = job.removingFiles ? t("Deleting downloaded files…") : job.removalError ? t(job.removalError) : t(statusLabels[job.status] || job.status);
+    const status = jobStatusWithRemoval(job);
     const lost = !drive && job.status !== "complete";
-    const timing =
-      job.status === "retrying"
-        ? Math.ceil(job.retryAt - Date.now() / 1000) > 0
-          ? retryWait(Math.ceil(job.retryAt - Date.now() / 1000))
-          : t("Waiting to retry…")
-        : job.speed > 0
-          ? timeLeft(bytes(job.speed), (total - done) / job.speed)
-          : "";
+    const timing = jobTiming(job, done, total);
     const percentText = formatNumber(percent / 100, { style: "percent", maximumFractionDigits: 0 });
     const sub =
       job.status === "complete"
-        ? [status, job.verification === "sha256" ? t("SHA-256 verified") : t("Size verified"), bytes(job.total)].join(" · ")
+        ? [status, jobVerificationLabel(job), bytes(job.total)].join(" · ")
         : job.status === "error"
           ? [status, job.error && t(job.error)].filter(Boolean).join(" · ")
           : size === "large"
@@ -202,9 +196,7 @@ export function PanoramaDownloads({
         queueKey={positionKey(job.id)}
         size={size}
         tone={job.status === "error" ? "red" : undefined}
-        art={job.status === "error" ? undefined : game?.hero || game?.cover}
-        game={job.status === "error" ? undefined : job}
-        fallback={game?.heroFallback || game?.cover}
+        game={downloadArtwork(job, game)}
         glyph={job.status === "error" ? "warn" : undefined}
         kicker={
           focused && size === "large"

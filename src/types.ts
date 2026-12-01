@@ -19,7 +19,14 @@ interface ReleaseDay {
   releaseDate: string | null;
   releaseDateSource?: "atlas" | "padrino";
 }
-export interface Release extends AddonIdentity, ReleaseDay {
+export type ReleaseRegion = "EUR" | "USA" | "JPN" | "ASIA" | "KOR" | "CHN" | "WORLD";
+
+interface RegionMetadata {
+  releaseRegions?: ReleaseRegion[];
+  playStationStoreCountries?: string[];
+}
+
+export interface Release extends AddonIdentity, ReleaseDay, RegionMetadata {
   platform?: "ps4" | "ps5";
   homebrew?: boolean;
   id: string;
@@ -65,7 +72,7 @@ export interface Release extends AddonIdentity, ReleaseDay {
   archivePassword?: string;
   extractedBytes?: number;
   notes?: string;
-  region?: "EUR" | "USA" | "JPN" | "ASIA" | "WORLD" | null;
+  region?: ReleaseRegion | null;
   version: string | null;
   gameVersion?: string;
   resolvedVersion?: string;
@@ -73,6 +80,8 @@ export interface Release extends AddonIdentity, ReleaseDay {
   cover: string;
   hero: string;
   thumbnail?: string;
+  textLogo?: string;
+  themeColor?: string;
   coverFallback?: string | null;
   heroFallback?: string | null;
   artworkLayout: "wide" | "ambient";
@@ -111,7 +120,18 @@ export interface Bundle {
   message: string;
   items: BundleItem[];
 }
-export interface Game extends AddonIdentity, ReleaseDay {
+export interface GameDetailMetadata extends RegionMetadata {
+  backgroundUrl?: string;
+  keyArt?: string;
+  thumbnailUrl?: string;
+  previewUrls?: string[];
+  themeColor?: string;
+  developerName?: string;
+  maturityLabel?: string;
+  playStationRating?: number;
+  playStationRatingCount?: number;
+}
+export interface Game extends AddonIdentity, ReleaseDay, GameDetailMetadata {
   platform?: "ps4" | "ps5";
   homebrew?: boolean;
   id: string;
@@ -122,7 +142,7 @@ export interface Game extends AddonIdentity, ReleaseDay {
   cover: string;
   hero: string;
   thumbnail?: string;
-  thumbnailUrls?: string[];
+  textLogo?: string;
   deferCover?: boolean;
   collections?: string[];
   coverFallback?: string | null;
@@ -371,6 +391,10 @@ export interface LibraryTarget {
 }
 export interface System {
   catalogueRevision: number;
+  startupComplete?: boolean;
+  catalogueStartup?: "loading" | "ready" | "failed";
+  catalogueStartupError?: string;
+  catalogueRetryAvailable?: boolean;
   remoteGeneration?: number;
   instanceId?: string;
   name: string;

@@ -1,4 +1,5 @@
 use super::read;
+use crate::embed::notification_messages;
 use anyhow::{Context, Result, anyhow, ensure};
 use icu_collator::Collator;
 use icu_locale::{Locale, locale};
@@ -74,13 +75,18 @@ impl Visit for Messages {
     }
 }
 
-fn script(path: &Path, messages: &mut Messages) -> Result<()> {
+fn marked(text: &str, messages: &mut Messages) -> Result<()> {
     static MARKED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"/\* i18n \*/\s*("(?:[^"\\]|\\.)*")"#).unwrap());
-    let text = read(path)?;
-    for captures in MARKED.captures_iter(&text) {
+        LazyLock::new(|| Regex::new(r#"/\* i18n \*/\s*c?("(?:[^"\\]|\\.)*")"#).unwrap());
+    for captures in MARKED.captures_iter(text) {
         messages.add(&serde_json::from_str::<String>(&captures[1])?);
     }
+    Ok(())
+}
+
+fn script(path: &Path, messages: &mut Messages) -> Result<()> {
+    let text = read(path)?;
+    marked(&text, messages)?;
     let map = SourceMap::default();
     let file = map.new_source_file(FileName::Real(path.into()).into(), text);
     let syntax = Syntax::Typescript(TsSyntax {
@@ -177,7 +183,13 @@ fn service(text: &str, messages: &mut Messages) {
 
 fn extract() -> Result<Table> {
     let mut messages = Messages::default();
-    for folder in ["src", "backend"] {
+    for english in notification_messages::english_messages(Path::new("."))
+        .map_err(anyhow::Error::from_boxed)?
+        .into_values()
+    {
+        messages.add(&english);
+    }
+    for folder in ["src", "backend", "crates/orbit-archive/src/backend"] {
         for file in WalkDir::new(folder).sort_by_file_name() {
             let file = file?;
             let path = file.path();
@@ -185,6 +197,9 @@ fn extract() -> Result<Table> {
                 Some("ts" | "tsx") if folder == "src" => script(path, &mut messages)?,
                 Some("c" | "cpp") if folder == "backend" && file.file_name() != "main.c" => {
                     service(&read(path)?, &mut messages)
+                }
+                Some("rs") if folder == "crates/orbit-archive/src/backend" => {
+                    marked(&read(path)?, &mut messages)?
                 }
                 _ => {}
             }
