@@ -34,6 +34,7 @@ type Props = Omit<
   preferFirstSource?: boolean;
   placeholder?: string | null;
   onArtworkLoad?: (image: HTMLImageElement) => boolean | void;
+  onArtworkUnavailable?: () => void;
 };
 type Source = ArtworkInput & { src: string };
 
@@ -110,7 +111,7 @@ function prepareSources(sources: Source[], bundleFallbacks: boolean) {
 
 function ArtworkImage({
   sources, placeholder, bundleFallbacks, keepFirst, priority = false, retainOffscreen = false,
-  onArtworkLoad, onLoad, onError, ...props
+  onArtworkLoad, onArtworkUnavailable, onLoad, onError, ...props
 }: Omit<Props, "src" | "fallbackSrc" | "game" | "kind" | "sources" | "preferCatalogueCover"> & {
   sources: Source[];
   placeholder: string | null;
@@ -138,6 +139,10 @@ function ArtworkImage({
     ? (load || visible === undefined ? activeLease?.imageUrl() ?? cachedArtwork(request, scope) : undefined)
     : (load ? candidate?.src ?? placeholder ?? undefined : undefined);
   const advance = (step = 1) => setAttempt(current => current === attempt ? current + step : current);
+
+  useEffect(() => {
+    if (!candidate) onArtworkUnavailable?.();
+  }, [candidate, onArtworkUnavailable]);
 
   useEffect(() => {
     if (retainOffscreen && priority) setVisible(true);

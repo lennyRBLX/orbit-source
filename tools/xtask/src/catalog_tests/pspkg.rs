@@ -26,6 +26,10 @@ pub const CASES: &[Case] = &[
         verified_session,
     ),
     (
+        "pspkg_verified_download_routes_stay_bound_to_the_selected_listing",
+        verified_download_routes,
+    ),
+    (
         "pspkg_public_routes_report_challenge_missing_and_unsafe_redirects",
         public_route_status,
     ),
@@ -312,6 +316,74 @@ fn verified_session(suite: &Suite) -> Result<()> {
     assert_eq!(requests[1].path, endpoint);
     assert_eq!(requests[1].method, "POST");
     assert_eq!(requests[1].cookie.as_deref(), Some("verification=fixture"));
+    Ok(())
+}
+
+fn verified_download_routes(suite: &Suite) -> Result<()> {
+    let server = Fixture::new()?;
+    let directory = tempfile::tempdir()?;
+    let service = suite.driver(directory.path())?;
+    let provider = "https://vikingfile.com/f/game123456";
+    for (slug, game, edition, link) in [
+        ("grand-theft-auto-vi", "14552", "29356", "86105"),
+        ("cyberpunk-2077-ultimate-edition", "13811", "5", "42"),
+    ] {
+        let page = server.url(&format!("/ps5/download-{slug}-{game}.html"));
+        let route = format!("/ps5/download.php?edition_id={edition}&link_id={link}&game_id={game}");
+        let endpoint = format!("{route}&browser_type=other");
+        let resolve = |href: &str| {
+            call!(
+                service,
+                "pspkg-verified",
+                page = &page,
+                url = server.url(href),
+                edition = edition
+            )
+        };
+        let before = server.requests().len();
+        assert_eq!(resolve(&format!("{route}&game_id=1")), Value::Null);
+        assert_eq!(server.requests().len(), before);
+
+        let form = r#"<script>let CSRF_TOKEN = "fixture"; const TOTAL = 0;</script>"#;
+        server.download(&endpoint, Reply::html(form));
+        server.post(
+            &endpoint,
+            Reply::json(json!({"success":true,"url":provider})),
+        );
+        assert_eq!(resolve(&route), json!({"status":"","target":provider}));
+        assert_eq!(
+            &server.paths()[before..],
+            [endpoint.as_str(), endpoint.as_str()]
+        );
+
+        // A renewed challenge or an unrelated redirect must not trigger a POST.
+        server.download(
+            &endpoint,
+            Reply::new(302, []).header("Location", "/ps5/download-other-1.html"),
+        );
+        assert_eq!(resolve(&route), Value::Null);
+        server.download(
+            &endpoint,
+            Reply::html(form).header("cf-mitigated", "challenge"),
+        );
+        assert_eq!(resolve(&route), Value::Null);
+        assert_eq!(
+            &server.paths()[before + 2..],
+            [endpoint.as_str(), endpoint.as_str()]
+        );
+        assert!(
+            server.requests()[before + 2..]
+                .iter()
+                .all(|r| r.method == "GET")
+        );
+
+        server.download(&endpoint, Reply::html(form));
+        server.post(
+            &endpoint,
+            Reply::json(json!({"success":true,"url":provider})).header("cf-mitigated", "challenge"),
+        );
+        assert_eq!(resolve(&route), Value::Null);
+    }
     Ok(())
 }
 

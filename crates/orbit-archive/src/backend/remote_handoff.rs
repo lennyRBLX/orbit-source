@@ -420,7 +420,7 @@ unsafe fn verified(handoff: &Handoff<'_>) -> Option<&'static CStr> {
     let reply =
         unsafe { OwnedResponse::fetch(&address, options(&address, Some(form.text()), false)) };
     drop(form);
-    if !reply.ok || !reply.json() || reply.truncated() {
+    if !reply.ok || !reply.json() || reply.truncated() || reply.challenge() {
         return None;
     }
     let body = reply.body()?;

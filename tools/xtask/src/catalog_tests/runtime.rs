@@ -227,6 +227,10 @@ fn startup(suite: &Suite) -> Result<()> {
     assert_eq!(details["playStationStoreCountries"], json!(["GB", "US"]));
     assert_eq!(details["keyArt"], "/api/v1/art/package-fixture/key-art");
     assert_eq!(
+        details["thumbnailUrl"],
+        "/api/v1/art/package-fixture/detail-thumbnail"
+    );
+    assert_eq!(
         details["backgroundUrl"],
         "/api/v1/art/package-fixture/background"
     );

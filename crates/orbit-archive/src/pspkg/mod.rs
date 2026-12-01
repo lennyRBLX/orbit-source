@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 const ORIGIN: &str = "https://pspkg.com";
 const PAGE_LIMIT: usize = 2048;
+const LINK_ROUTE: &str = "download.php?";
 pub const LINK_LIMIT: usize = 64;
 static TEST_ORIGIN: AtomicBool = AtomicBool::new(false);
 
@@ -162,6 +163,14 @@ pub fn link_ids<'a>(
     platform: &str,
     game_id: &str,
 ) -> Option<LinkIds<'a>> {
+    if url.len() >= PAGE_LIMIT
+        || !url
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'\\')
+        || page_identity(page)? != (Page { platform, game_id })
+    {
+        return None;
+    }
     let (host, path) = prefix(url)?;
     if prefix(page)?.0 != host {
         return None;
@@ -170,10 +179,14 @@ pub fn link_ids<'a>(
     if section != platform {
         return None;
     }
+    route_ids(route, game_id)
+}
+
+fn route_ids<'a>(route: &'a str, game_id: &str) -> Option<LinkIds<'a>> {
     let mut game = None;
     let mut edition = None;
     let mut link = None;
-    for field in fields(route.strip_prefix("download.php?")?) {
+    for field in fields(route.strip_prefix(LINK_ROUTE)?) {
         let (key, id) = field?;
         let target = match key {
             "game_id" => &mut game,
@@ -478,57 +491,58 @@ impl Capture<'_> {
         Some(())
     }
 
-    fn digits(&mut self) -> Option<String> {
-        let mut id = String::with_capacity(12);
-        while let Some(byte) = self.peek().filter(u8::is_ascii_digit) {
-            if id.len() == 12 {
-                return None;
-            }
-            id.push(char::from(byte));
-            self.advance();
-        }
-        (!id.is_empty()).then_some(id)
-    }
-
-    fn separator(&mut self) -> Option<()> {
-        self.literal(b"&amp;").or_else(|| self.literal(b"&"))
-    }
-
     fn link(mut self, platform: &str, game: &str) -> Option<CapturedLink> {
-        self.literal(b"download.php?game_id=")?;
-        if self.digits()? != game {
-            return None;
-        }
-        self.separator()?;
-        self.literal(b"edition_id=")?;
-        let edition = self.digits()?;
-        self.separator()?;
-        self.literal(b"link_id=")?;
-        let id = self.digits()?;
-        let mut tail = String::new();
+        let mut route = String::from(LINK_ROUTE);
         while let Some(byte) = self
             .peek()
-            .filter(|byte| (33..127).contains(byte) && !b"\"'<>`\\#".contains(byte))
+            .filter(|byte| byte.is_ascii_graphic() && !b"\"'<>`\\".contains(byte))
         {
-            if tail.len() == 1799 {
+            if ORIGIN.len() + platform.len() + 2 + route.len() + 1 >= PAGE_LIMIT {
                 return None;
             }
-            tail.push(char::from(byte));
+            route.push(char::from(byte));
             if byte != b'&' || self.literal(b"&amp;").is_none() {
                 self.advance();
             }
         }
-        if tail.len() == 1799 {
+        if self.peek() == Some(b'\\') && self.literal(br#"\""#).is_none() {
             return None;
         }
+        let ids = route_ids(&route, game)?;
         Some(CapturedLink {
-            url: format!(
-                "{ORIGIN}/{platform}/download.php?game_id={game}&edition_id={edition}&link_id={id}{tail}"
-            ),
-            edition,
-            id,
+            url: format!("{ORIGIN}/{platform}/{route}"),
+            edition: ids.edition.to_owned(),
+            id: ids.link.to_owned(),
         })
     }
+}
+
+fn capture_boundary(bytes: &[u8], index: usize, stride: usize, platform: &str) -> bool {
+    let delimiter_before = |start: usize| {
+        start.checked_sub(stride).is_none_or(|before| {
+            let byte = bytes[before];
+            byte == 0 || byte.is_ascii_whitespace() || b"\"'<>`".contains(&byte)
+        })
+    };
+    if delimiter_before(index) {
+        return true;
+    }
+    let prefixes: [&[u8]; 2] = if platform == "ps5" {
+        [b"/ps5/", b"https://pspkg.com/ps5/"]
+    } else {
+        [b"/ps4/", b"https://pspkg.com/ps4/"]
+    };
+    prefixes.into_iter().any(|prefix| {
+        index
+            .checked_sub(prefix.len() * stride)
+            .is_some_and(|start| {
+                let mut capture = Capture {
+                    bytes: &bytes[start..index],
+                    stride,
+                };
+                delimiter_before(start) && capture.literal(prefix).is_some()
+            })
+    })
 }
 
 pub fn captured_links<'a>(
@@ -541,11 +555,15 @@ pub fn captured_links<'a>(
             if byte != b'd' || !matches!(platform, "ps4" | "ps5") || !valid_id(game) {
                 return None;
             }
-            Capture {
+            let mut capture = Capture {
                 bytes: &bytes[index..],
                 stride,
+            };
+            capture.literal(LINK_ROUTE.as_bytes())?;
+            if !capture_boundary(bytes, index, stride, platform) {
+                return None;
             }
-            .link(platform, game)
+            capture.link(platform, game)
         })
     })
 }

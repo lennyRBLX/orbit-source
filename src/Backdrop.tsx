@@ -1,7 +1,7 @@
 import { memo, useEffect, useState, type CSSProperties } from "react";
 import { Artwork } from "./Artwork";
 import { hasPlayStationKeyArt, PlayStationKeyArt } from "./PlayStationKeyArt";
-import { gameArtwork, type ArtworkInput } from "./artworkRoute";
+import { gameArtwork, isGameArtwork, type ArtworkInput } from "./artworkRoute";
 import { catalogueAnchor } from "./catalog/qualify";
 import type { Game } from "./types";
 
@@ -40,7 +40,15 @@ export const Backdrop = memo(function Backdrop({
   const archiveThumbnail = anchor && gameArtwork(anchor.baseGameId || anchor.gameId, "thumbnail");
   const banners: ArtworkInput[] = game && showBanners
     ? [
-      ...[game.keyArt, game.backgroundUrl, game.thumbnailUrl, game.thumbnail, archiveThumbnail]
+      ...[
+        game.keyArt,
+        // The catalogue's detail thumbnail is another rendition of the key art.
+        isGameArtwork(game.thumbnailUrl, "detail-thumbnail") ? game.thumbnailUrl : undefined,
+        game.backgroundUrl,
+        game.thumbnailUrl,
+        game.thumbnail,
+        archiveThumbnail,
+      ]
         .map(src => ({ src, kind: "thumbnail" as const })),
       { src: game.artworkLayout === "wide" ? game.hero : undefined, kind: "hero" as const },
       { src: game.heroFallback, kind: "hero" as const },

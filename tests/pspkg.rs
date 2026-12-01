@@ -209,6 +209,49 @@ fn listing_capture_scopes_and_deduplicates_ascii_and_utf16_links() {
 }
 
 #[test]
+fn verified_routes_accept_query_order_and_keep_listing_identity() {
+    for (page, game, edition, link) in [
+        ("grand-theft-auto-vi-14552", "14552", "29356", "86105"),
+        ("cyberpunk-2077-ultimate-edition-13811", "13811", "5", "42"),
+    ] {
+        let page = format!("https://pspkg.com/ps5/download-{page}.html");
+        let route = format!("/ps5/download.php?edition_id={edition}&link_id={link}&game_id={game}");
+        let url = format!("https://pspkg.com{route}");
+        assert_eq!(
+            link_ids(&url, &page, "ps5", game),
+            Some(LinkIds { edition, link })
+        );
+        let href = route.replace('&', "&amp;");
+        let other_link = |id| href.replace(&format!("link_id={link}"), id);
+        let sample = format!(
+            r#"<a href="{href}">Verified</a>
+                <a href="https://example.org{}">Other origin</a>
+                <a href="{}&amp;link_id=99">Duplicate ID</a>
+                <a href="{}#fragment">Fragment</a>
+                <a href="{}">Other platform</a>
+                <a href="{}">Other game</a>"#,
+            other_link("link_id=91"),
+            other_link("link_id=92"),
+            other_link("link_id=93"),
+            other_link("link_id=94").replace("/ps5/", "/ps4/"),
+            other_link("link_id=95").replace(&format!("game_id={game}"), "game_id=1"),
+        );
+        let wide: Vec<_> = sample.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bytes in [sample.as_bytes(), &wide] {
+            let listing = collect_links(bytes, "ps5", game);
+            let [choice] = listing.as_slice() else {
+                panic!("expected one verified route, got {listing:?}");
+            };
+            assert_eq!(
+                (&*choice.edition, &*choice.id, &*choice.url),
+                (edition, link, url.as_str())
+            );
+        }
+        assert!(link_ids(&url, &page.replace(game, "1"), "ps5", game).is_none());
+    }
+}
+
+#[test]
 fn classifies_bundles_and_addons_with_file_label_precedence() {
     use orbit_archive::pspkg::{ContentKind::*, content_kind};
 

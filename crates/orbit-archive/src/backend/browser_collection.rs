@@ -499,6 +499,17 @@ fn enrich(
 
     set(&mut link.reason, reason.to_bytes());
     let url = text(&resolved);
+    if url.is_empty()
+        && reason == c"verify-required"
+        && link.intermediate
+        && link.edition_id[0] != 0
+        && link.link_id[0] != 0
+        && text(&link.title_id).count_bytes() == 9
+    {
+        // Keep the scoped browser handoff selectable even when the resolver
+        // did not return a provider URL.
+        identify_option(release, link, index);
+    }
     if !url.is_empty() && (reason.is_empty() || reason == c"verify-required") {
         update_metadata(link, &metadata);
         let provider = browser_provider(url.to_bytes());

@@ -19,7 +19,7 @@ export function fullGamePreview(src: string) {
   return isGameArtwork(src) ? src.replace(/\/preview-(\d+)$/, "/preview-full-$1") : src;
 }
 
-export function isGameArtwork(src?: string | null, kind?: ArtKind) {
+export function isGameArtwork(src?: string | null, kind?: ArtKind | "detail-thumbnail") {
   const actual = gameArtworkKind(src);
   return !!actual && (!kind || actual === kind);
 }

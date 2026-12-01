@@ -19,6 +19,7 @@ use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 
 const THUMBNAIL: &str = "/api/v1/art/game-00/thumbnail";
 const KEY_ART: &str = "/api/v1/art/game-00/key-art";
+const DETAIL_THUMBNAIL: &str = "/api/v1/art/game-00/detail-thumbnail";
 const BACKGROUND: &str = "/api/v1/art/game-00/background";
 const PREVIEWS: [&str; 2] = [
     "/api/v1/art/game-00/preview-0",
@@ -141,6 +142,7 @@ struct Traffic {
     delayed_details_finished: bool,
     delayed_page_finished: bool,
     failed_page: bool,
+    failed_artwork: Vec<&'static str>,
 }
 
 struct Fixture {
@@ -293,6 +295,7 @@ impl Fixture {
                             "releaseDate": "2025-01-01",
                             "backgroundUrl": BACKGROUND,
                             "keyArt": KEY_ART,
+                            "thumbnailUrl": DETAIL_THUMBNAIL,
                             "previewUrls": PREVIEWS,
                             "themeColor": "#672D9B",
                             "developerName": "Fixture Studio",
@@ -372,16 +375,26 @@ impl Fixture {
                 code = 404;
                 json!({"error": "No thumbnail"})
             }
+            path if traces.lock().unwrap().failed_artwork.contains(&path) => {
+                traces.lock().unwrap().artwork.push(path.to_owned());
+                code = 502;
+                json!({"error": "Artwork could not be loaded"})
+            }
             path if path.starts_with("/api/v1/art/")
                 || (path == "/api/v1/artwork"
                     && matches!(query("src").as_deref(), Some(FALLBACK | SQUARE_FALLBACK))) =>
             {
                 use base64::{Engine, engine::general_purpose::STANDARD};
-                let png = STANDARD.decode(if matches!(path, THUMBNAIL | KEY_ART | BACKGROUND | LOGO | "/api/v1/artwork")
-                    || PREVIEWS.contains(&path) || FULL_PREVIEWS.contains(&path) {
-                    "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGOQDG2BIAY4CwA2SgWtUoAJMwAAAABJRU5ErkJggg=="
-                } else {
-                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC"
+                let png = STANDARD.decode(match path {
+                    DETAIL_THUMBNAIL =>
+                        "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEElEQVR4nGOQDJgGRwzIHABjygf5PnQ7RQAAAABJRU5ErkJggg==",
+                    BACKGROUND =>
+                        "iVBORw0KGgoAAAANSUhEUgAAAAUAAAACCAIAAAAfCIEKAAAAEElEQVR4nGOQDJiGjBjQ+ACangn3KhbE9QAAAABJRU5ErkJggg==",
+                    path if matches!(path, THUMBNAIL | KEY_ART | LOGO | "/api/v1/artwork")
+                        || PREVIEWS.contains(&path) || FULL_PREVIEWS.contains(&path) =>
+                        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGOQDG2BIAY4CwA2SgWtUoAJMwAAAABJRU5ErkJggg==",
+                    _ =>
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC",
                 })?;
                 traces.lock().unwrap().artwork.push(path.to_owned());
                 let _ = request.respond(
@@ -707,7 +720,7 @@ fn dual_platform_games_share_a_card_and_filter_download_sources() -> Result<()> 
             const terms = [...document.querySelectorAll('.game-detail-facts dt')];
             const platforms = terms.find(term => term.textContent === 'Platforms');
             return platforms?.parentElement.previousElementSibling?.querySelector('dt')?.textContent === 'Maturity rating' &&
-              platforms.nextElementSibling?.textContent === 'PS5 · PS4'
+              platforms.nextElementSibling?.textContent === 'PS5, PS4'
         })()"#)? == true)
     })?;
     browser.click(".hub-primary")?;
@@ -719,6 +732,14 @@ fn dual_platform_games_share_a_card_and_filter_download_sources() -> Result<()> 
     browser.click("[data-setting='source']")?;
     assert_eq!(browser.evaluate("document.querySelectorAll('.release-option').length")?, 1);
     assert!(browser.text(".release-option strong", "Fixture ordinary · PKG")?);
+    assert_eq!(
+        browser.evaluate("document.querySelector('.game-sheet-source .pspkg-listing')?.options.length")?,
+        2
+    );
+    assert_eq!(
+        browser.evaluate("document.querySelectorAll('.game-sheet-source .pspkg-fetch').length")?,
+        0
+    );
     browser.click(".sheet-back")?;
     browser.click("[data-setting='platform']")?;
     browser.click(".game-sheet-platform .sheet-choice:last-child")?;
@@ -726,7 +747,15 @@ fn dual_platform_games_share_a_card_and_filter_download_sources() -> Result<()> 
     browser.click("[data-setting='source']")?;
     assert_eq!(browser.evaluate("document.querySelectorAll('.release-option').length")?, 1);
     assert!(browser.text(".release-option strong", "Fixture PS4 · PKG")?);
-    browser.click(".game-sheet-source .pspkg-fetch")?;
+    assert_eq!(
+        browser.evaluate("document.querySelectorAll('.game-sheet-source .pspkg-fetch').length")?,
+        0
+    );
+    browser.click(".release-option")?;
+    assert!(browser.text("[data-setting='source'] strong", "Fixture PS4 · PKG")?);
+    browser.click(".sheet-back")?;
+    assert!(browser.text(".hub-actions .pspkg-fetch", "Fetch PSPKG")?);
+    browser.click(".hub-actions .pspkg-fetch")?;
     wait("PS4 PSPKG listing from the PS4 game ID", || {
         Ok(fixture.inspect(|traffic| {
             traffic.pspkg == [json!({
@@ -1147,7 +1176,10 @@ fn browse_and_details_request_only_visible_data() -> Result<()> {
             traffic.artwork.iter().any(|path| path == KEY_ART)
         }))
     })?;
-    assert!(fixture.inspect(|traffic| traffic.details == [0]));
+    assert!(fixture.inspect(|traffic| {
+        traffic.details == [0]
+            && !traffic.artwork.iter().any(|path| matches!(path.as_str(), DETAIL_THUMBNAIL | BACKGROUND))
+    }));
     wait("Details text logo", || {
         browser.artwork("#product-title img:not([hidden])", 3)
     })?;
@@ -1525,6 +1557,48 @@ fn catalogue_covers_stay_loaded_outside_the_viewport() -> Result<()> {
             "(() => {{ const image = document.querySelector({}); return image === window.catalogueCover && image.src === {} && image.naturalWidth === 1 && image.closest('button') === document.activeElement; }})()",
             json!(cover), base
         ))?, true, "{grid} replaced the loaded artwork or lost focus on return");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Firefox; run with --ignored"]
+fn details_try_both_key_art_routes_before_background() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    let directory = output.path();
+    build_frontend(directory)?;
+    let fixture = Fixture::start(directory.to_path_buf())?;
+    fixture.set_startup(4);
+    let mut browser = Browser::start(directory)?;
+    for (failed_artwork, expected, width) in [
+        (vec![KEY_ART], vec![KEY_ART, DETAIL_THUMBNAIL], 4),
+        (
+            vec![KEY_ART, DETAIL_THUMBNAIL],
+            vec![KEY_ART, DETAIL_THUMBNAIL, BACKGROUND],
+            5,
+        ),
+    ] {
+        {
+            let mut traffic = fixture.traffic.lock().unwrap();
+            traffic.artwork.clear();
+            traffic.failed_artwork = failed_artwork;
+        }
+        browser.command(
+            "browsingContext.navigate",
+            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+        )?;
+        wait("Discover game", || browser.text(".hero h1", "Fixture Game 00"))?;
+        browser.click(".hero .primary")?;
+        wait("Details backdrop artwork", || {
+            browser.artwork(".screen-details .backdrop-layer.wide.active img", width)
+        })?;
+        fixture.inspect(|traffic| {
+            let detail: Vec<_> = traffic.artwork.iter()
+                .map(String::as_str)
+                .filter(|path| matches!(*path, KEY_ART | DETAIL_THUMBNAIL | BACKGROUND))
+                .collect();
+            assert_eq!(detail, expected);
+        });
     }
     Ok(())
 }

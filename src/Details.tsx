@@ -1823,10 +1823,7 @@ export function Details({
                 </p>
                 {showPlatformChoice && showPspkg && (
                   <>
-                    <div className="hub-action-group">
-                      {listingSelect}
-                      {fetchButton}
-                    </div>
+                    {listingSelect && <div className="hub-action-group">{listingSelect}</div>}
                     {fetchStatus && <p role="status">{fetchStatus}</p>}
                   </>
                 )}

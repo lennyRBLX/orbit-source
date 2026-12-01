@@ -1,7 +1,7 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Artwork } from "./Artwork";
-import { fullGamePreview } from "./artworkRoute";
+import { fullGamePreview, isGameArtwork } from "./artworkRoute";
 import { Icon, Modal } from "./components";
 import { MetacriticLogo, MetacriticScore } from "./GameInsights";
 import { hasPlayStationKeyArt, PlayStationKeyArt } from "./PlayStationKeyArt";
@@ -139,9 +139,22 @@ export function GameDetailThumbnail({
   game: Game;
   fallback?: ReactNode;
 }) {
-  const keyArt = game.keyArt || game.thumbnailUrl;
+  return <DetailThumbnail
+    key={JSON.stringify([game.id, game.addonId, game.thumbnailUrl, game.keyArt])}
+    game={game}
+    fallback={fallback}
+  />;
+}
+
+function DetailThumbnail({ game, fallback }: {
+  game: Game;
+  fallback: ReactNode;
+}) {
+  const [unavailable, setUnavailable] = useState(false);
+  const sizedThumbnail = isGameArtwork(game.thumbnailUrl, "detail-thumbnail");
+  const keyArt = sizedThumbnail ? game.thumbnailUrl : game.keyArt || game.thumbnailUrl;
   const bundledKeyArt = hasPlayStationKeyArt(game);
-  if (!bundledKeyArt && !keyArt) return fallback;
+  if (!bundledKeyArt && (!keyArt || unavailable)) return fallback;
   const theme =
     game.themeColor && /^#[0-9a-f]{6}$/i.test(game.themeColor) ? game.themeColor : undefined;
   return (
@@ -155,10 +168,13 @@ export function GameDetailThumbnail({
         <Artwork
           kind="thumbnail"
           src={keyArt}
+          fallbackSrc={sizedThumbnail ? game.keyArt : game.thumbnailUrl}
+          preferFirstSource
           alt=""
           priority
           decoding="async"
           placeholder={null}
+          onArtworkUnavailable={() => setUnavailable(true)}
         />
       )}
     </div>

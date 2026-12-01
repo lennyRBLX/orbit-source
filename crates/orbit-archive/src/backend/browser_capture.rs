@@ -550,7 +550,7 @@ pub(super) fn scan_pspkg(
                 probe_target_scan_slice(
                     target,
                     &mut reader,
-                    c"download.php?game_id=".as_ptr(),
+                    c"download.php?".as_ptr(),
                     SCAN_SLICE,
                 )
             };
