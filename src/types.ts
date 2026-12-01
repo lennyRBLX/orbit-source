@@ -427,6 +427,7 @@ export interface System {
   // 1: GET/POST /api/v1/bundles (Get everything). Unset on older services.
   bundleProtocol?: number;
   localSessionAvailable: boolean;
+  localNetworkAccess?: boolean;
   pairNotificationAvailable: boolean;
   httpPort: number;
   launcherStatus: "checking" | "ready" | "error" | "not-included";
@@ -497,6 +498,7 @@ export interface PspkgChoice {
   hasArchivePassword?: boolean;
   providerHost?: string;
   torboxAvailable?: boolean;
+  torboxHost?: string;
   torboxCached?: boolean;
   torboxSizeBytes?: number;
 }

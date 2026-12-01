@@ -512,6 +512,7 @@ pub(super) unsafe extern "C" fn release_json(release: *const Release) -> *mut Js
             (c"remoteLabel", text(&release.remote_label)),
             (c"sourceChoice", text(&release.remote_choice)),
             (c"providerPage", text(&release.remote_provider_page)),
+            (c"pspkgMirrors", text(&release.pspkg_mirrors)),
             (c"edition", text(&release.remote_edition)),
             (c"version", text(&release.remote_version)),
             (c"region", text(&release.remote_region)),

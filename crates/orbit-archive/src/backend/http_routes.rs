@@ -124,9 +124,10 @@ fn system(response: &Response) -> c_int {
     }
     let ready = unsafe {
         let paired = json::cJSON_GetObjectItemCaseSensitive(body, c"paired".as_ptr());
+        let lan = json::cJSON_GetObjectItemCaseSensitive(body, c"localNetworkAccess".as_ptr());
         let started = json::cJSON_GetObjectItemCaseSensitive(body, c"startupComplete".as_ptr());
         let startup = json::text(body, c"catalogueStartup").to_bytes();
-        json::cJSON_IsTrue(paired) != 0
+        (json::cJSON_IsTrue(paired) != 0 || json::cJSON_IsTrue(lan) != 0)
             && json::cJSON_IsTrue(started) != 0
             && !matches!(startup, b"loading" | b"failed")
             && !orbit_is_stopping()
@@ -545,6 +546,7 @@ fn api(response: &Response, path: &CStr, get: bool, mut request: Request) -> c_i
             return response.error(400, c"Expected a JSON object.");
         }
         match path.to_bytes() {
+            b"/api/v1/session" => return http_pairing::enroll_lan_receiver(response),
             b"/api/v1/pair/show" => return http_pairing::show(response),
             b"/api/v1/pair" => return http_pairing::submit(response, &request),
             _ => {}

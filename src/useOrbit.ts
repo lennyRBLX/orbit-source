@@ -143,6 +143,8 @@ export function useOrbit(quietView: boolean) {
           localSessionLoaded.current = true;
           sys.paired = true;
         }
+        // The console grants normal API access to direct LAN clients.
+        if (sys.localNetworkAccess) sys.paired = true;
         // Older services return activity separately. Their queue, drives or
         // provider status can be slow even when the storefront can open.
         loadedVersion.current ||= sys.version;

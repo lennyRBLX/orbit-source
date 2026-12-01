@@ -18,7 +18,7 @@ use crate::backend::{
         orbit_queue_job_paths, orbit_queue_job_remaining, orbit_queue_job_removable,
     },
     release::{Release, text},
-    remote_routes::{Delivery, LiveCatalog, remote_mirror_locked},
+    remote_routes::{Delivery, LiveCatalog, remote_mirror_locked, remote_torbox_route_locked},
     remote_saved::job_needs_browser,
     remote_url::{browser_provider, external_page},
     storage::{Drive, storage_rebind_locked},
@@ -371,10 +371,15 @@ impl<'a> Creation<'a> {
     }
 
     fn prepare_torbox(&self, catalog: &LiveCatalog, job: *mut c_void, reply: &Reply) -> bool {
-        let Some(route) = self
-            .recovery
-            .or_else(|| Delivery::Torbox.select(catalog, self.release))
-        else {
+        let mut pspkg = Release::empty();
+        let route = if let Some(recovery) = self.recovery {
+            Some(recovery)
+        } else if self.release.remote_choice[0] != 0 {
+            unsafe { remote_torbox_route_locked(self.release, &mut pspkg) }.then_some(&pspkg)
+        } else {
+            Delivery::Torbox.select(catalog, self.release)
+        };
+        let Some(route) = route else {
             return false;
         };
         if unsafe { debrid_prepare_locked(route, job, reply.error, reply.capacity) } != 200 {
@@ -671,7 +676,7 @@ unsafe extern "C" fn job_create_captured_locked(
 
 fn pspkg_torbox_route(release: &Release) -> bool {
     if text(&release.source) != c"remote"
-        || !release.pending()
+        || !release.remote_page
         || !matches!(
             text(&release.remote_catalog_id).to_bytes(),
             b"pspkg-ps5" | b"pspkg-ps4"
@@ -682,7 +687,7 @@ fn pspkg_torbox_route(release: &Release) -> bool {
     }
     let page = text(&release.remote_provider_page).to_bytes();
     if page.is_empty() {
-        return false;
+        return release.remote_choice[0] != 0 && release.url[0] != 0 && release.size > 0;
     }
     match browser_provider(page).to_bytes() {
         b"pspkg" => false,
@@ -703,9 +708,10 @@ unsafe extern "C" fn job_create_pspkg_torbox_locked(
     let Some(release) = (unsafe { release.as_ref() }) else {
         return reply.conflict(PSPKG_UNSUPPORTED);
     };
+    let mut selected = Release::empty();
     if pin.is_null()
         || !pspkg_torbox_route(release)
-        || !unsafe { debrid_link_covered_locked(release) }
+        || !unsafe { remote_torbox_route_locked(release, &mut selected) }
     {
         return reply.conflict(PSPKG_UNSUPPORTED);
     }
@@ -714,7 +720,7 @@ unsafe extern "C" fn job_create_pspkg_torbox_locked(
     let Some(scratch) = Draft::new() else {
         return reply.fail(503, c"Queue state cannot be saved. Check console storage.");
     };
-    if unsafe { debrid_prepare_locked(release, scratch.job(), error, capacity) } != 200 {
+    if unsafe { debrid_prepare_locked(&selected, scratch.job(), error, capacity) } != 200 {
         return 409;
     }
     drop(scratch);

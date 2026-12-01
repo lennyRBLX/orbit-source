@@ -34,14 +34,16 @@ export const Backdrop = memo(function Backdrop({
   }, [active, settle, detailGame?.id]);
   const game = detailGame ?? (active && settle ? games.find((g) => g.id === shown) : undefined)
     ?? (active ? games.find((g) => g.id === active) : undefined);
-  const keyArt = !!detailGame && hasPlayStationKeyArt(detailGame);
-  const showBanners = !keyArt && (preview || !!detailGame);
+  const showBanners = preview || !!detailGame;
+  const bundledKeyArt = !!game && showBanners && hasPlayStationKeyArt(game);
   const anchor = game && showBanners ? catalogueAnchor(game) : undefined;
-  const archiveThumbnail = anchor && gameArtwork(anchor.baseGameId || anchor.gameId, "thumbnail");
+  const archiveId = anchor?.baseGameId || anchor?.gameId;
+  const archiveThumbnail = archiveId && gameArtwork(archiveId, "thumbnail");
+  const keyArt = game?.keyArt || (archiveId && !game?.addonId ? gameArtwork(archiveId, "key-art") : undefined);
   const banners: ArtworkInput[] = game && showBanners
     ? [
       ...[
-        game.keyArt,
+        keyArt,
         // The catalogue's detail thumbnail is another rendition of the key art.
         isGameArtwork(game.thumbnailUrl, "detail-thumbnail") ? game.thumbnailUrl : undefined,
         game.backgroundUrl,
@@ -60,10 +62,13 @@ export const Backdrop = memo(function Backdrop({
     <div className={`backdrop${style ? " game-themed" : ""}`} style={style} aria-hidden="true">
       {game && (
         <GameBackdrop
-          key={JSON.stringify([game.id, game.cover, game.coverFallback, banners, keyArt])}
+          key={JSON.stringify(bundledKeyArt
+            ? [game.id, discoverHero]
+            : [game.id, discoverHero, game.cover, game.coverFallback, banners])}
           game={game}
           banners={banners}
-          keyArt={keyArt}
+          bundledKeyArt={bundledKeyArt}
+          preferKeyArt={!!keyArt && banners[0]?.src === keyArt}
           discoverHero={discoverHero}
         />
       )}
@@ -83,16 +88,24 @@ function themeFadeStyle(theme: string): CSSProperties {
 function GameBackdrop({
   game,
   banners,
-  keyArt,
+  bundledKeyArt,
+  preferKeyArt,
   discoverHero,
 }: {
   game: Game;
   banners: ArtworkInput[];
-  keyArt: boolean;
+  bundledKeyArt: boolean;
+  preferKeyArt: boolean;
   discoverHero: boolean;
 }) {
   const [wide, setWide] = useState(false);
   const [blurSource, setBlurSource] = useState<string>();
+  const [bundledKeyArtFailed, setBundledKeyArtFailed] = useState(false);
+  const showBundledKeyArt = bundledKeyArt && !bundledKeyArtFailed;
+  function showWide(image: HTMLImageElement) {
+    if (discoverHero) setBlurSource(image.currentSrc || image.src);
+    setWide(true);
+  }
   return (
     <>
       <div className={`backdrop-layer ambient${wide ? "" : " active"}`}>
@@ -107,14 +120,17 @@ function GameBackdrop({
           referrerPolicy="no-referrer"
         />
       </div>
-      {(keyArt || banners.length > 0) && (
+      {(showBundledKeyArt || banners.length > 0) && (
         <div className={`backdrop-layer wide${wide ? " active" : ""}`}>
-          {keyArt ? (
-            <PlayStationKeyArt alt="" onLoad={() => setWide(true)} />
+          {showBundledKeyArt ? (
+            <PlayStationKeyArt alt="" onLoad={showWide} onError={() => {
+              setWide(false);
+              setBundledKeyArtFailed(true);
+            }} />
           ) : (
             <Artwork
               sources={banners}
-              preferFirstSource={!!game.keyArt && banners[0]?.src === game.keyArt}
+              preferFirstSource={preferKeyArt}
               placeholder={null}
               priority
               alt=""
@@ -123,8 +139,7 @@ function GameBackdrop({
               onArtworkLoad={(image) => {
                 if (!image.naturalHeight || image.naturalWidth < image.naturalHeight * 1.4)
                   return false;
-                if (discoverHero) setBlurSource(image.currentSrc || image.src);
-                setWide(true);
+                showWide(image);
               }}
               onError={() => setWide(false)}
             />

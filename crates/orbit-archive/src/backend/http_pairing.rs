@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn OPENSSL_cleanse(data: *mut c_void, size: usize);
     fn state_save_locked() -> c_int;
     fn orbit_backend_test_mode() -> bool;
+    pub(super) fn orbit_http_lan_peer(connection: *mut c_void) -> bool;
 }
 
 struct Secret(Token);
@@ -71,6 +72,16 @@ impl Pairing {
 
     fn updated(&self, index: usize, time: libc::time_t) {
         unsafe { self.used_at(index).write(time) };
+    }
+
+    fn ensure_console_token(&self) {
+        if self.count() == 0 {
+            let generated = Secret::generate();
+            unsafe {
+                self.token(0).write(generated.0);
+                self.count.write(1);
+            }
+        }
     }
 
     fn token_slot(&self) -> usize {
@@ -121,13 +132,17 @@ unsafe extern "C" fn orbit_http_check_bearer(header: *const c_char) -> bool {
 
 #[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn orbit_http_authorized(connection: *mut c_void) -> bool {
+    unsafe { orbit_http_has_bearer(connection) || orbit_http_lan_peer(connection) }
+}
+
+pub(super) unsafe fn orbit_http_has_bearer(connection: *mut c_void) -> bool {
     unsafe { orbit_http_check_bearer(Response(connection).header(c"Authorization")) }
 }
 
 pub(super) unsafe fn session(connection: *mut c_void, local: bool) -> c_int {
     let response = Response(connection);
     if !local {
-        return response.error(403, c"Pair this device using the code shown on your PS5.");
+        return response.error(403, c"Open Orbit on the PS5 to start a console session.");
     }
     let address = lan_address()
         .and_then(|address| CString::new(address.to_string()).ok())
@@ -137,13 +152,7 @@ pub(super) unsafe fn session(connection: *mut c_void, local: bool) -> c_int {
     let status = {
         let _lock = OrbitLock::acquire();
         let state = unsafe { orbit_http_pairing_state() };
-        if state.count() == 0 {
-            let generated = Secret::generate();
-            unsafe {
-                state.token(0).write(generated.0);
-                state.count.write(1);
-            }
-        }
+        state.ensure_console_token();
         let status = unsafe { state_save_locked() };
         unsafe {
             json::add_text(object, c"token", CStr::from_ptr(state.token(0).cast()));
@@ -168,7 +177,7 @@ fn notify_code(state: &Pairing) -> c_int {
         [
             b"Orbit Store pairing code: ".as_slice(),
             code.to_bytes(),
-            b"\nOpen Pair devices in Orbit to keep the code on screen.",
+            b"\nOpen App settings > Devices in Orbit to see the code.",
         ]
         .concat(),
     )
@@ -212,7 +221,7 @@ pub(super) fn show(response: &Response) -> c_int {
             json::add_text(
                 object,
                 c"error",
-                c"Could not show a notification. Open Pair devices in Orbit on your PS5.",
+                c"Could not show the pairing code. Try again.",
             )
         };
         503
@@ -257,6 +266,12 @@ fn pair(code: &CStr) -> Result<Secret, c_int> {
     let state = unsafe { orbit_http_pairing_state() };
     let now = now();
     state.validate_code(code, now)?;
+    issue_token(&state, now)
+}
+
+fn issue_token(state: &Pairing, now: libc::time_t) -> Result<Secret, c_int> {
+    let previous_count = state.count();
+    state.ensure_console_token();
     let slot = state.token_slot();
     let count = state.count();
     let old = Secret(unsafe { state.token(slot).read() });
@@ -272,7 +287,7 @@ fn pair(code: &CStr) -> Result<Secret, c_int> {
     if unsafe { state_save_locked() } != 0 {
         unsafe {
             state.token(slot).write(old.0);
-            state.count.write(count);
+            state.count.write(previous_count);
         }
         state.updated(slot, used);
         return Err(503);
@@ -280,14 +295,38 @@ fn pair(code: &CStr) -> Result<Secret, c_int> {
     Ok(token)
 }
 
+pub(super) fn enroll_lan_receiver(response: &Response) -> c_int {
+    if !unsafe { orbit_http_lan_peer(response.0) } {
+        return response.error(
+            403,
+            c"Open Orbit directly on this console or your local network.",
+        );
+    }
+    let existing = response.header(c"Authorization");
+    if unsafe { orbit_http_check_bearer(existing) } {
+        let token = unsafe { CStr::from_ptr(existing.add(b"Bearer ".len())) };
+        return token_response(response, token);
+    }
+    let result = {
+        let _lock = OrbitLock::acquire();
+        issue_token(&unsafe { orbit_http_pairing_state() }, now())
+    };
+    match result {
+        Ok(token) => token_response(response, token.text()),
+        Err(code) => response.error(code, c"Could not save the receiver session."),
+    }
+}
+
+fn token_response(response: &Response, token: &CStr) -> c_int {
+    let object = unsafe { json::cJSON_CreateObject() };
+    unsafe { json::add_text(object, c"token", token) };
+    response.json(200, object)
+}
+
 pub(super) fn submit(response: &Response, request: &Request) -> c_int {
     let result = pair(request.text(c"code"));
     match result {
-        Ok(token) => {
-            let object = unsafe { json::cJSON_CreateObject() };
-            unsafe { json::add_text(object, c"token", token.text()) };
-            response.json(200, object)
-        }
+        Ok(token) => token_response(response, token.text()),
         Err(429) => response.error(429, c"Too many attempts. Wait one minute."),
         Err(code) => response.error(code, c"Pairing failed. Check the console code."),
     }

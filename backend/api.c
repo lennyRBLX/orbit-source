@@ -21,7 +21,9 @@
 #include "bundle.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <microhttpd.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +76,50 @@ bool orbit_http_local_peer(struct MHD_Connection *c) {
         return false;
     const struct sockaddr_in *a = (const struct sockaddr_in *)i->client_addr;
     return (ntohl(a->sin_addr.s_addr) >> 24) == 127;
+}
+
+static bool lan_ipv4(uint32_t address) {
+    uint32_t first = address >> 24;
+    uint32_t second = (address >> 16) & 0xff;
+    return first == 10 || (first == 172 && second >= 16 && second <= 31) ||
+           (first == 192 && second == 168) || (first == 169 && second == 254);
+}
+
+bool orbit_http_lan_peer(struct MHD_Connection *c) {
+    /* Match the accepted socket's interface, using the actual peer and netmask. */
+    const union MHD_ConnectionInfo *client =
+        MHD_get_connection_info(c, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
+    if (!client || !client->client_addr || client->client_addr->sa_family != AF_INET)
+        return false;
+    uint32_t peer = ntohl(((const struct sockaddr_in *)client->client_addr)->sin_addr.s_addr);
+    if (!lan_ipv4(peer)) return false;
+
+    const union MHD_ConnectionInfo *socket =
+        MHD_get_connection_info(c, MHD_CONNECTION_INFO_CONNECTION_FD);
+    struct sockaddr_in local = {0};
+    socklen_t size = sizeof local;
+    if (!socket || getsockname(socket->connect_fd, (struct sockaddr *)&local, &size) != 0 ||
+        local.sin_family != AF_INET || !lan_ipv4(ntohl(local.sin_addr.s_addr)))
+        return false;
+
+    struct ifaddrs *interfaces;
+    if (getifaddrs(&interfaces) != 0) return false;
+    bool direct = false;
+    for (const struct ifaddrs *iface = interfaces; iface; iface = iface->ifa_next) {
+        if (!(iface->ifa_flags & IFF_UP) || (iface->ifa_flags & IFF_POINTOPOINT) ||
+            !iface->ifa_addr || !iface->ifa_netmask || iface->ifa_addr->sa_family != AF_INET)
+            continue;
+        const struct sockaddr_in *address = (const struct sockaddr_in *)iface->ifa_addr;
+        const struct sockaddr_in *netmask = (const struct sockaddr_in *)iface->ifa_netmask;
+        if (address->sin_addr.s_addr != local.sin_addr.s_addr) continue;
+        uint32_t mask = ntohl(netmask->sin_addr.s_addr);
+        if (mask && (peer & mask) == (ntohl(address->sin_addr.s_addr) & mask)) {
+            direct = true;
+            break;
+        }
+    }
+    freeifaddrs(interfaces);
+    return direct;
 }
 typedef struct {
     char (*tokens)[65];

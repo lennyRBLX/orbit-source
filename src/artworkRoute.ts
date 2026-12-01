@@ -1,4 +1,5 @@
 export type ArtKind = "cover" | "hero" | "thumbnail" | "text-logo";
+type CatalogueArtKind = ArtKind | "key-art" | "detail-thumbnail";
 export type ArtworkInput = { src?: string | null; kind: ArtKind };
 export type ArtworkRequest = { path: string; policy: "image" | "cover" | "text-logo" | "preview" };
 
@@ -6,7 +7,7 @@ function validGameId(id: string) {
   return /^[a-zA-Z0-9_.-]{1,63}$/.test(id) && id !== "." && id !== "..";
 }
 
-export function gameArtwork(id: string, kind: ArtKind) {
+export function gameArtwork(id: string, kind: CatalogueArtKind) {
   return validGameId(id) ? `/api/v1/art/${id}/${kind}` : undefined;
 }
 
@@ -19,7 +20,7 @@ export function fullGamePreview(src: string) {
   return isGameArtwork(src) ? src.replace(/\/preview-(\d+)$/, "/preview-full-$1") : src;
 }
 
-export function isGameArtwork(src?: string | null, kind?: ArtKind | "detail-thumbnail") {
+export function isGameArtwork(src?: string | null, kind?: CatalogueArtKind) {
   const actual = gameArtworkKind(src);
   return !!actual && (!kind || actual === kind);
 }

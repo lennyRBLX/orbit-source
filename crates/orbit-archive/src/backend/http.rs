@@ -4,7 +4,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    http_pairing::orbit_http_authorized,
+    http_pairing::{orbit_http_authorized, orbit_http_has_bearer},
     http_response::{Asset, Response, orbit_http_asset},
     http_routes::orbit_http_route,
     json::{self, Json},
@@ -48,9 +48,13 @@ impl Request {
             b"/api/v1/space" => Some(space),
             _ => None,
         };
-        if let Some(authorized_limit) =
-            override_limit.filter(|_| unsafe { orbit_http_authorized(connection) })
-        {
+        if let Some(authorized_limit) = override_limit.filter(|_| unsafe {
+            if url == b"/api/v1/receive/chunk" {
+                orbit_http_has_bearer(connection)
+            } else {
+                orbit_http_authorized(connection)
+            }
+        }) {
             if url == b"/api/v1/receive/chunk" {
                 let mut count = LARGE_REQUESTS.load(Ordering::Relaxed);
                 while count < 2 {

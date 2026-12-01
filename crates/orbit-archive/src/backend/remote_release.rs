@@ -50,6 +50,9 @@ impl Release {
         if !choice.is_empty() && !(pspkg && lower_hash(choice)) {
             return false;
         }
+        if !super::pspkg_mirrors::valid(self) {
+            return false;
+        }
         let page = text(&self.remote_provider_page).to_bytes();
         if !page.is_empty() {
             let provider = browser_provider(page);

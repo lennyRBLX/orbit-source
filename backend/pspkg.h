@@ -21,6 +21,7 @@ typedef struct {
     char option_id[24]; /* Queued release ID, assigned only to resolved download options. */
     int64_t size, torbox_size;
     unsigned torbox_cached_revision;
+    uint16_t mirror_of; /* One-based primary slot for a resolved duplicate. */
     bool intermediate, external_page, size_exact, archive_requires_login;
 } PspkgLink;
 

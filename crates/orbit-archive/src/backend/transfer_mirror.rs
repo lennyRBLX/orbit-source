@@ -6,7 +6,7 @@ use super::{
     extract::copy_text,
     release::{Release, text},
     remote_metadata::remote_mark_missing_locked,
-    remote_routes::{LiveCatalog, remote_mirror_file, remote_mirror_locked},
+    remote_routes::{remote_mirror_file, remote_mirror_locked},
     remote_saved::job_needs_browser,
     remote_url::browser_provider,
     state_lock::OrbitLock,
@@ -88,7 +88,7 @@ fn current_original(release: &Release) -> Release {
         return *result;
     }
     let mut saved = *release;
-    if saved.remote_page {
+    if saved.remote_page && (saved.remote_choice[0] == 0 || saved.remote_provider_page[0] != 0) {
         saved.url[0] = 0;
     }
     saved
@@ -146,16 +146,22 @@ unsafe extern "C" fn job_advance_mirror_locked(job: *mut Job) -> bool {
     let candidate = if back_to_original {
         current_original(original)
     } else {
-        let catalog = LiveCatalog;
-        let mut after = current;
+        let mut candidate = Release::empty();
+        let mut after = current.to_owned();
         loop {
-            let Some(next) = catalog.next(original, after, false) else {
+            if !unsafe {
+                super::remote_routes::remote_next_mirror_locked(
+                    original,
+                    after.as_ptr(),
+                    &mut candidate,
+                )
+            } {
                 return false;
-            };
-            if next.id() != first {
-                break *next;
             }
-            after = next.id();
+            if candidate.id() != first {
+                break candidate;
+            }
+            after = candidate.id().to_owned();
         }
     };
     if unsafe { job_delete_partial_locked(job, state.error, state.error_cap) } != 0 {

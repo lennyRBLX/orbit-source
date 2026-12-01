@@ -151,9 +151,10 @@ function DetailThumbnail({ game, fallback }: {
   fallback: ReactNode;
 }) {
   const [unavailable, setUnavailable] = useState(false);
+  const [bundledKeyArtFailed, setBundledKeyArtFailed] = useState(false);
   const sizedThumbnail = isGameArtwork(game.thumbnailUrl, "detail-thumbnail");
   const keyArt = sizedThumbnail ? game.thumbnailUrl : game.keyArt || game.thumbnailUrl;
-  const bundledKeyArt = hasPlayStationKeyArt(game);
+  const bundledKeyArt = hasPlayStationKeyArt(game) && !bundledKeyArtFailed;
   if (!bundledKeyArt && (!keyArt || unavailable)) return fallback;
   const theme =
     game.themeColor && /^#[0-9a-f]{6}$/i.test(game.themeColor) ? game.themeColor : undefined;
@@ -163,7 +164,7 @@ function DetailThumbnail({ game, fallback }: {
       style={theme ? ({ "--game-theme": theme } as CSSProperties) : undefined}
     >
       {bundledKeyArt ? (
-        <PlayStationKeyArt alt={game.title} />
+        <PlayStationKeyArt alt={game.title} onError={() => setBundledKeyArtFailed(true)} />
       ) : (
         <Artwork
           kind="thumbnail"

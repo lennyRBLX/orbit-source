@@ -18,6 +18,7 @@ use super::super::super::{
     http_response::Message,
     json::{self, Json},
     private_state::scrub,
+    pspkg_mirrors,
     release::{Release, set, text},
     remote_metadata::{FileMetadata, Status},
     remote_pspkg_listing::remote_pspkg_session_links,
@@ -79,7 +80,7 @@ pub(in crate::backend) struct Collection<'a> {
     identity: Page<'a>,
     fields: Document,
     public_links: Document,
-    verified: bool,
+    revealed: Vec<CString>,
     links: Vec<PspkgLink>,
 }
 
@@ -95,6 +96,7 @@ fn row_ids<'a>(
     identity: Page<'_>,
     intermediate: bool,
     field: Option<&CStr>,
+    trusted_field: bool,
 ) -> Option<Option<LinkIds<'a>>> {
     let ids = intermediate
         .then(|| {
@@ -107,7 +109,8 @@ fn row_ids<'a>(
         })
         .flatten();
     if let Some(field) = field
-        && ids.is_none_or(|ids| ids.edition.as_bytes() != field.to_bytes())
+        && ((!intermediate && !trusted_field)
+            || (intermediate && ids.is_none_or(|ids| ids.edition.as_bytes() != field.to_bytes())))
     {
         return None;
     }
@@ -153,13 +156,24 @@ impl<'a> Collection<'a> {
             identity,
             fields: Document::default(),
             public_links: Document::default(),
-            verified: false,
+            revealed: Vec::new(),
             links,
         })
     }
 
     pub(in crate::backend) fn progress(&self) -> (usize, bool) {
-        (self.links.len(), self.verified)
+        let expected = unsafe { json::cJSON_GetArraySize(self.fields.0) } as usize;
+        let complete =
+            self.links.len() == CHOICES || (expected != 0 && self.revealed.len() == expected);
+        (self.links.len(), complete)
+    }
+
+    pub(in crate::backend) fn marker(&self) -> &'static CStr {
+        if self.fields.has_items() {
+            c"\"success\":true"
+        } else {
+            c"download.php?"
+        }
     }
 
     fn rows(&mut self, rows: *const Json, field: Option<&CStr>, public: bool) {
@@ -173,12 +187,16 @@ impl<'a> Collection<'a> {
                 continue;
             }
             let intermediate = unsafe { json::cJSON_IsTrue(item(c"intermediate")) != 0 };
-            let Some(ids) = row_ids(url, page, self.identity, intermediate, field) else {
+            let Some(ids) = row_ids(
+                url,
+                page,
+                self.identity,
+                intermediate,
+                field,
+                self.fields.has_items(),
+            ) else {
                 continue;
             };
-            if field.is_some() {
-                self.verified = true;
-            }
             let kind = get(c"contentKind");
             let edition = get(c"edition");
             let existing = self.links.iter().position(|link| {
@@ -271,18 +289,19 @@ impl<'a> Collection<'a> {
                 if has_labels && unsafe { cJSON_HasObjectItem(self.fields.0, key.as_ptr()) == 0 } {
                     continue;
                 }
-                // Without the landing page's labels, accept only links bound to this
-                // game and to the exact field that the browser just revealed.
-                self.verified |= has_labels;
+                // Without a public field map, accept only resolver links that
+                // identify this game and the exact edition in the browser response.
+                let before = self.links.len();
                 let edition = unsafe { json::text(self.fields.0, key) };
-                self.html(
-                    unsafe { CStr::from_ptr(html) },
-                    Some(edition),
-                    (!has_labels).then_some(key),
-                );
+                self.html(unsafe { CStr::from_ptr(html) }, Some(edition), Some(key));
+                if (has_labels || self.links.len() > before)
+                    && !self.revealed.iter().any(|value| value.as_c_str() == key)
+                {
+                    self.revealed.push(key.to_owned());
+                }
             }
         }
-        self.verified
+        self.progress().1
     }
 
     pub(in crate::backend) fn fallback(&mut self, bytes: &[u8]) {
@@ -347,7 +366,7 @@ impl<'a> Collection<'a> {
         if error.0[0] == 0 {
             set(
                 &mut error.0,
-                if self.verified {
+                if !self.revealed.is_empty() {
                     b"no-anchors"
                 } else {
                     NO_LINKS.to_bytes()
@@ -572,27 +591,22 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
     let mut ok = false;
     if let Some(found) = &mut found {
         ok = active() && found.discover(cancel, &mut error);
-        let browser_cookies = ok
-            && !found.links.is_empty()
-            && active()
-            && (found.verified || !found.fields.has_items());
-        let mut cookies = if browser_cookies {
-            Easy::unconfigured()
-                .filter(|cookies| pspkg_apply_browser_cookies(cookies.ptr(), user, work.native))
-        } else {
-            None
-        };
         if found.public_links.has_items() && active() {
             if !ok {
                 found.clear();
             }
             found.rows(found.public_links.0, None, true);
             ok = !found.links.is_empty();
-            // A public resolver form can issue its own session on GET.
-            if cookies.is_none() && ok {
-                cookies = Easy::unconfigured();
-            }
         }
+        let cookies = if ok && active() && found.links.iter().any(|link| link.intermediate) {
+            Easy::unconfigured().filter(|cookies| {
+                pspkg_apply_browser_cookies(cookies.ptr(), user, work.native)
+                    // A public resolver form can issue its own session on GET.
+                    || found.public_links.has_items()
+            })
+        } else {
+            None
+        };
         ok = ok && preview(&found.links);
         for (index, link) in found.links.iter_mut().enumerate() {
             if !ok || !active() {
@@ -621,6 +635,7 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
                     work.cancel.cast(),
                 )
             };
+            pspkg_mirrors::merge(&mut found.links);
         }
     }
     let _lock = OrbitLock::acquire();

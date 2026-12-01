@@ -17,8 +17,11 @@ export function Pairing({
   inline?: boolean;
 }) {
   const local = !!system?.localSessionAvailable;
+  const lan = !!system?.localNetworkAccess;
+  const networkAccessSupported = system?.localNetworkAccess !== undefined;
   const [code, setCode] = useState(""),
     [consoleCode, setConsoleCode] = useState(""),
+    [consoleAddress, setConsoleAddress] = useState(""),
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
     [pairing, setPairing] = useState(false),
@@ -29,9 +32,12 @@ export function Pairing({
     if (!local) return;
     let alive = true;
     // Fetch on every opening, including after a payload restart; do not reuse a cached code.
-    void api<{ pairCode: string }>("/session").then(
+    void api<{ pairCode: string; address: string }>("/session").then(
       (session) => {
-        if (alive) setConsoleCode(session.pairCode);
+        if (alive) {
+          setConsoleCode(session.pairCode);
+          setConsoleAddress(session.address);
+        }
       },
       (e: Error) => {
         if (alive) setError(e.message);
@@ -82,20 +88,33 @@ export function Pairing({
       setPairing(false);
     }
   }
-  const title =
-    local || system?.paired
+  const title = lan || (local && networkAccessSupported)
+    ? t("Server address")
+    : local || system?.paired
       ? t("Pair another device")
       : t("Pair with your PS5");
+  const address = local && consoleAddress
+    ? `http://${consoleAddress}:${location.port || "80"}/`
+    : lan ? `${location.origin}/` : "";
+  const networkAddress = address && (
+    <p>
+      {t("Open Orbit directly on this console or your local network.")}
+      <br />
+      <bdi>{address}</bdi>
+    </p>
+  );
   const body = (
     <>
       <h1>{title}</h1>
-      {local ? (
+      {lan ? (
+        networkAddress
+      ) : local ? (
         <>
-          <p>
-            {t("Open Orbit on your phone or computer and enter this code.")}
-          </p>
+          {networkAccessSupported
+            ? networkAddress
+            : <p>{t("Open Orbit on your phone or computer and enter this code.")}</p>}
           <div className="pairing-code persistent-code" role="status">
-            <span>{t("Pairing code")}</span>
+            <span>{networkAccessSupported && "Orbit Zero · "}{t("Pairing code")}</span>
             <strong
               aria-label={
                 consoleCode
@@ -130,9 +149,7 @@ export function Pairing({
           </p>
           <div className="pairing-help">
             <p>
-              {t(
-                "Missed the notification? On your PS5, open Orbit → Pair devices to keep the code visible.",
-              )}
+              {t("On this PS5")} · {t("App settings")} → {t("Devices")}
             </p>
             {system?.pairNotificationAvailable && (
               <button

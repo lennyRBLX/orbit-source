@@ -191,11 +191,12 @@ impl<'a> Listing<'a> {
         if raw.is_empty() {
             return None;
         }
+        let classes = tag.attribute::<128>(c"class");
+        let scoped = self.body_depth != 0
+            || (self.heading.is_some() && has_label(text(&classes).to_bytes(), b"dpx-dl-btn"));
         let url = resolved_url(self.page, raw, 2048).or_else(|| {
-            (self.body_depth != 0
-                && raw.to_bytes().contains(&b'#')
-                && external_page(raw.to_bytes()))
-            .then(|| raw.to_owned())
+            (scoped && raw.to_bytes().contains(&b'#') && external_page(raw.to_bytes()))
+                .then(|| raw.to_owned())
         })?;
         let directory = self
             .page
@@ -228,7 +229,7 @@ impl<'a> Listing<'a> {
             let mut locator = Release::empty();
             set(&mut locator.source, b"pspkg");
             if !capture_url(&locator, &url) {
-                if self.body_depth == 0 || !external_page(url.to_bytes()) {
+                if !scoped || !external_page(url.to_bytes()) {
                     return None;
                 }
                 external = true;

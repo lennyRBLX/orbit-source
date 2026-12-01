@@ -29,6 +29,7 @@ pub(crate) struct PspkgLink {
     pub(crate) size: i64,
     pub(crate) torbox_size: i64,
     pub(crate) torbox_cached_revision: u32,
+    pub(crate) mirror_of: u16,
     pub(crate) intermediate: bool,
     pub(crate) external_page: bool,
     pub(crate) size_exact: bool,

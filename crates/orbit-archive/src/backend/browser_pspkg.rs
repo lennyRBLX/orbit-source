@@ -22,7 +22,6 @@ unsafe extern "C" {
     fn orbit_browser_pspkg_status_locked(status: *const c_char);
     pub(super) fn orbit_browser_pspkg_cached_locked(count: *mut usize) -> *mut PspkgLink;
     fn debrid_size_allowed(size: i64) -> bool;
-    fn debrid_link_covered_locked(release: *const Release) -> bool;
     fn debrid_cache_revision_locked(release: *const Release) -> u32;
     fn debrid_web_metadata(
         release: *const Release,
@@ -283,9 +282,11 @@ pub(super) unsafe extern "C" fn orbit_browser_pspkg_use_torbox(
     let choice = unsafe { &*choice };
     let provider_url = unsafe { CStr::from_ptr(provider_url) };
     unsafe {
+        let mut candidate = Release::empty();
         orbit_browser_pspkg_torbox_requested_locked()
-            && debrid_link_covered_locked(route)
-            && (text(&choice.provider) != provider_url
+            && super::remote_routes::remote_torbox_route_locked(route, &mut candidate)
+            && (candidate.id() != (*route).id()
+                || text(&choice.provider) != provider_url
                 || choice.torbox_cached_revision == 0
                 || choice.torbox_cached_revision != debrid_cache_revision_locked(route)
                 || debrid_size_allowed(choice.torbox_size))
@@ -301,13 +302,7 @@ pub(super) unsafe extern "C" fn orbit_browser_pspkg_try_torbox_locked(
     error: *mut c_char,
     capacity: usize,
 ) -> bool {
-    if prefer_torbox
-        && unsafe {
-            !lifecycle::cancelled_locked()
-                && worker::selected_locked()
-                && debrid_link_covered_locked(route)
-        }
-    {
+    if prefer_torbox && !lifecycle::cancelled_locked() && worker::selected_locked() {
         let mut job = ptr::null_mut();
         let code =
             unsafe { job_create_pspkg_torbox_locked(route, storage, error, capacity, &mut job) };

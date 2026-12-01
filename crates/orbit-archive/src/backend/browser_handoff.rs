@@ -8,11 +8,13 @@ use crate::pspkg::PspkgLink;
 
 use super::super::super::{
     browser_pspkg::{
-        Handoff, orbit_browser_pspkg_finish_download_locked, orbit_browser_pspkg_prepare_choice,
-        orbit_browser_pspkg_try_torbox_locked, orbit_browser_pspkg_use_torbox,
+        Handoff, orbit_browser_pspkg_cached_locked, orbit_browser_pspkg_finish_download_locked,
+        orbit_browser_pspkg_prepare_choice, orbit_browser_pspkg_try_torbox_locked,
+        orbit_browser_pspkg_use_torbox,
     },
     extract::copy_text,
     http_response::Message,
+    pspkg_mirrors,
     release::{Release, set, text},
     remote_public::remote_pspkg_route,
     remote_routes::{remote_mirror_file, remote_mirror_locked},
@@ -104,7 +106,9 @@ fn start_mirror(selected: &Release, candidate: &mut Release) -> Option<(bool, Op
         let found = unsafe { release_find_into_locked(selected.id().as_ptr(), &mut current.0) };
         if let Some(original) = unsafe { found.as_ref() } {
             *candidate = *original;
-        } else if candidate.remote_page {
+        } else if candidate.remote_page
+            && (candidate.remote_choice[0] == 0 || candidate.remote_provider_page[0] != 0)
+        {
             candidate.url[0] = 0;
         }
         return Some((true, None));
@@ -370,6 +374,12 @@ pub(super) fn pspkg_download(work: Work, lock: OrbitLock) {
     let choice = unsafe { ptr::read(selection.link) };
     let mut route = Resolved(*work.release());
     let mut locator = Download::new(route.0);
+    let mut count = 0;
+    let links = unsafe { orbit_browser_pspkg_cached_locked(&mut count) };
+    if !links.is_null() {
+        let links = unsafe { std::slice::from_raw_parts(links, count) };
+        pspkg_mirrors::attach(&mut route.0, links, selection.index);
+    }
     drop(lock);
     set(&mut locator.release.0.source, b"pspkg");
     locator.release.0.url[0] = 0;
@@ -417,10 +427,14 @@ pub(super) fn pspkg_download(work: Work, lock: OrbitLock) {
         };
         missing = result == MISSING;
         ok = result == 0;
+        if ok {
+            prefer_torbox =
+                unsafe { orbit_browser_pspkg_use_torbox(&route.0, &choice, url.as_ptr()) };
+        }
     }
     let queued = {
         let _lock = OrbitLock::acquire();
-        if ok && provider_page {
+        if ok && (provider_page || prefer_torbox) {
             ok = unsafe {
                 orbit_browser_pspkg_try_torbox_locked(
                     &route.0,
@@ -472,6 +486,20 @@ pub(super) fn pspkg_download(work: Work, lock: OrbitLock) {
                 /* i18n */ c"The provider file could not be verified.",
             );
             ok = false;
+        }
+    }
+    if !ok && !queued && active() {
+        let fallback = pspkg_mirrors::routes(&route.0, c"").find_map(|mut mirror| {
+            let mut page = Resolved(mirror);
+            (active()
+                && try_mirror(&mut mirror, &mut page.0, &mut locator.error, &work) == 0
+                && unsafe { remote_mirror_file(&route.0, &mirror) })
+            .then_some(mirror)
+        });
+        if let Some(mirror) = fallback {
+            file_from(&mut route.0, &mirror);
+            ok = true;
+            missing = false;
         }
     }
     let _lock = OrbitLock::acquire();

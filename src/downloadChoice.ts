@@ -95,7 +95,7 @@ export function pspkgDownloadOptions(game: Game, listingId: string, links: reado
       sourceId: "remote", provider: link.providerHost || link.label, consoleVerified: false,
       filename: link.filename || "", format, compression, hasArchivePassword: link.hasArchivePassword,
       sizeBytes: link.sizeExact ? link.sizeBytes || 0 : 0, sizeEstimateBytes: link.sizeBytes,
-      torboxHosts: link.torboxAvailable && link.providerHost ? [link.providerHost] : [],
+      torboxHosts: link.torboxAvailable ? [link.torboxHost || link.providerHost || ""].filter(Boolean) : [],
       torboxCached: link.torboxCached, torboxSizeBytes: link.torboxSizeBytes,
       browserAvailable: true, directAvailable: false,
       notes: [link.label, link.group, link.edition].filter(Boolean).join(" · "),

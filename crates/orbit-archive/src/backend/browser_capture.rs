@@ -423,7 +423,7 @@ unsafe extern "C" fn orbit_browser_capture(
     }
 }
 
-const REVEAL_SPAN: usize = 32 * 1024;
+const REVEAL_SPAN: usize = 128 * 1024;
 const REVEAL_PREFIX: &[u8] = br#"{"success":true"#;
 const PSPKG_OPEN: &str = /* i18n */
     "The PSPKG page did not open. Return to Orbit and try again.";
@@ -534,6 +534,7 @@ pub(super) fn scan_pspkg(
     let deadline = monotonic_ms() / 1000 + SESSION_SECONDS;
     let mut targets = Targets::new();
     let mut last_new = 0;
+    let marker = collection.marker();
     let collection = ptr::from_mut(collection);
     let mut reader = browser_reader(pspkg_match, collection.cast(), REVEAL_SPAN);
     while active() && monotonic_ms() / 1000 < deadline && reader.remaining != 0 {
@@ -546,14 +547,7 @@ pub(super) fn scan_pspkg(
                 break;
             }
             reader.context = ptr::from_mut(target).cast();
-            unsafe {
-                probe_target_scan_slice(
-                    target,
-                    &mut reader,
-                    c"download.php?".as_ptr(),
-                    SCAN_SLICE,
-                )
-            };
+            unsafe { probe_target_scan_slice(target, &mut reader, marker.as_ptr(), SCAN_SLICE) };
             let next = unsafe { (*collection).progress() };
             if next.0 > progress.0 {
                 last_new = monotonic_ms();

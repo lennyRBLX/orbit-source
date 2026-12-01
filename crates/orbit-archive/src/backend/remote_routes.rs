@@ -222,16 +222,18 @@ unsafe fn orbit_remote_next_locked(
     output: *mut Release,
     include_missing: bool,
 ) -> bool {
-    unsafe {
-        write_route(
-            output,
-            LiveCatalog.next(&*release, CStr::from_ptr(after), include_missing),
-        )
+    let release = unsafe { &*release };
+    let after = unsafe { CStr::from_ptr(after) };
+    if release.pspkg_mirrors[0] != 0 {
+        let next = super::pspkg_mirrors::routes(release, after)
+            .find(|route| include_missing || !missing(route));
+        return unsafe { write_route(output, next.as_ref()) };
     }
+    unsafe { write_route(output, LiveCatalog.next(release, after, include_missing)) }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn remote_next_mirror_locked(
+pub(super) unsafe extern "C" fn remote_next_mirror_locked(
     release: *const Release,
     after: *const c_char,
     output: *mut Release,
@@ -251,7 +253,13 @@ pub(super) unsafe extern "C" fn remote_mirror_locked(
     if text(&release.source) != c"remote" {
         return false;
     }
-    let Some(candidate) = catalog.find(unsafe { CStr::from_ptr(id) }) else {
+    let id = unsafe { CStr::from_ptr(id) };
+    if release.pspkg_mirrors[0] != 0 {
+        let mirror =
+            super::pspkg_mirrors::route(release, id).filter(|route| torbox || !missing(route));
+        return unsafe { write_route(output, mirror.as_ref()) };
+    }
+    let Some(candidate) = catalog.find(id) else {
         return false;
     };
     if !catalog.allows(release, catalog.find(release.id()), candidate) {
@@ -315,7 +323,16 @@ pub(super) unsafe extern "C" fn remote_torbox_route_locked(
     release: *const Release,
     output: *mut Release,
 ) -> bool {
-    unsafe { write_route(output, Delivery::Torbox.select(&LiveCatalog, &*release)) }
+    let release = unsafe { &*release };
+    if release.remote_choice[0] != 0 {
+        if torbox_rank(release) != 0 {
+            return unsafe { write_route(output, Some(release)) };
+        }
+        let mirror =
+            super::pspkg_mirrors::routes(release, c"").find(|route| torbox_rank(route) != 0);
+        return unsafe { write_route(output, mirror.as_ref()) };
+    }
+    unsafe { write_route(output, Delivery::Torbox.select(&LiveCatalog, release)) }
 }
 
 fn pspkg_discovery(game: &CStr, listing: &CStr) -> Option<Release> {

@@ -203,45 +203,57 @@ fn ordered_choices(links: &[PspkgLink]) -> Vec<(usize, [c_char; 32])> {
     order
 }
 
-fn choice_route(object: &Object, link: &PspkgLink) {
+fn choice_route<'a>(
+    object: &Object,
+    link: &'a PspkgLink,
+    mirrors: impl Iterator<Item = &'a PspkgLink>,
+) {
     if link.provider[0] == 0 && link.option_id[0] == 0 {
         return;
     }
-    let mut route = Release::empty();
-    route.remote_page = link.provider[0] != 0;
-    if route.remote_page {
-        set(
-            &mut route.remote_provider_page,
-            text(&link.provider).to_bytes(),
-        );
-    } else {
-        set(&mut route.url, text(&link.url).to_bytes());
-    }
-    let mut host = [0; 254];
-    unsafe {
-        if remote_link_host(&route, host.as_mut_ptr(), host.len()) {
-            object.text(c"providerHost", text(&host));
+    for (index, link) in std::iter::once(link).chain(mirrors).enumerate() {
+        let mut route = Release::empty();
+        route.remote_page = link.provider[0] != 0;
+        if route.remote_page {
+            set(
+                &mut route.remote_provider_page,
+                text(&link.provider).to_bytes(),
+            );
+        } else if !link.intermediate && link.reason[0] == 0 {
+            set(&mut route.source, b"remote");
+            set(&mut route.url, text(&link.url).to_bytes());
+            set(&mut route.filename, text(&link.filename).to_bytes());
+            set(&mut route.format, text(&link.format).to_bytes());
+            route.size = if link.size_exact { link.size } else { 0 };
         }
-        let cached = link.torbox_cached_revision != 0
-            && link.torbox_cached_revision == debrid_cache_revision_locked(&route);
-        let allowed = !cached || debrid_size_allowed(link.torbox_size);
-        object.boolean(
-            c"torboxAvailable",
-            route.remote_page
-                && allowed
-                && !link.archive_requires_login
-                && debrid_link_covered_locked(&route),
-        );
-        if cached && allowed {
-            object.boolean(c"torboxCached", true);
-            if link.torbox_size != 0 {
-                object.number(c"torboxSizeBytes", link.torbox_size as f64);
+        let mut host = [0; 254];
+        unsafe {
+            if index == 0 && remote_link_host(&route, host.as_mut_ptr(), host.len()) {
+                object.text(c"providerHost", text(&host));
+            }
+            let cached = link.torbox_cached_revision != 0
+                && link.torbox_cached_revision == debrid_cache_revision_locked(&route);
+            let allowed = !cached || debrid_size_allowed(link.torbox_size);
+            if allowed && !link.archive_requires_login && debrid_link_covered_locked(&route) {
+                object.boolean(c"torboxAvailable", true);
+                if remote_link_host(&route, host.as_mut_ptr(), host.len()) {
+                    object.text(c"torboxHost", text(&host));
+                }
+                if cached {
+                    object.boolean(c"torboxCached", true);
+                    if link.torbox_size != 0 {
+                        object.number(c"torboxSizeBytes", link.torbox_size as f64);
+                    }
+                }
+                return;
             }
         }
     }
+    object.boolean(c"torboxAvailable", false);
 }
 
-fn choice_json(index: usize, link: &PspkgLink, version: &CStr) -> Object {
+fn choice_json(index: usize, links: &[PspkgLink], version: &CStr) -> Object {
+    let link = &links[index];
     let object = Object::new();
     object.text(
         c"id",
@@ -281,7 +293,10 @@ fn choice_json(index: usize, link: &PspkgLink, version: &CStr) -> Object {
     object.text(c"format", text(&link.format));
     object.text(c"compression", text(&link.compression));
     object.text(c"reason", text(&link.reason));
-    choice_route(&object, link);
+    let mirrors = links
+        .iter()
+        .filter(|candidate| usize::from(candidate.mirror_of) == index + 1);
+    choice_route(&object, link, mirrors);
     object
 }
 
@@ -315,14 +330,16 @@ fn status_choices(object: &Object, view: &RawView) {
         let links = view.choices();
         for (index, version) in ordered_choices(links) {
             let link = &links[index];
-            if matches!(
-                text(&link.reason).to_bytes(),
-                b"missing-page" | b"provider-unavailable" | b"archive-login-required"
-            ) || (link.archive_requires_login && !archive_account_signed_in())
+            if link.mirror_of != 0
+                || matches!(
+                    text(&link.reason).to_bytes(),
+                    b"missing-page" | b"provider-unavailable" | b"archive-login-required"
+                )
+                || (link.archive_requires_login && !archive_account_signed_in())
             {
                 continue;
             }
-            let choice = choice_json(index, link, text(&version));
+            let choice = choice_json(index, links, text(&version));
             if choice.0.is_null() {
                 break;
             }
@@ -681,7 +698,9 @@ fn account(check: bool, target: &ReturnTarget<'_>) -> Result<(), ActionError> {
 fn selected_choice<'a>(links: &'a [PspkgLink], id: &CStr) -> Option<(usize, &'a PspkgLink)> {
     links.iter().enumerate().rev().find(|(index, choice)| {
         let option = text(&choice.option_id);
-        id.to_bytes() == (index + 1).to_string().as_bytes() || (!option.is_empty() && id == option)
+        choice.mirror_of == 0
+            && (id.to_bytes() == (index + 1).to_string().as_bytes()
+                || (!option.is_empty() && id == option))
     })
 }
 

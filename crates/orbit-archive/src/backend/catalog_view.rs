@@ -433,6 +433,7 @@ fn remote_choice(release: &Release, group: &[&Release]) -> *mut Json {
         c"remoteLabel",
         c"sourcePage",
         c"providerPage",
+        c"pspkgMirrors",
         c"sourceChoice",
         c"syntheticFilename",
         c"mirrorKey",

@@ -176,6 +176,13 @@ html.pointer .danger:hover {
   flex-direction: column;
   isolation: isolate;
 }
+@supports not (isolation: isolate) {
+  /* Keep the backdrop above the document background on PS5 WebKit. */
+  .app {
+    position: relative;
+    z-index: 0;
+  }
+}
 main {
   flex: 1;
   min-width: 0;

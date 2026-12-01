@@ -68,6 +68,7 @@ fn parse_remote(entry: Object, r: &mut Release) -> Result<()> {
             (c"browserUrl", &mut r.browser_url),
             (c"remoteLabel", &mut r.remote_label),
             (c"providerPage", &mut r.remote_provider_page),
+            (c"pspkgMirrors", &mut r.pspkg_mirrors),
             (c"sourceChoice", &mut r.remote_choice),
             (c"version", &mut r.remote_version),
             (c"region", &mut r.remote_region),

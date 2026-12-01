@@ -29,6 +29,7 @@ RELEASE_TEXT(remote_format_hint, 12)
 RELEASE_TEXT(remote_compression_hint, 8)
 RELEASE_TEXT(remote_choice, 65) /* Fingerprint of the selected PSPKG choice. */
 RELEASE_TEXT(remote_provider_page, 256)
+RELEASE_TEXT(pspkg_mirrors, 2048) /* Ordered fallback routes for a verified PSPKG file. */
 RELEASE_TEXT(mirror_key, 65)
 RELEASE_TEXT(remote_group, 24)
 RELEASE_TEXT(remote_alias, 24)

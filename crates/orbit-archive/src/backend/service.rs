@@ -413,7 +413,7 @@ fn ready(config: &ServiceConfig, code: &CStr) {
         _ => "Server ready",
     };
     let ready = CString::new(format!(
-        "Orbit Store {endpoint} | Pair: {} | {description}",
+        "Orbit Store {endpoint} | Orbit Zero code: {} | {description}",
         code.to_string_lossy()
     ))
     .expect("ready message contains no NUL");

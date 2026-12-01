@@ -1,6 +1,7 @@
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 
 use super::{
+    http_pairing::{orbit_http_has_bearer, orbit_http_lan_peer},
     json::{self, Json},
     public_feed::running_version,
     state_lock::OrbitLock,
@@ -27,7 +28,6 @@ unsafe extern "C" {
     fn orbit_backend_test_mode() -> bool;
     fn power_status() -> *mut Json;
     fn receive_available() -> bool;
-    fn orbit_http_authorized(connection: *mut c_void) -> bool;
     fn orbit_http_local_peer(connection: *mut c_void) -> bool;
     fn firmware_text(raw: u32, output: *mut c_char, capacity: usize);
     fn firmware_package_limit() -> *const c_char;
@@ -78,7 +78,10 @@ unsafe extern "C" fn orbit_http_system_json(connection: *mut c_void) -> *mut Jso
     );
     flag(body, c"receiveAvailable", unsafe { receive_available() });
     flag(body, c"paired", unsafe {
-        orbit_http_authorized(connection)
+        orbit_http_has_bearer(connection)
+    });
+    flag(body, c"localNetworkAccess", unsafe {
+        orbit_http_lan_peer(connection)
     });
     flag(body, c"localSessionAvailable", unsafe {
         orbit_http_local_peer(connection)

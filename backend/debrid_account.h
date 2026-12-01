@@ -60,8 +60,8 @@ int orbit_debrid_delete_partial_locked(Job *job);
 DebridErrorBuffer orbit_debrid_job_error_locked(Job *job);
 void orbit_debrid_mark_fallback_locked(Job *job, const char *status);
 typedef struct {
-    const Release *release, *mirror;
-    bool mirror_selected, paused, cancelled;
+    const Release *release;
+    bool mirror_enabled, paused, cancelled;
 } DebridJobGate;
 
 DebridJobGate orbit_debrid_job_gate_locked(const Job *job);

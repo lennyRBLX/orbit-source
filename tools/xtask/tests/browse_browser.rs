@@ -21,6 +21,10 @@ const THUMBNAIL: &str = "/api/v1/art/game-00/thumbnail";
 const KEY_ART: &str = "/api/v1/art/game-00/key-art";
 const DETAIL_THUMBNAIL: &str = "/api/v1/art/game-00/detail-thumbnail";
 const BACKGROUND: &str = "/api/v1/art/game-00/background";
+const BUNDLED_GAME: &str = "grand-theft-auto-vi";
+const BUNDLED_DESKTOP: &str = "/game-art/grand-theft-auto-vi-desktop.jpg";
+const BUNDLED_MOBILE: &str = "/game-art/grand-theft-auto-vi-mobile.jpg";
+const BUNDLED_GAME_FALLBACK: &str = "/api/v1/art/grand-theft-auto-vi/key-art";
 const PREVIEWS: [&str; 2] = [
     "/api/v1/art/game-00/preview-0",
     "/api/v1/art/game-00/preview-1",
@@ -133,6 +137,7 @@ struct Traffic {
     remote_generation: u32,
     catalogue_unavailable: bool,
     console_browser: bool,
+    bundled_key_art: bool,
     fail_next_title: bool,
     omit_first_game: bool,
     second_drive_free: u64,
@@ -230,17 +235,29 @@ impl Fixture {
                 json!({})
             }
             "/api/v1/catalog" => {
-                let (cross_platform, omit_first_game, unavailable) = {
+                let (cross_platform, omit_first_game, unavailable, bundled_key_art) = {
                     let mut state = traces.lock().unwrap();
                     state.catalogue_requests += 1;
-                    (state.cross_platform, state.omit_first_game, state.catalogue_unavailable)
+                    (
+                        state.cross_platform,
+                        state.omit_first_game,
+                        state.catalogue_unavailable,
+                        state.bundled_key_art,
+                    )
                 };
                 thread::sleep(Duration::from_millis(500));
                 if unavailable {
                     code = 503;
                     json!({"error": "Fixture catalogue temporarily unavailable"})
                 } else {
-                    json!((usize::from(omit_first_game)..65 + usize::from(cross_platform)).map(catalogue_row).collect::<Vec<_>>())
+                    let mut rows = (usize::from(omit_first_game)..65 + usize::from(cross_platform))
+                        .map(catalogue_row)
+                        .collect::<Vec<_>>();
+                    if bundled_key_art && !omit_first_game {
+                        rows[0]["gameId"] = json!(BUNDLED_GAME);
+                        rows[0]["title"] = json!("Grand Theft Auto VI");
+                    }
+                    json!(rows)
                 }
             }
             "/api/v1/session" => json!({"token": "fixture-session"}),
@@ -421,7 +438,7 @@ impl Fixture {
                         "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEElEQVR4nGOQDJgGRwzIHABjygf5PnQ7RQAAAABJRU5ErkJggg==",
                     BACKGROUND =>
                         "iVBORw0KGgoAAAANSUhEUgAAAAUAAAACCAIAAAAfCIEKAAAAEElEQVR4nGOQDJiGjBjQ+ACangn3KhbE9QAAAABJRU5ErkJggg==",
-                    path if matches!(path, THUMBNAIL | KEY_ART | LOGO | "/api/v1/artwork")
+                    path if matches!(path, THUMBNAIL | KEY_ART | BUNDLED_GAME_FALLBACK | LOGO | "/api/v1/artwork")
                         || PREVIEWS.contains(&path) || FULL_PREVIEWS.contains(&path) =>
                         "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGOQDG2BIAY4CwA2SgWtUoAJMwAAAABJRU5ErkJggg==",
                     _ =>
@@ -449,10 +466,12 @@ impl Fixture {
                     && let Ok(file) = fs::File::open(directory.join(relative))
                 {
                     let mime = mime_guess::from_path(relative).first_or_octet_stream();
-                    let _ =
-                        request.respond(Response::from_file(file).with_header(
-                            Header::from_bytes("Content-Type", mime.as_ref()).unwrap(),
-                        ));
+                    let mut response = Response::from_file(file)
+                        .with_header(Header::from_bytes("Content-Type", mime.as_ref()).unwrap());
+                    if matches!(path, BUNDLED_DESKTOP | BUNDLED_MOBILE) {
+                        response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+                    }
+                    let _ = request.respond(response);
                 } else {
                     let _ = request.respond(Response::empty(404));
                 }
@@ -1236,7 +1255,7 @@ fn browse_and_details_request_only_visible_data() -> Result<()> {
         false
     );
     assert_eq!(browser.evaluate(hints)?, true);
-    wait("Discover thumbnail", || browser.artwork(banner, 3))?;
+    wait("Discover key art", || browser.artwork(banner, 3))?;
     assert_eq!(
         browser.evaluate(r#"(() => {
             const backdrop = document.querySelector(".discover .backdrop.game-themed");
@@ -1265,7 +1284,7 @@ fn browse_and_details_request_only_visible_data() -> Result<()> {
             traffic.details.is_empty() && traffic.metadata.is_empty() && traffic.pspkg.is_empty()
         );
         assert!(traffic.artwork.iter().all(|path| path.ends_with("/cover")
-            || path == THUMBNAIL
+            || path == KEY_ART
             || path.ends_with("/text-logo")));
     });
 
@@ -1357,7 +1376,7 @@ fn browse_and_details_request_only_visible_data() -> Result<()> {
         assert_eq!(
             t.artwork
                 .iter()
-                .filter(|path| path.as_str() == THUMBNAIL)
+                .filter(|path| path.as_str() == KEY_ART)
                 .count(),
             1
         );
@@ -1816,6 +1835,97 @@ fn catalogue_covers_stay_loaded_outside_the_viewport() -> Result<()> {
             json!(cover), base
         ))?, true, "{grid} replaced the loaded artwork or lost focus on return");
     }
+    Ok(())
+}
+
+fn check_legacy_backdrop_stacking(browser: &mut Browser) -> Result<()> {
+    let backdrop_sample = |browser: &mut Browser| {
+        let clip = json!({"type": "box", "x": 1280, "y": 130, "width": 8, "height": 8});
+        browser.command(
+            "browsingContext.captureScreenshot",
+            json!({"context": browser.context, "origin": "viewport", "clip": clip}),
+        )
+    };
+    let visible = backdrop_sample(browser)?;
+    browser.evaluate("document.querySelector('.app').style.isolation = 'auto'")?;
+    let hidden = backdrop_sample(browser)?;
+    assert_ne!(visible["data"], hidden["data"], "art should be covered without a stacking context");
+
+    // Firefox supports isolation. Apply the real fallback rule to emulate PS5 WebKit.
+    browser.evaluate(r#"(() => {
+        const fallback = [...document.styleSheets].flatMap(sheet => [...sheet.cssRules])
+            .find(rule => rule instanceof CSSSupportsRule
+                && rule.conditionText.replace(/\s/g, "") === "not(isolation:isolate)");
+        const style = document.createElement("style");
+        style.id = "legacy-backdrop-fallback";
+        style.textContent = [...fallback.cssRules].map(rule => rule.cssText).join("\n");
+        document.head.append(style);
+    })()"#)?;
+    assert_eq!(visible["data"], backdrop_sample(browser)?["data"], "fallback should restore the art");
+    browser.evaluate(r#"(() => {
+        document.querySelector(".app").style.removeProperty("isolation");
+        document.getElementById("legacy-backdrop-fallback").remove();
+    })()"#)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Firefox; run with --ignored"]
+fn bundled_key_art_displays_in_discover_and_details_and_falls_back_on_error() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    let directory = output.path();
+    build_frontend(directory)?;
+    fs::create_dir(directory.join("game-art"))?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../public");
+    for asset in [BUNDLED_DESKTOP, BUNDLED_MOBILE] {
+        let path = asset.trim_start_matches('/');
+        fs::copy(source.join(path), directory.join(path))?;
+    }
+    let fixture = Fixture::start(directory.to_path_buf())?;
+    {
+        let mut traffic = fixture.traffic.lock().unwrap();
+        traffic.startup = 4;
+        traffic.bundled_key_art = true;
+        traffic.console_browser = true;
+    }
+    let mut browser = Browser::start(directory)?;
+    for (viewport, asset, width) in [(1600, BUNDLED_DESKTOP, 1600), (700, BUNDLED_MOBILE, 800)] {
+        browser.command(
+            "browsingContext.setViewport",
+            json!({"context": browser.context, "viewport": {"width": viewport, "height": 900}}),
+        )?;
+        browser.command(
+            "browsingContext.navigate",
+            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+        )?;
+        for screen in ["discover", "details"] {
+            let selector = format!(".screen-{screen} .backdrop-layer.wide.active picture img");
+            wait(&format!("bundled {screen} key art at {viewport}px"), || {
+                Ok(browser.evaluate(&format!(
+                    "(() => {{ const image = document.querySelector({}); return image?.naturalWidth === {} && image.currentSrc.endsWith({}); }})()",
+                    json!(selector), width, json!(asset)
+                ))? == true)
+            })?;
+            if viewport == 1600 {
+                check_legacy_backdrop_stacking(&mut browser)?;
+            }
+            if screen == "discover" {
+                browser.click(".hero .primary")?;
+            }
+        }
+    }
+    fixture.traffic.lock().unwrap().failed_artwork = vec![BUNDLED_MOBILE];
+    browser.command(
+        "browsingContext.navigate",
+        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+    )?;
+    wait("catalogue fallback in Discover", || {
+        browser.artwork(".screen-discover .backdrop-layer.wide.active img", 3)
+    })?;
+    browser.click(".hero .primary")?;
+    wait("catalogue fallback in Details", || {
+        browser.artwork(".screen-details .backdrop-layer.wide.active img", 3)
+    })?;
     Ok(())
 }
 

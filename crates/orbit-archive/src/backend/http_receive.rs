@@ -1,19 +1,15 @@
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, c_int};
 
 use sha2::{Digest, Sha256};
 
 use super::{
+    http_pairing::orbit_http_has_bearer,
     http_response::{Request, Response},
     json,
     receive_disk::hex_digest,
     receive_state, receive_worker,
     text::lower_hex,
 };
-
-unsafe extern "C" {
-    fn orbit_http_authorized(connection: *mut c_void) -> bool;
-
-}
 
 fn owner(
     authorization: &CStr,
@@ -44,8 +40,8 @@ pub(super) unsafe fn endpoint(
     body: *mut *mut u8,
     size: usize,
 ) -> c_int {
-    if !unsafe { orbit_http_authorized(response.0) } {
-        return response.error(401, c"Pair this device first.");
+    if !unsafe { orbit_http_has_bearer(response.0) } {
+        return response.error(401, c"Connect this device to the file receiver first.");
     }
     let authorization = unsafe { CStr::from_ptr(response.header(c"Authorization")) };
     let previous = response.header(c"X-Orbit-Previous-Pairing");

@@ -144,8 +144,7 @@ unsafe extern "C" fn progress(context: *mut c_void, _: i64, _: i64, _: i64, _: i
 #[repr(C)]
 struct JobGate {
     release: *const Release,
-    mirror: *const Release,
-    mirror_selected: bool,
+    mirror_enabled: bool,
     paused: bool,
     cancelled: bool,
 }
@@ -163,7 +162,7 @@ pub(super) fn halted(job: *mut c_void) -> bool {
         || state.cancelled
         || !unsafe { debrid_job_account_locked(job) }
         || !unsafe { source_enabled_locked(state.release.cast()) }
-        || (state.mirror_selected && !unsafe { source_enabled_locked(state.mirror.cast()) })
+        || !state.mirror_enabled
 }
 
 pub(super) fn stall_limit() -> time_t {

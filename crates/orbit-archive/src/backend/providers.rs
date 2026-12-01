@@ -754,7 +754,14 @@ unsafe extern "C" fn provider_torbox_url(
     let Some(release) = (unsafe { release.as_ref() }) else {
         return c"".as_ptr();
     };
-    let url = link_url(release, unsafe { orbit_backend_test_mode() });
+    let url = if release.remote_choice[0] != 0
+        && release.remote_provider_page[0] == 0
+        && release.url[0] != 0
+    {
+        text(&release.url)
+    } else {
+        link_url(release, unsafe { orbit_backend_test_mode() })
+    };
     if !canonical.is_null() {
         for alias in [
             b"https://v1kingf1le.online/".as_slice(),

@@ -1,12 +1,22 @@
 /* TorBox web downloads. Credentials and signed CDN URLs stay in the backend. */
 #include "debrid.h"
 #include "debrid_account.h"
+#include "remote_sources.h"
 /* The Rust request policy calls these with orbit.mutex held. */
 DebridJobGate orbit_debrid_job_gate_locked(const Job *job) {
-    bool mirror = job->mirror_id[0] != 0;
+    bool enabled = true;
+    if (job->mirror_id[0]) {
+        if (job->release.pspkg_mirrors[0]) {
+            Release mirror;
+            enabled = remote_mirror_locked(&job->release, job->mirror_id, &mirror, true)
+                && source_enabled_locked(&mirror);
+        } else {
+            enabled = source_enabled_locked(release_find(job->mirror_id));
+        }
+    }
     return (DebridJobGate){
-        .release = &job->release, .mirror = mirror ? release_find(job->mirror_id) : NULL,
-        .mirror_selected = mirror, .paused = job->pause, .cancelled = job->cancel,
+        .release = &job->release, .mirror_enabled = enabled,
+        .paused = job->pause, .cancelled = job->cancel,
     };
 }
 
