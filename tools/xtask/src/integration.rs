@@ -1183,7 +1183,12 @@ fn links_in(root: &Path) -> Result<()> {
         ("browser", "/browser"),
         ("bundle", "/bundles"),
     ] {
-        ensure!(activity["activity"][field] == service.call(route, None)?);
+        let bundled = &activity["activity"][field];
+        let separate = service.call(route, None)?;
+        ensure!(
+            *bundled == separate,
+            "{field} activity differs: bundled {bundled}; separate {separate}"
+        );
     }
     ensure!(service.call("/system?activity=1", None)?["activity"].get("bundle").is_none());
     let public = service
