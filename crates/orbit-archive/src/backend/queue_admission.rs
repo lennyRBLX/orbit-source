@@ -325,7 +325,7 @@ impl<'a> Creation<'a> {
         let pinned = !self.pin.is_null();
         let torbox = self.torbox && self.prepare_torbox(&catalog, job, reply);
         if self.torbox && !torbox {
-            if recovery {
+            if recovery || text(&release.source) == c"link" {
                 return Err(409);
             }
             reply.fail(0, c"");
@@ -374,6 +374,8 @@ impl<'a> Creation<'a> {
         let mut pspkg = Release::empty();
         let route = if let Some(recovery) = self.recovery {
             Some(recovery)
+        } else if text(&self.release.source) == c"link" && self.release.browser_url[0] != 0 {
+            Some(self.release)
         } else if self.release.remote_choice[0] != 0 {
             unsafe { remote_torbox_route_locked(self.release, &mut pspkg) }.then_some(&pspkg)
         } else {
@@ -508,9 +510,7 @@ impl<'a> Creation<'a> {
             return 200;
         }
         let index = slot.unwrap_or_else(|| unsafe { orbit_queue_action_count() });
-        let delivery = (text(&self.release.source) != c"link")
-            .then_some(if torbox { c"torbox" } else { c"direct" })
-            .map_or(ptr::null(), CStr::as_ptr);
+        let delivery = if torbox { c"torbox" } else { c"direct" }.as_ptr();
         let new_job = unsafe {
             storage_mark_locked(draft.job());
             orbit_queue_install_draft(draft.0.as_ptr(), index, slot.is_none(), delivery)
@@ -737,6 +737,7 @@ unsafe extern "C" fn job_create_link_locked(
     pin: *const c_void,
     etag: *const c_char,
     modified: *const c_char,
+    torbox: bool,
     error: *mut c_char,
     capacity: usize,
     result: *mut *mut c_void,
@@ -749,6 +750,7 @@ unsafe extern "C" fn job_create_link_locked(
     Creation {
         etag,
         modified,
+        torbox,
         ..unsafe { Creation::pinned(&*release, pin) }
     }
     .create(&reply, result)

@@ -136,7 +136,8 @@ impl Provider {
             "/image.zip" => Some(self.archive.clone()),
             "/protected.zip" => Some(self.protected_archive.clone()),
             "/remote-image" => Some(self.ufs.clone()),
-            "/game.pkg" | "/disc.ffpkg" | "/part.bin" | "/replacement.bin" => Some(package()),
+            "/game.pkg" | "/disc.ffpkg" | "/part.bin" | "/replacement.bin"
+            | "/pspkg-provider/vikingfile.com/d/TESTTOKEN/provider.pkg" => Some(package()),
             _ if path == format!("/orbit-package/{}.pkg", "f".repeat(64)) => Some(package()),
             _ => return Ok(Reply::body(404, Vec::new())),
         };
@@ -1046,7 +1047,14 @@ fn links_in(root: &Path) -> Result<()> {
         .unwrap()
         .artwork
         .extend(archive.http_files());
-    let mut service = Service::start(root, &provider, port, false)?;
+    let captured = format!("{origin}/pspkg-provider/vikingfile.com/d/TESTTOKEN/provider.pkg");
+    let mut service = Service::start_with(
+        root,
+        &provider,
+        port,
+        false,
+        &[("ORBIT_TEST_CAPTURE_URL", &captured)],
+    )?;
     check_http_request_boundary(&service)?;
     check_http_pairing(&service)?;
     check_http_file_serving(&service, &home)?;
@@ -1185,6 +1193,15 @@ fn links_in(root: &Path) -> Result<()> {
         .error_for_status()?
         .json::<Value>()?;
     ensure!(public.get("activity").is_none());
+    let provider_page = format!("{origin}/pspkg-provider/vikingfile.com/f/TESTTOKEN");
+    service.call(
+        "/links",
+        Some(json!({"urls":[provider_page],"storageId":"desktop"})),
+    )?;
+    let provider_items = wait(checked)?;
+    let provider_job = provider_items[0]["jobId"].clone();
+    ensure!(provider_items[0]["state"] == "queued" && provider_job.is_string());
+    ensure!(wait(|| service.job(&provider_job, "complete"))?["sourceId"] == "link");
     let unpaired_titles = service
         .client
         .get(format!("{}/api/v1/community-titles?ids={release_id}", service.url))

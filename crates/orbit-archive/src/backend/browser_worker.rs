@@ -11,6 +11,7 @@ use super::super::{
     http_response::Message,
     private_state::scrub,
     release::{Release, text},
+    links::{commit_captured, page_release},
     state_lock::OrbitLock,
 };
 use super::{
@@ -218,8 +219,11 @@ fn selected(work: &Work) -> bool {
                     )
             };
     }
-    let mut candidate = Release::empty();
     let release = work.release();
+    if text(&release.source) == c"link" && release.browser_url[0] != 0 {
+        return page_release(text(&release.browser_url)).is_some_and(|page| page.id() == release.id());
+    }
+    let mut candidate = Release::empty();
     if work.pspkg_fetch || work.pspkg_download {
         return unsafe {
             remote_pspkg_discovery_locked(work.game, release.id().as_ptr(), &mut candidate)
@@ -483,6 +487,56 @@ fn announce(work: &Work) {
 fn download(work: Work, mut lock: OrbitLock) {
     announce(&work);
     let mut download = Download::new(*work.release());
+    if text(&download.release.0.source) == c"link" && download.release.0.browser_url[0] != 0 {
+        drop(lock);
+        let mut validated = false;
+        let captured = unsafe {
+            orbit_browser_capture(
+                &mut download.release.0,
+                ptr::null_mut(),
+                download.etag.as_mut_ptr(),
+                download.modified.as_mut_ptr(),
+                &mut validated,
+                download.error.0.as_mut_ptr(),
+                download.error.0.len(),
+            )
+        };
+        lock = OrbitLock::acquire();
+        let current = Work::locked();
+        if captured && validated && current.active() && selected(&current) {
+            let code = commit_captured(
+                &download.release.0,
+                current.queued(),
+                text(&download.etag),
+                text(&download.modified),
+                &mut download.error.0,
+            );
+            if matches!(code, 200 | 201) {
+                state(c"queued", QUEUED);
+            } else {
+                state(c"failed", download.error.text());
+            }
+        } else if current.cancelled() {
+            state(c"cancelled", c"Verification cancelled. No download was added.");
+        } else {
+            state(c"failed", download.error.text());
+        }
+        let return_to_browser = current.to_browser
+            && current.active()
+            && unsafe { CStr::from_ptr(current.phase) } == c"queued";
+        let port = if return_to_browser {
+            unsafe { orbit_browser_worker_port() }
+        } else {
+            0
+        };
+        lifecycle::finish_download_locked();
+        drop(lock);
+        if return_to_browser {
+            let home = browser_return_url(port, c"", false);
+            unsafe { probe_browser_open(home.as_ptr()) };
+        }
+        return;
+    }
     let community = download.release.0.pending()
         || (text(&download.release.0.source) == c"remote" && !work.queued().is_empty());
     drop(lock);

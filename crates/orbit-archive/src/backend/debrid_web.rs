@@ -352,8 +352,11 @@ fn selected_file(
     if previous >= 0 && previous != id {
         return None;
     }
-    let needs_metadata =
-        text(&release.source) == c"remote" && (release.filename[0] == 0 || release.size == 0);
+    let needs_metadata = (text(&release.source) == c"remote"
+        && (release.filename[0] == 0 || release.size == 0))
+        || (text(&release.source) == c"link"
+            && release.browser_url[0] != 0
+            && release.size == 0);
     let mut selected = *release;
     let mut name = file.name;
     if let Some(mirror) = mirror {
@@ -372,7 +375,7 @@ fn selected_file(
     {
         return None;
     }
-    if needs_metadata {
+    if needs_metadata && text(&release.source) == c"remote" {
         set_file_format(&mut selected, name, true, None, true).ok()?;
     }
     selected.size = file.size;

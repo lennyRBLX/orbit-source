@@ -93,6 +93,15 @@ mod policy {
                     b"SceNKNetworkProcess" | b"SceNKNetworkProc"
                 )
         }
+
+        pub(super) fn web(&self) -> bool {
+            self.name.contains(&0)
+                && matches!(text(&self.name).to_bytes(), b"SceNKWebProcess" | b"SceNKWebProc")
+        }
+
+        pub(super) fn browser(&self) -> bool {
+            self.network() || self.web()
+        }
     }
 
     #[repr(C)]
@@ -241,7 +250,7 @@ mod platform {
         Ok(mapping)
     }
 
-    pub(super) unsafe fn targets(output: *mut Target, capacity: usize) -> c_int {
+    pub(super) unsafe fn targets(output: *mut Target, capacity: usize, pspkg: bool) -> c_int {
         if output.is_null() || !(1..=TARGET_LIMIT).contains(&capacity) {
             return -1;
         }
@@ -250,25 +259,35 @@ mod platform {
         };
         let this_process = unsafe { libc::getpid() };
         let mut found = 0;
-        for row in Records(&bytes) {
-            let Ok(entry) = row.and_then(process) else {
-                return -1;
-            };
-            if entry.pid <= 0 || entry.pid == this_process || !entry.network() {
+        // The verified PSPKG links live in WebProcess DOM memory on current PS5
+        // browsers. Scan it first, then retain the network-response fallback.
+        for web in [true, false] {
+            if web && !pspkg {
                 continue;
             }
-            if found == capacity {
-                return -2;
+            for row in Records(&bytes) {
+                let Ok(entry) = row.and_then(process) else {
+                    return -1;
+                };
+                if entry.pid <= 0
+                    || entry.pid == this_process
+                    || if web { !entry.web() } else { !entry.network() }
+                {
+                    continue;
+                }
+                if found == capacity {
+                    return -2;
+                }
+                // Only update the identity portion of the caller's initialized slot.
+                unsafe {
+                    let target = &mut *output.add(found);
+                    target.pid = entry.pid;
+                    target.started_seconds = entry.seconds;
+                    target.started_microseconds = entry.micros;
+                    target.name = entry.name;
+                }
+                found += 1;
             }
-            // Only update the identity portion of the caller's initialized slot.
-            unsafe {
-                let target = &mut *output.add(found);
-                target.pid = entry.pid;
-                target.started_seconds = entry.seconds;
-                target.started_microseconds = entry.micros;
-                target.name = entry.name;
-            }
-            found += 1;
         }
         found as c_int
     }
@@ -290,7 +309,7 @@ mod platform {
                 entry.pid == target.pid
                     && entry.seconds == target.started_seconds
                     && entry.micros == target.started_microseconds
-                    && entry.network()
+                    && entry.browser()
                     && text(&entry.name) == text(&target.name)
             });
         if !same {
@@ -367,7 +386,7 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub(super) unsafe fn targets(_: *mut Target, _: usize) -> c_int {
+    pub(super) unsafe fn targets(_: *mut Target, _: usize, _: bool) -> c_int {
         -1
     }
     pub(super) unsafe fn check(_: *mut c_void) -> bool {
@@ -388,7 +407,12 @@ mod platform {
 
 #[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn probe_targets_find(targets: *mut Target, capacity: usize) -> c_int {
-    unsafe { platform::targets(targets, capacity) }
+    unsafe { platform::targets(targets, capacity, false) }
+}
+
+#[unsafe(no_mangle)]
+pub(super) unsafe extern "C" fn probe_pspkg_targets_find(targets: *mut Target, capacity: usize) -> c_int {
+    unsafe { platform::targets(targets, capacity, true) }
 }
 
 #[unsafe(no_mangle)]

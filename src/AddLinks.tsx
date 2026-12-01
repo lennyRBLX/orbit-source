@@ -1,5 +1,5 @@
 // Download from links (POST /api/v1/links): files outside the catalogue, from a
-// direct link the user pastes. The PS5 checks each link, then they join Downloads
+// file or supported provider page the user pastes. The PS5 checks each link, then they join Downloads
 // like any game. Also gives a paused or failed link download a fresh link
 // (POST /api/v1/downloads/<id>/replace-link), keeping the part already downloaded.
 import { useEffect, useRef, useState } from "react";
@@ -118,8 +118,8 @@ export function AddLinks({
           <>
             <p>
               {replace
-                ? t("Paste a fresh link to the same file. The part already downloaded is kept.")
-                : t("Paste direct download links, one per line, up to 20. ZIP, 7z and RAR files unpack like games.")}
+                ? t("Paste a fresh direct file link to the same file. The part already downloaded is kept.")
+                : t("Paste direct file or supported provider links, one per line, up to 20. Complete provider verification if shown. ZIP, 7z and RAR files unpack like games.")}
             </p>
             {replace && <p className="fine">{replace.title || replace.filename}</p>}
             <label>
@@ -160,7 +160,7 @@ export function AddLinks({
           <>
             <p role="status">
               {status.state === "checking"
-                ? t("Checking each link before adding it to Downloads…")
+                ? t("Checking links and waiting for any provider verification…")
                 : replace
                   ? status.items[0]?.state === "queued" ? t("Link replaced. The download continues.") : t("The link wasn't replaced.")
                   : t("{added} of {total} added to Downloads.", { added, total: status.items.length })}

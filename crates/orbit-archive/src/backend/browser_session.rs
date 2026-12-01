@@ -7,6 +7,7 @@ use crate::pspkg::{PspkgLink, compare_versions};
 use super::json::{self, Json};
 use super::release::{Release, set, text};
 use super::remote_saved::remote_link_host;
+use super::links::page_release;
 use super::state_lock::OrbitLock;
 use super::zero_link::with_drive_locked;
 
@@ -852,6 +853,33 @@ fn download_action(
     }
 }
 
+fn link_action(
+    input: &ActionInput,
+    target: &ReturnTarget<'_>,
+) -> Result<(), ActionError> {
+    let url = input.text(c"url");
+    let release = page_release(url).ok_or(ActionError::new(
+        400,
+        /* i18n */ c"This is not a supported provider file page.",
+    ))?;
+    with_drive_locked(input.text(c"storageId"), |drive, _| {
+        worker_start(PROVIDER_START)?;
+        lifecycle::download_locked(
+            &release,
+            drive,
+            ptr::null(),
+            target.native_dialog,
+            target.client,
+            target.to_browser,
+        );
+        Ok(())
+    })
+    .ok_or(ActionError::new(
+        409,
+        /* i18n */ c"Reconnect the selected drive first.",
+    ))?
+}
+
 unsafe fn action(
     input: &ActionInput,
     view: &RawView,
@@ -862,7 +890,7 @@ unsafe fn action(
     match name {
         b"opened" => return unsafe { opened(input, view) },
         b"cancel" => return unsafe { cancel(input, view) },
-        b"start" | b"refresh" | b"pspkg-links" | b"pspkg-download" | b"viking-account"
+        b"start" | b"refresh" | b"link" | b"pspkg-links" | b"pspkg-download" | b"viking-account"
         | b"viking-check" => {}
         _ => {
             return Err(ActionError::new(
@@ -889,6 +917,7 @@ unsafe fn action(
         b"pspkg-links" | b"pspkg-download" => unsafe {
             pspkg_action(name == b"pspkg-download", input, view)
         },
+        b"link" => link_action(input, &target),
         _ => download_action(name == b"refresh", input, &target, error, capacity),
     }
 }

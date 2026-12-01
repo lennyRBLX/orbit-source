@@ -134,6 +134,9 @@ pub(super) fn selected_url(
         .into_iter()
         .find_map(|prefix| match_prefix(bytes, prefix, None, &accepts)),
         b"akirabox" | b"pspkg" => match_prefix(bytes, b"https://", Some(now()), &accepts),
+        b"link" if text(&release.browser_url).to_bytes().contains(&b'/') => {
+            match_prefix(bytes, b"https://", Some(now()), &accepts)
+        }
         _ => match_prefix(bytes, b"https://", None, &accepts),
     }
 }

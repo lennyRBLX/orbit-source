@@ -16,9 +16,10 @@ use super::{
     private_state::{Secret, scrub},
     ps5_browser::{
         TARGET_LIMIT, Target, probe_target_active, probe_target_read, probe_target_scan_slice,
-        probe_targets_find,
+        probe_pspkg_targets_find, probe_targets_find,
     },
     release::{Release, set, text},
+    links::probe_captured,
 };
 
 const SESSION_SECONDS: libc::time_t = 120;
@@ -135,9 +136,15 @@ impl Targets {
         }
     }
 
-    fn refresh(&mut self, control: &Control, deadline: libc::time_t) -> Result<usize, c_int> {
+    fn refresh(&mut self, control: &Control, deadline: libc::time_t, pspkg: bool) -> Result<usize, c_int> {
         let mut found = [Target::EMPTY; TARGET_LIMIT];
-        let count = unsafe { probe_targets_find(found.as_mut_ptr(), found.len()) };
+        let count = unsafe {
+            if pspkg {
+                probe_pspkg_targets_find(found.as_mut_ptr(), found.len())
+            } else {
+                probe_targets_find(found.as_mut_ptr(), found.len())
+            }
+        };
         if count < 0 || count as usize > found.len() {
             return Err(count);
         }
@@ -245,6 +252,22 @@ impl Capture<'_> {
         }
         set(&mut self.release.url, candidate.to_bytes());
         unsafe { orbit_browser_capture_scanned(0, 0, true) };
+        if text(&self.release.source) == c"link" {
+            let cancel = unsafe { &*orbit_browser_capture_control().cancel };
+            let mut error = [0; 256];
+            let mut etag = [0; 256];
+            let mut modified = [0; 128];
+            let ok = probe_captured(self.release, cancel, &mut etag, &mut modified, &mut error);
+            if ok {
+                unsafe {
+                    copy_text(self.etag, 256, text(&etag).to_bytes());
+                    copy_text(self.modified, 128, text(&modified).to_bytes());
+                }
+            } else {
+                unsafe { copy_text(self.error, self.cap, text(&error).to_bytes()) };
+            }
+            return ok;
+        }
         self.pspkg()
             || self.community.is_null()
             || unsafe {
@@ -265,6 +288,23 @@ impl Capture<'_> {
         }
         let mut candidate = Candidate(*self.release);
         set(&mut candidate.0.url, url.to_bytes());
+        if text(&candidate.0.source) == c"link" {
+            let cancel = unsafe { &*orbit_browser_capture_control().cancel };
+            let mut error = [0; 256];
+            let mut etag = [0; 256];
+            let mut modified = [0; 128];
+            let ok = probe_captured(&mut candidate.0, cancel, &mut etag, &mut modified, &mut error);
+            if ok {
+                *self.release = candidate.0;
+                unsafe {
+                    copy_text(self.etag, 256, text(&etag).to_bytes());
+                    copy_text(self.modified, 128, text(&modified).to_bytes());
+                }
+            } else {
+                unsafe { copy_text(self.error, self.cap, text(&error).to_bytes()) };
+            }
+            return ok;
+        }
         if self.community.is_null() {
             unsafe {
                 orbit_browser_capture_validate(
@@ -312,7 +352,7 @@ impl Capture<'_> {
         };
 
         while active() && seconds() < deadline && reader.remaining != 0 {
-            let count = match targets.refresh(control, deadline) {
+            let count = match targets.refresh(control, deadline, false) {
                 Ok(0) => {
                     if seconds() - missing_since >= 10 {
                         return self.fail(NOT_READY);
@@ -417,7 +457,9 @@ unsafe extern "C" fn orbit_browser_capture(
     }
     unsafe { orbit_browser_capture_started() };
     if unsafe { orbit_backend_test_mode() } {
-        capture.fixture()
+        let ok = capture.fixture();
+        *validated = ok && text(&capture.release.source) == c"link";
+        ok
     } else {
         capture.scan(&state, validated)
     }
@@ -538,7 +580,7 @@ pub(super) fn scan_pspkg(
     let collection = ptr::from_mut(collection);
     let mut reader = browser_reader(pspkg_match, collection.cast(), REVEAL_SPAN);
     while active() && monotonic_ms() / 1000 < deadline && reader.remaining != 0 {
-        let Ok(count) = targets.refresh(&control, deadline) else {
+        let Ok(count) = targets.refresh(&control, deadline, true) else {
             return fail(PSPKG_STATUS);
         };
         let mut progress = unsafe { (*collection).progress() };

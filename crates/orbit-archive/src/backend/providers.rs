@@ -626,6 +626,9 @@ fn pspkg_capture(release: &Release, url: &CStr) -> bool {
 
 fn capture_url(release: &Release, url: &CStr, test: bool) -> bool {
     let source = text(&release.source).to_bytes();
+    if source == b"link" && release.browser_url[0] != 0 {
+        return link_page_capture(release, url);
+    }
     if !browser_source(source) || url.count_bytes() >= release.url.len() {
         return false;
     }
@@ -641,6 +644,93 @@ fn capture_url(release: &Release, url: &CStr, test: bool) -> bool {
         set(&mut resolved.filename, &name);
     }
     supported(&resolved, test)
+}
+
+pub(super) fn link_page_capture(release: &Release, url: &CStr) -> bool {
+    if !unsafe { link_url_allowed(url.as_ptr()) } || url.count_bytes() >= release.url.len() {
+        return false;
+    }
+    let page = text(&release.browser_url).to_bytes();
+    let source = browser_provider(page);
+    if crate::pspkg::fixture_origin_allowed() {
+        let Some((origin, token)) = page.split(|&b| b == b'/').next_back().and_then(|token| {
+            page.windows(b"/pspkg-provider/vikingfile.com/f/".len())
+                .position(|part| part == b"/pspkg-provider/vikingfile.com/f/")
+                .map(|at| (&page[..at], token))
+        }) else {
+            return false;
+        };
+        let expected = [origin, b"/pspkg-provider/vikingfile.com/d/", token, b"/"].concat();
+        return url.to_bytes().starts_with(&expected)
+            && url_filename(url, release.filename.len()).is_some_and(|name| {
+                text(&release.filename).is_empty() || text(&release.filename).to_bytes() == name
+            });
+    }
+    let Some((host, path)) = https_parts(url.to_bytes()) else {
+        return false;
+    };
+    let expected = text(&release.filename).to_bytes();
+    match source.to_bytes() {
+        b"vikingfile" => {
+            if let Some(name) = disposition_name(url.to_bytes(), release.filename.len()) {
+                let expected = if expected.is_empty() { &name } else { expected };
+                if viking_storage(url.to_bytes(), expected, release.filename.len()) {
+                    return true;
+                }
+            }
+            let Some(token) = page.split(|&b| b == b'/').next_back() else {
+                return false;
+            };
+            let path = if viking_host(host) {
+                path.strip_prefix(b"/download/")
+            } else if matches!(host, b"vikingfile.com" | b"vik1ngf1le.online") {
+                path.strip_prefix(b"/d/")
+            } else {
+                None
+            };
+            let Some((actual, _)) = path.and_then(|path| split_byte(path, b'/')) else {
+                return false;
+            };
+            if actual != token {
+                return false;
+            }
+            let name = url_filename(url, release.filename.len());
+            name.is_some_and(|name| {
+                let expected = if expected.is_empty() { &name } else { expected };
+                viking_direct(url.to_bytes(), expected, release.filename.len())
+            })
+        }
+        b"akirabox" => {
+            let Some(token) = page
+                .split(|&b| b == b'/')
+                .rev()
+                .nth(1)
+            else {
+                return false;
+            };
+            let Some((actual, tail)) = path
+                .strip_prefix(b"/download/")
+                .and_then(|path| split_byte(path, b'/'))
+            else {
+                return false;
+            };
+            if actual != token {
+                return false;
+            }
+            let leaf = tail.split(|&b| b == b'?').next().unwrap_or_default();
+            let name = decoded_name(leaf, true, release.filename.len());
+            name.is_some_and(|name| {
+                let expected = if expected.is_empty() { &name } else { expected };
+                generated_route(b"akirabox", url.to_bytes(), expected)
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn link_page_signed_filename(url: &CStr, capacity: usize) -> Option<Vec<u8>> {
+    let name = disposition_name(url.to_bytes(), capacity)?;
+    viking_storage(url.to_bytes(), &name, capacity).then_some(name)
 }
 
 fn link_url(release: &Release, test: bool) -> &CStr {
@@ -759,6 +849,8 @@ unsafe extern "C" fn provider_torbox_url(
         && release.url[0] != 0
     {
         text(&release.url)
+    } else if text(&release.source) == c"link" && release.browser_url[0] != 0 {
+        text(&release.browser_url)
     } else {
         link_url(release, unsafe { orbit_backend_test_mode() })
     };
@@ -777,4 +869,35 @@ unsafe extern "C" fn provider_torbox_url(
         }
     }
     url.as_ptr()
+}
+
+#[cfg(test)]
+mod link_page_tests {
+    use super::*;
+    use crate::backend::links::page_release;
+
+    #[test]
+    fn pasted_provider_pages_accept_only_their_own_generated_route() {
+        let viking = page_release(c"https://vik1ngf1le.online/f/kktIQt2AM6").unwrap();
+        assert!(link_page_capture(
+            &viking,
+            c"https://vik1ngf1le.online/d/kktIQt2AM6/CODENAME-VICE-Compressed.7z"
+        ));
+        assert!(!link_page_capture(
+            &viking,
+            c"https://vik1ngf1le.online/d/AAAAAAAAAA/CODENAME-VICE-Compressed.7z"
+        ));
+        let signed = c"https://orbit.s3.bhs.io.cloud.ovh.net/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key&X-Amz-Date=20261201T000000Z&X-Amz-SignedHeaders=host&X-Amz-Signature=abc&response-content-disposition=attachment%3B%20filename%3D%22CODENAME-VICE-Compressed.7z%22";
+        assert!(link_page_capture(&viking, signed));
+        assert_eq!(link_page_signed_filename(signed, 256).as_deref(), Some(b"CODENAME-VICE-Compressed.7z".as_slice()));
+        let akira = page_release(c"https://akirabox.to/k0emb954lGVb/file").unwrap();
+        assert!(link_page_capture(
+            &akira,
+            c"https://akirabox.to/download/k0emb954lGVb/CODENAME-VICE-Compressed.7z"
+        ));
+        assert!(!link_page_capture(
+            &akira,
+            c"https://akirabox.to/download/AAAAAAAAAAAA/CODENAME-VICE-Compressed.7z"
+        ));
+    }
 }

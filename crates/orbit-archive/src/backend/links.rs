@@ -5,6 +5,8 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -14,6 +16,8 @@ use super::{
     extract::copy_text,
     json::{self, Json},
     provider_network::{Part, Url},
+    remote_metadata::{FileMetadata, Status},
+    remote_url::browser_provider,
     queue_link::{job_can_replace_link, job_is_pasted_link, job_replace_link_locked},
     release::{Release, set, text},
     remote_release::hex,
@@ -43,11 +47,31 @@ unsafe extern "C" {
         drive: *const c_void,
         etag: *const c_char,
         modified: *const c_char,
+        torbox: bool,
         error: *mut c_char,
         cap: usize,
         job: *mut *mut c_void,
     ) -> c_int;
     fn random_hex(out: *mut c_char, bytes: usize);
+    fn debrid_link_covered_locked(release: *const Release) -> bool;
+    fn remote_pspkg_provider_metadata(
+        url: *const c_char,
+        cancel: Option<&AtomicBool>,
+        metadata: *mut FileMetadata,
+    ) -> bool;
+    fn browser_action(input: *const Json, error: *mut c_char, cap: usize) -> c_int;
+    fn browser_status() -> *mut Json;
+    fn provider_capture_url(release: *const Release, url: *const c_char) -> bool;
+    fn job_complete_provider_link_locked(
+        job: *mut c_void,
+        release: *const Release,
+        etag: *const c_char,
+        modified: *const c_char,
+        error: *mut c_char,
+        cap: usize,
+    ) -> c_int;
+    fn orbit_browser_queue_storage_locked() -> *const c_void;
+    fn orbit_browser_queue_record_locked(job: *const c_void);
     fn OPENSSL_cleanse(data: *mut c_void, length: usize);
 }
 
@@ -78,6 +102,23 @@ fn allowed_link(url: &CStr) -> Option<super::provider_network::Component> {
         scheme.as_ref() == c"https"
     };
     allowed.then_some(host)
+}
+
+fn provider_page(url: &CStr) -> bool {
+    matches!(browser_provider(url.to_bytes()).to_bytes(), b"vikingfile" | b"akirabox")
+}
+
+pub(super) fn page_release(url: &CStr) -> Option<Release> {
+    if allowed_link(url).is_none() || !provider_page(url) {
+        return None;
+    }
+    let mut release = Release::empty();
+    set(&mut release.id, &link_id(url));
+    set(&mut release.source, b"link");
+    set(&mut release.url, url.to_bytes());
+    set(&mut release.browser_url, url.to_bytes());
+    set(&mut release.title, b"Download from links");
+    Some(release)
 }
 
 #[unsafe(no_mangle)]
@@ -246,6 +287,92 @@ fn classify_release(release: &mut Release) {
     release.archive_unverified = !compression.is_empty();
 }
 
+pub(super) fn probe_captured(
+    release: &mut Release,
+    cancel: &AtomicBool,
+    etag: &mut [c_char; 256],
+    modified: &mut [c_char; 128],
+    error: &mut [c_char; 256],
+) -> bool {
+    if !unsafe { provider_capture_url(release, release.url.as_ptr()) } {
+        set(error, b"This file does not belong to the selected provider page.");
+        return false;
+    }
+    let mut probe = Probe(unsafe { std::mem::zeroed() });
+    if unsafe {
+        transfer_probe_link(
+            release,
+            cancel,
+            &mut probe.0,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    } != 0
+    {
+        return false;
+    }
+    let name = super::providers::link_page_signed_filename(text(&release.url), FILENAME_LIMIT)
+        .map(|name| clean_name(&name, FILENAME_LIMIT))
+        .unwrap_or_else(|| {
+            filename(
+                text(&probe.0.disposition),
+                text(&probe.0.final_url),
+                text(&release.url),
+                FILENAME_LIMIT,
+            )
+        });
+    set(&mut release.filename, &name);
+    set(&mut release.title, &name);
+    release.size = probe.0.size;
+    classify_release(release);
+    *etag = probe.0.etag;
+    *modified = probe.0.modified;
+    true
+}
+
+pub(super) fn commit_captured(
+    release: &Release,
+    queued: &CStr,
+    etag: &CStr,
+    modified: &CStr,
+    error: &mut [c_char; 256],
+) -> c_int {
+    let mut job = if queued.is_empty() {
+        ptr::null_mut()
+    } else {
+        unsafe { job_find(queued.as_ptr()) }
+    };
+    let code = if queued.is_empty() {
+        unsafe {
+            job_create_link_locked(
+                release,
+                orbit_browser_queue_storage_locked(),
+                etag.as_ptr(),
+                modified.as_ptr(),
+                false,
+                error.as_mut_ptr(),
+                error.len(),
+                &mut job,
+            )
+        }
+    } else {
+        unsafe {
+            job_complete_provider_link_locked(
+                job,
+                release,
+                etag.as_ptr(),
+                modified.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        }
+    };
+    if matches!(code, 200 | 201) {
+        unsafe { orbit_browser_queue_record_locked(job) };
+    }
+    code
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn link_kind(release: *mut Release) {
     classify_release(unsafe { &mut *release });
@@ -267,13 +394,12 @@ fn valid_release(release: &Release) -> bool {
         || !valid_text(title)
         || name.is_empty()
         || name.len() > FILENAME_LIMIT
-        || release.size < 1
+        || (release.size < 1 && release.browser_url[0] == 0)
         || [
             release.title_id[0],
             release.game_id[0],
             release.platform[0],
             release.sha256[0],
-            release.browser_url[0],
             release.addon_id[0],
             release.base_game_id[0],
             release.base_title[0],
@@ -290,6 +416,16 @@ fn valid_release(release: &Release) -> bool {
         || clean_name(name, FILENAME_LIMIT) != name
     {
         return false;
+    }
+    if release.browser_url[0] != 0 {
+        let page = text(&release.browser_url);
+        if !provider_page(page)
+            || allowed_link(page).is_none()
+            || (text(&release.url) != page
+                && !super::providers::link_page_capture(release, text(&release.url)))
+        {
+            return false;
+        }
     }
     let (compression, format) = classification(name);
     // Earlier queues used the generic File label for these image and package extensions.
@@ -398,7 +534,7 @@ struct Request {
 
 static WORKER: Worker<Request, Batch> = Worker::new(Batch::EMPTY);
 
-fn add(target: &Target, release: &Release, probe: &LinkProbe, error: &mut [c_char]) -> *mut c_void {
+fn add(target: &Target, release: &Release, probe: &LinkProbe, torbox: bool, error: &mut [c_char]) -> *mut c_void {
     match target {
         Target::Replace(id) => {
             let job = unsafe { job_find(id.as_ptr()) };
@@ -430,6 +566,7 @@ fn add(target: &Target, release: &Release, probe: &LinkProbe, error: &mut [c_cha
                         drive,
                         probe.etag.as_ptr(),
                         probe.modified.as_ptr(),
+                        torbox,
                         error.as_mut_ptr(),
                         error.len(),
                         &mut job,
@@ -449,10 +586,118 @@ fn add(target: &Target, release: &Release, probe: &LinkProbe, error: &mut [c_cha
     }
 }
 
+fn try_torbox_page(item: &mut Item, page: &CStr, target: &Target, cancel: &AtomicBool) -> bool {
+    let Target::Drive(_, _) = target else { return false; };
+    let Some(mut release) = page_release(page).map(Candidate) else { return false; };
+    let covered = {
+        let _lock = OrbitLock::acquire();
+        unsafe { debrid_link_covered_locked(&release.0) }
+    };
+    if !covered || cancel.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut metadata = FileMetadata::EMPTY;
+    if !unsafe { remote_pspkg_provider_metadata(page.as_ptr(), Some(cancel), &mut metadata) }
+        || metadata.filename[0] == 0
+        || metadata.status == Status::Unsupported
+    {
+        return false;
+    }
+    let name = clean_name(text(&metadata.filename).to_bytes(), FILENAME_LIMIT);
+    if name == b"download" || name.is_empty() {
+        return false;
+    }
+    set(&mut release.0.filename, &name);
+    set(&mut release.0.title, &name);
+    // TorBox supplies an exact size before transfer. Page sizes may be rounded.
+    release.0.size = if metadata.exact { metadata.size } else { 0 };
+    classify_release(&mut release.0);
+    if !valid_release(&release.0) {
+        return false;
+    }
+    let probe = Probe(unsafe { std::mem::zeroed() });
+    let mut error = [0; 256];
+    let job = {
+        let _lock = OrbitLock::acquire();
+        if unsafe { orbit_queue_stopping() } || cancel.load(Ordering::SeqCst) {
+            ptr::null_mut()
+        } else {
+            add(target, &release.0, &probe.0, true, &mut error)
+        }
+    };
+    if job.is_null() {
+        return false;
+    }
+    let id = unsafe { CStr::from_ptr(orbit_http_download_id(job)) };
+    set(&mut item.job, id.to_bytes());
+    set(&mut item.filename, &name);
+    item.report(c"queued", /* i18n */ c"Added to Downloads via TorBox.");
+    true
+}
+
+fn browser_page(item: &mut Item, page: &CStr, target: &Target, cancel: &AtomicBool) {
+    let Target::Drive(storage, _) = target else {
+        item.report(c"failed", /* i18n */ c"Paste a fresh direct file link for this download.");
+        return;
+    };
+    let request = unsafe { json::cJSON_CreateObject() };
+    unsafe {
+        json::add_text(request, c"action", c"link");
+        json::add_text(request, c"url", page);
+        json::add_text(request, c"storageId", text(storage));
+        json::add_text(request, c"returnTarget", c"browser");
+    }
+    let mut error = [0; 256];
+    let code = unsafe { browser_action(request, error.as_mut_ptr(), error.len()) };
+    unsafe { json::cJSON_Delete(request) };
+    if code != 202 {
+        item.report(c"failed", text(&error));
+        return;
+    }
+    let started = unsafe { browser_status() };
+    let session = unsafe { json::text(started, c"id") }.to_owned();
+    unsafe { json::cJSON_Delete(started) };
+    item.report(c"checking", /* i18n */ c"Complete provider verification if shown, then wait.");
+    for _ in 0..1_800 {
+        if cancel.load(Ordering::SeqCst) {
+            item.report(c"failed", STOPPING);
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+        let status = unsafe { browser_status() };
+        let same = session == unsafe { json::text(status, c"id") };
+        let state = unsafe { json::text(status, c"state") }.to_owned();
+        let message = unsafe { json::text(status, c"message") }.to_owned();
+        let job = unsafe { json::text(status, c"jobId") }.to_owned();
+        unsafe { json::cJSON_Delete(status) };
+        if !same {
+            item.report(c"failed", /* i18n */ c"Provider verification changed. Try this link again.");
+            return;
+        }
+        if state == c"queued" {
+            set(&mut item.job, job.to_bytes());
+            item.report(c"queued", /* i18n */ c"Added to Downloads.");
+            return;
+        }
+        if matches!(state.to_bytes(), b"failed" | b"cancelled") {
+            item.report(c"failed", &message);
+            return;
+        }
+    }
+    item.report(c"failed", /* i18n */ c"Provider verification timed out. Try this link again.");
+}
+
 fn check(item: &mut Item, url: SignedUrl, target: &Target, cancel: &AtomicBool) {
     let mut release = Candidate(Release::empty());
     release.0.url.copy_from_slice(&url.0);
     drop(url);
+    if provider_page(text(&release.0.url)) {
+        let page = text(&release.0.url).to_owned();
+        if !try_torbox_page(item, &page, target, cancel) {
+            browser_page(item, &page, target, cancel);
+        }
+        return;
+    }
     set(&mut release.0.source, b"link");
     set(&mut release.0.id, b"link-check");
     let mut error = [0; 256];
@@ -498,7 +743,7 @@ fn check(item: &mut Item, url: SignedUrl, target: &Target, cancel: &AtomicBool) 
         }
         ptr::null_mut()
     } else {
-        add(target, &release.0, &probe.0, &mut error)
+        add(target, &release.0, &probe.0, false, &mut error)
     };
     if job.is_null() {
         item.report(c"failed", text(&error));
@@ -759,5 +1004,22 @@ mod tests {
             link_id(c"https://example.com/file.pkg"),
             b"link-2cfd9055038bd277"
         );
+    }
+
+    #[test]
+    fn provider_pages_keep_a_valid_link_identity_for_torbox_and_direct_fallback() {
+        for page in [
+            c"https://vik1ngf1le.online/f/kktIQt2AM6",
+            c"https://akirabox.to/k0emb954lGVb/file",
+        ] {
+            let mut release = page_release(page).expect("supported provider page");
+            set(&mut release.filename, b"CODENAME-VICE-Compressed.7z");
+            set(&mut release.title, b"CODENAME-VICE-Compressed.7z");
+            classify_release(&mut release);
+            assert!(valid_release(&release));
+            assert_eq!(release.size, 0);
+        }
+        assert!(page_release(c"https://example.com/f/kktIQt2AM6").is_none());
+        assert!(page_release(c"https://akirabox.to/k0emb954lGVb/file#bad").is_none());
     }
 }

@@ -183,6 +183,23 @@ fn plain(bytes: &[u8], name: bool) -> bool {
         })
 }
 
+fn cookie_expiry(expires: i64, session: c_int, now: i64) -> Option<i64> {
+    match session {
+        1 => Some(0),
+        0 => {
+            let last = now.saturating_add(MAX_AGE);
+            if now < expires && expires <= last {
+                return Some(expires);
+            }
+            // PS5 WebKit's Cookie table stores persistent expiry in Unix
+            // milliseconds. Older fixtures and other browsers use seconds.
+            let seconds = expires / 1000;
+            (now < seconds && seconds <= last).then_some(seconds)
+        }
+        _ => None,
+    }
+}
+
 struct Cookie<'a> {
     name: &'a [u8],
     value: &'a [u8],
@@ -211,11 +228,7 @@ impl<'a> Cookie<'a> {
         {
             return None;
         }
-        let expires = match session {
-            1 => 0,
-            0 if (now < expires && expires <= now.saturating_add(MAX_AGE)) => expires,
-            _ => return None,
-        };
+        let expires = cookie_expiry(expires, session, now)?;
         Some(Self {
             name,
             value,
@@ -373,6 +386,16 @@ pub(super) extern "C" fn pspkg_apply_browser_cookies(curl: *mut c_void, user: c_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_webkit_millisecond_expiry_and_second_expiry() {
+        let now = 1_796_139_557;
+        assert_eq!(cookie_expiry(now + 3600, 0, now), Some(now + 3600));
+        assert_eq!(cookie_expiry((now + 3600) * 1000, 0, now), Some(now + 3600));
+        assert_eq!(cookie_expiry((now - 1) * 1000, 0, now), None);
+        assert_eq!(cookie_expiry((now + MAX_AGE + 1) * 1000, 0, now), None);
+        assert_eq!(cookie_expiry(0, 1, now), Some(0));
+    }
 
     #[test]
     fn admits_only_the_named_domains_and_provider_cookies() {

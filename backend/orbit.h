@@ -281,7 +281,7 @@ int job_create_pspkg_torbox_locked(const Release *release, const Storage *destin
                                    char *error, size_t cap, Job **result);
 /* A file from a pasted link (links.c), checked by transfer_probe_link. */
 int job_create_link_locked(const Release *release, const Storage *destination,
-                           const char *etag, const char *modified, char *error,
+                           const char *etag, const char *modified, bool torbox, char *error,
                            size_t cap, Job **result);
 /* A paused or failed link download that can take a fresh link and keep its partial. */
 bool job_can_replace_link(const Job *job);

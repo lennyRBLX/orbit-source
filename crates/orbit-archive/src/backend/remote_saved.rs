@@ -166,6 +166,7 @@ pub(super) fn filename_matches(r: &Release, name: &[u8]) -> bool {
 pub(super) unsafe extern "C" fn job_needs_browser(release: *const Release) -> bool {
     unsafe {
         (&*release).pending()
+            || (text(&(&*release).source) == c"link" && (&*release).browser_url[0] != 0)
             || (!provider_supported(release.cast()) && provider_browser_supported(release.cast()))
     }
 }

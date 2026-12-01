@@ -47,6 +47,12 @@ unsafe extern "C" {
     fn provider_capture_url(release: *const Release, url: *const c_char) -> bool;
     fn source_enabled_locked(release: *const c_void) -> bool;
     fn link_url_allowed(url: *const c_char) -> bool;
+    fn job_assign_remote_file_locked(
+        job: *mut c_void,
+        release: *const Release,
+        error: *mut c_char,
+        cap: usize,
+    ) -> bool;
 }
 
 impl LinkJob {
@@ -140,6 +146,50 @@ pub(super) unsafe fn job_is_pasted_link(job: *const c_void) -> bool {
 #[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn job_can_replace_link(job: *const c_void) -> bool {
     !job.is_null() && unsafe { orbit_queue_link(job) }.can_replace()
+}
+
+#[unsafe(no_mangle)]
+pub(super) unsafe extern "C" fn job_complete_provider_link_locked(
+    job: *mut c_void,
+    file: *const Release,
+    etag: *const c_char,
+    modified: *const c_char,
+    error: *mut c_char,
+    cap: usize,
+) -> c_int {
+    let fail = |message: &[u8]| {
+        unsafe { copy_text(error, cap, message) };
+        409
+    };
+    if !save_allowed() || job.is_null() || file.is_null() {
+        return fail(b"This provider download is no longer available.");
+    }
+    let view = unsafe { orbit_queue_link(job) };
+    let file = unsafe { &*file };
+    if text(&view.release().source) != c"link"
+        || view.release().browser_url[0] == 0
+        || view.status() != b"verifying"
+        || unsafe { CStr::from_ptr(view.delivery) } != c"direct"
+        || view.release().id() != file.id()
+        || (view.total > 0 && view.total != file.size)
+        || file.size <= 0
+        || unsafe { CStr::from_ptr(view.filename) } != text(&file.filename)
+        || !unsafe { provider_capture_url(view.release, file.url.as_ptr()) }
+    {
+        return fail(b"The provider returned a different file. The download was kept for retry.");
+    }
+    if view.total == 0
+        && !unsafe { job_assign_remote_file_locked(job, file, error, cap) }
+    {
+        return 409;
+    }
+    let view = unsafe { orbit_queue_link(job) };
+    let (etag, modified) = unsafe { (CStr::from_ptr(etag), CStr::from_ptr(modified)) };
+    if view.commit(job, file, etag, modified) {
+        200
+    } else {
+        fail(b"Could not persist the queue.")
+    }
 }
 
 #[unsafe(no_mangle)]
