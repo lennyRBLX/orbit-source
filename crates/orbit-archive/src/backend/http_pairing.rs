@@ -256,11 +256,6 @@ impl Pairing {
     }
 }
 
-pub(super) fn confirm_code(code: &CStr) -> Result<(), c_int> {
-    let _lock = OrbitLock::acquire();
-    unsafe { orbit_http_pairing_state() }.validate_code(code, now())
-}
-
 fn pair(code: &CStr) -> Result<Secret, c_int> {
     let _lock = OrbitLock::acquire();
     let state = unsafe { orbit_http_pairing_state() };

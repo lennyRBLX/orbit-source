@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn orbit_state_job_limit() -> usize;
     fn orbit_queue_action_count() -> usize;
     fn random_hex(output: *mut c_char, bytes: usize);
+    fn orbit_service_log(message: *const c_char, is_error: bool);
 }
 
 const MAX_STATE_BYTES: usize = 1024 * 1024;
@@ -46,13 +47,14 @@ impl Drop for Document {
 }
 
 fn preserve_legacy(directory: RawFd, bytes: &[u8]) -> io::Result<()> {
+    preserve_copy(directory, bytes, "state-before-buffered")
+}
+
+fn preserve_copy(directory: RawFd, bytes: &[u8], prefix: &str) -> io::Result<()> {
     let mut nonce = [0; 17];
     unsafe { random_hex(nonce.as_mut_ptr(), 8) };
     let nonce = unsafe { CStr::from_ptr(nonce.as_ptr()) };
-    let name = CString::new(format!(
-        "state-before-buffered-{}.json",
-        nonce.to_string_lossy()
-    ))
+    let name = CString::new(format!("{prefix}-{}.json", nonce.to_string_lossy()))
     .map_err(io::Error::other)?;
     let fd = fs::open_at(
         directory,
@@ -95,11 +97,37 @@ fn restore(directory: RawFd) -> Result<(), ()> {
         preserve_legacy(directory, &bytes[..bytes.len() - 1]).map_err(|_| ())?;
         unsafe { orbit_state_legacy_backup_created() };
     }
-    restore_settings(document.0).ok_or(())?;
+    if restore_settings(document.0).is_none() {
+        log(c"Saved settings could not be read. Preserving state for recovery.");
+        return Err(());
+    }
+    // One download this version cannot read must not stop Orbit from starting.
+    // Keep a copy of the original file, skip that row and start without it.
+    let mut rejected = 0;
     for job in children(member(document.0, c"jobs")) {
-        restore_job(job, schema).ok_or(())?;
+        if restore_job(job, schema).is_none() {
+            rejected += 1;
+            let field = |key| unsafe { json::text(job, key) }.to_string_lossy();
+            let message = format!(
+                "Skipped a saved download Orbit cannot restore: id={} release={} status={}",
+                field(c"id"),
+                field(c"releaseId"),
+                field(c"status"),
+            );
+            if let Ok(message) = CString::new(message) {
+                log(&message);
+            }
+        }
+    }
+    if rejected != 0 {
+        preserve_copy(directory, &bytes[..bytes.len() - 1], "state-skipped-downloads")
+            .map_err(|_| ())?;
     }
     Ok(())
+}
+
+fn log(message: &CStr) {
+    unsafe { orbit_service_log(message.as_ptr(), true) };
 }
 
 #[unsafe(no_mangle)]
@@ -466,7 +494,10 @@ fn restore_job(job: *const Json, schema: c_int) -> Option<()> {
     slot.received = saved_number(job, c"received");
     let ranges = member(job, c"rangeReceived");
     let has_data = slot.received != 0 || !ranges.is_null() || text(&slot.status) == c"complete";
-    if (slot.browser_pending && has_data)
+    // A pasted provider-page link keeps its partial file while the page is
+    // verified again for a fresh link, so its data stays valid.
+    let link_page = text(&release.source) == c"link" && release.browser_url[0] != 0;
+    if (slot.browser_pending && has_data && !link_page)
         || (page_pending
             && ((release.filename[0] == 0 && has_data)
                 || (!mirror && !first_mirror && !slot.browser_pending && !saved.torbox)))

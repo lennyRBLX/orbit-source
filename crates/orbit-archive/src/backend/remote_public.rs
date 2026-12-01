@@ -1,6 +1,6 @@
 //! Public PSPKG discovery and provider route selection.
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, CString, c_char, c_void},
     ptr,
     sync::atomic::AtomicBool,
 };
@@ -11,7 +11,7 @@ use super::{
     json::Json,
     provider_network::public_url,
     release::{Release, text},
-    remote_fetch::{OwnedResponse, PageOptions, Response},
+    remote_fetch::{FetchOptions, OwnedResponse, PageOptions, Response},
     remote_file::write_bytes,
     remote_handoff::orbit_remote_rootz_metadata,
     remote_html::{Html, page_metadata},
@@ -49,17 +49,56 @@ pub(super) unsafe extern "C" fn remote_pspkg_public_fields(
     cancel: Option<&AtomicBool>,
     public_links: *mut *mut Json,
 ) -> *mut Json {
+    unsafe { public_fields(url, status, cancel, public_links, ptr::null_mut()) }
+}
+
+/// Reads the PSPKG page with the cookies the console browser earned by
+/// passing the provider's verification. `session` is an exclusive curl
+/// handle that already holds those cookies.
+pub(super) unsafe fn remote_pspkg_verified_fields(
+    url: *const c_char,
+    session: *mut c_void,
+    status: *mut Status,
+    cancel: Option<&AtomicBool>,
+    public_links: *mut *mut Json,
+) -> *mut Json {
+    unsafe { public_fields(url, status, cancel, public_links, session) }
+}
+
+unsafe fn public_fields(
+    url: *const c_char,
+    status: *mut Status,
+    cancel: Option<&AtomicBool>,
+    public_links: *mut *mut Json,
+    session: *mut c_void,
+) -> *mut Json {
     let url = unsafe { CStr::from_ptr(url) };
     let fixture = fixture(url);
     let url = fixture.as_deref().unwrap_or(url);
-    let result = OwnedResponse::public(
-        url,
-        cancel,
-        PageOptions {
-            metadata_only: true,
-            ..PageOptions::default()
-        },
-    );
+    let result = if session.is_null() {
+        OwnedResponse::public(
+            url,
+            cancel,
+            PageOptions {
+                metadata_only: true,
+                ..PageOptions::default()
+            },
+        )
+    } else {
+        unsafe {
+            OwnedResponse::fetch(
+                url,
+                FetchOptions {
+                    cancel,
+                    page_token: None,
+                    session,
+                    post: None,
+                    referer: None,
+                    sensitive: true,
+                },
+            )
+        }
+    };
     let response = result.response();
     let challenged = challenge(response);
     let status_value = if challenged {

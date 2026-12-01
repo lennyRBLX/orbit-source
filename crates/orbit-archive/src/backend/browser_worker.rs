@@ -503,7 +503,7 @@ fn download(work: Work, mut lock: OrbitLock) {
         };
         lock = OrbitLock::acquire();
         let current = Work::locked();
-        if captured && validated && current.active() && selected(&current) {
+        let committed = captured && validated && current.active() && selected(&current) && {
             let code = commit_captured(
                 &download.release.0,
                 current.queued(),
@@ -511,11 +511,23 @@ fn download(work: Work, mut lock: OrbitLock) {
                 text(&download.modified),
                 &mut download.error.0,
             );
-            if matches!(code, 200 | 201) {
-                state(c"queued", QUEUED);
-            } else {
-                state(c"failed", download.error.text());
-            }
+            matches!(code, 200 | 201)
+        };
+        if committed {
+            state(c"queued", QUEUED);
+        } else if !current.queued().is_empty() {
+            // A queued provider-page job is still "verifying". Settle it as
+            // paused, cancelled or failed so Downloads can act on it again.
+            queue::finish_locked(
+                &current,
+                &download.release.0,
+                c"",
+                c"",
+                &mut download.error,
+                false,
+            );
+        } else if captured && validated && current.active() && selected(&current) {
+            state(c"failed", download.error.text());
         } else if current.cancelled() {
             state(c"cancelled", c"Verification cancelled. No download was added.");
         } else {

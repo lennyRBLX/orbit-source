@@ -55,7 +55,6 @@ unsafe extern "C" {
     fn orbit_state_wake_workers_locked();
     fn state_save_locked() -> c_int;
     fn job_find(id: *const c_char) -> *mut c_void;
-    fn zero_link_busy() -> bool;
     fn links_busy() -> bool;
     fn space_busy() -> bool;
     fn packages_status() -> *mut Json;
@@ -468,7 +467,7 @@ fn files_busy(status: *const Json) -> bool {
 }
 
 fn background_busy() -> bool {
-    let mut busy = unsafe { zero_link_busy() || links_busy() || space_busy() };
+    let mut busy = unsafe { links_busy() || space_busy() };
     // Probe each status source outside orbit.mutex. These calls take their own locks.
     for (status, check) in [
         (

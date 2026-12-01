@@ -3,7 +3,9 @@ use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 use super::{
     extract::copy_text,
     json::{self, Json},
-    queue_storage::{job_delete_partial_locked, orbit_queue_job_removable, partial_name},
+    queue_storage::{
+        job_delete_partial_locked, job_unstarted_locked, orbit_queue_job_removable, partial_name,
+    },
     state_lock::{JobSnapshot, OrbitLock, orbit_job_replace_slot_locked},
     storage::storage_rebind_locked,
 };
@@ -140,11 +142,12 @@ struct ActionJob {
     awaiting_replacement: bool,
     history_removing: bool,
     retry_worker: bool,
+    browser_pending: bool,
 }
 
 unsafe extern "C" {
     fn orbit_queue_action_job(job: *mut c_void) -> ActionJob;
-    fn orbit_queue_cancel_browser(job: *mut c_void);
+    fn orbit_queue_cancel_browser(job: *mut c_void) -> bool;
     fn orbit_queue_stopping() -> bool;
     fn orbit_queue_action_count() -> usize;
     fn orbit_queue_action_at(index: usize) -> *mut c_void;
@@ -357,6 +360,46 @@ unsafe fn forget_job(job: *mut c_void) -> bool {
     false
 }
 
+#[repr(C)]
+struct Failure {
+    status: *const c_char,
+    error: *const c_char,
+    received: i64,
+}
+
+unsafe extern "C" {
+    fn orbit_queue_failure(job: *const c_void) -> Failure;
+}
+
+/// Messages for a file that cannot fit on its drive before any byte is written.
+fn no_space_error(message: &[u8]) -> bool {
+    const NEEDLES: [&[u8]; 3] = [
+        b"Not enough free space to finish this download",
+        b"Not enough space after unfinished downloads",
+        b"Not enough free space after queued downloads",
+    ];
+    NEEDLES
+        .iter()
+        .any(|needle| message.windows(needle.len()).any(|window| window == *needle))
+}
+
+/// Removes a failed download that never wrote data because its drive is full.
+/// Nothing is lost: there is no partial file, and keeping the row would only
+/// block its filename. The caller holds orbit.mutex.
+pub(super) unsafe fn drop_unstarted_no_space_locked(job: *mut c_void) -> bool {
+    if job.is_null() {
+        return false;
+    }
+    let failure = unsafe { orbit_queue_failure(job) };
+    let status = unsafe { CStr::from_ptr(failure.status) }.to_bytes();
+    let error = unsafe { CStr::from_ptr(failure.error) }.to_bytes();
+    status == b"error"
+        && failure.received <= 0
+        && no_space_error(error)
+        && unsafe { job_unstarted_locked(job) }
+        && unsafe { forget_job(job) }
+}
+
 #[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn history_clear_locked(
     input: *const Json,
@@ -423,12 +466,18 @@ pub(super) unsafe extern "C" fn job_action_locked(
     if view.history_removing {
         return reply.conflict(c"Wait for file removal to finish.");
     }
-    unsafe { orbit_queue_cancel_browser(job) };
+    let browser_owned = unsafe { orbit_queue_cancel_browser(job) };
     if unsafe { orbit_queue_stopping() } {
         return reply.fail(503, c"Orbit is stopping. Reconnect after restarting it.");
     }
     let status = unsafe { CStr::from_ptr(view.status) }.to_bytes();
-    let active = unsafe { orbit_queue_active(view.status, view.retry_worker) };
+    // A provider-page verification that no browser session owns any more has
+    // no worker left to observe the cancel flag, so it is stopped here.
+    let orphaned = status == b"verifying"
+        && view.browser_pending
+        && !view.retry_worker
+        && !browser_owned;
+    let active = !orphaned && unsafe { orbit_queue_active(view.status, view.retry_worker) };
     if history {
         if action_text == b"remove" {
             unsafe { storage_rebind_locked(job) };
@@ -458,7 +507,7 @@ pub(super) unsafe extern "C" fn job_action_locked(
             return unsafe { reorder(job, &view, action_text == b"move-up", &reply) };
         }
         b"pause" => {
-            if !active && !matches!(status, b"queued" | b"retrying") {
+            if !active && !orphaned && !matches!(status, b"queued" | b"retrying") {
                 return reply.conflict(c"This job is not running.");
             }
             unsafe {

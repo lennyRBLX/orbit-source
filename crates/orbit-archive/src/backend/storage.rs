@@ -661,23 +661,6 @@ pub(super) fn open_drive_path(
     )
 }
 
-pub(super) fn open_existing_home(
-    id: &CStr,
-    root: &CStr,
-    device: u64,
-    inode: u64,
-) -> io::Result<OwnedFd> {
-    open_home(
-        &Identity {
-            storage: id.as_ptr(),
-            root: root.as_ptr(),
-            device,
-            inode,
-        },
-        false,
-    )
-}
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn orbit_files_open_place(
     id: *const c_char,

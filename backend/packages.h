@@ -2,7 +2,7 @@
 #define ORBIT_PACKAGES_H
 #include "orbit.h"
 #include <curl/curl.h>
-/* Receipts are created only after a download/receiver has published its files. */
+/* Receipts are created only after a download has published its files. */
 void packages_init(void);
 int packages_start(void);
 void packages_stop(void);
@@ -15,7 +15,6 @@ bool packages_registered_source(const char *origin, const char *source);
 cJSON *packages_for_download(const char *origin);
 cJSON *packages_status(void);
 cJSON *packages_remove_files(const cJSON *input, int *code, char *error, size_t cap);
-int packages_stream(const cJSON *input, const char *peer, char *error, size_t cap);
 int packages_action(const cJSON *input, char *error, size_t cap);
 int packages_download_action(const char *origin, const char *action, char *error, size_t cap);
 bool packages_path_busy(const char *path);
@@ -37,7 +36,6 @@ bool package_platform_available(bool stream);
 int package_platform_submit(const char *source, const char *name, int64_t size,
                             int64_t *job, char token[33], char *error, size_t cap);
 int package_platform_poll(int64_t job, bool stream, const char *source, PackageProgress *result);
-bool package_platform_stream(const char *url, int64_t total, const char token[33]);
 bool shadowmount_package_support(bool stream);
 int shadowmount_port(void);
 cJSON *shadowmount_request_with_handle(CURL *c, int port, const char *route, const char *body,

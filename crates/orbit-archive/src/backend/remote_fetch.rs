@@ -8,6 +8,7 @@ use std::{
 use crate::pspkg::fixture_origin_allowed;
 
 use super::{
+    browser_agent::{agent_for, browser_agent},
     content_range,
     provider_network::{DISALLOW_USER, Part, Url, public_url},
     public_feed::orbit_user_agent,
@@ -114,10 +115,11 @@ impl Response<'_> {
             html_only: self.html_only,
             expect_json: !self.pspkg_session.is_null() && post.is_some(),
         };
+        let browser = browser_agent();
         let options = ProviderRequest {
             url,
             protocols: protocols(url, self.direct, fixture_origin_allowed()),
-            agent: orbit_user_agent(),
+            agent: agent_for(url, &browser, orbit_user_agent()),
             headers: page_token,
             post,
             referer,

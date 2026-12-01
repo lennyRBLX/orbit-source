@@ -207,6 +207,11 @@ pub(super) fn finish_locked(
         };
         set_status(job, status, Some(message));
         state(c"failed", message);
+        if unsafe { super::super::super::queue::drop_unstarted_no_space_locked(job) } {
+            // The row was removed and saved; only wake the queue.
+            unsafe { orbit_state_wake_workers_locked() };
+            return;
+        }
     } else {
         set_status(job, status, None);
         state(c"cancelled", /* i18n */ c"Verification cancelled");
@@ -315,17 +320,20 @@ pub(super) fn recover_locked(selected: &Release, route: &Release) -> bool {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn browser_job_changed_locked(id: *const c_char) {
+unsafe extern "C" fn browser_job_changed_locked(id: *const c_char) -> bool {
     let work = Work::locked();
     if !unsafe { orbit_browser_queue_admission_locked() }.busy {
-        return;
+        return false;
     }
+    let mut owned = false;
     let changed = unsafe { CStr::from_ptr(id) };
     let refresh = unsafe { CStr::from_ptr(orbit_browser_worker_job_id(work.refresh)) };
     if !refresh.is_empty() && refresh == changed {
+        owned = true;
         unsafe { orbit_browser_cancel_locked() };
     }
     if !work.queued().is_empty() && work.queued() == changed {
+        owned = true;
         let job = unsafe { job_find(id) };
         if !job.is_null() {
             let row = unsafe { orbit_browser_worker_job_locked(job) };
@@ -334,6 +342,7 @@ unsafe extern "C" fn browser_job_changed_locked(id: *const c_char) {
             }
         }
     }
+    owned
 }
 
 #[cfg(test)]

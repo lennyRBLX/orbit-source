@@ -563,7 +563,7 @@ impl Output for Inspection<'_> {
                 .ok_or(INVALID)?;
             self.files.try_reserve(1).map_err(|_| {
                 Failure::Decoder(
-                    "Not enough memory to inspect this archive. Use Orbit Zero on a computer.",
+                    "Not enough memory to inspect this archive.",
                 )
             })?;
             self.files

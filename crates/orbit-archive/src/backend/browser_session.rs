@@ -9,7 +9,7 @@ use super::release::{Release, set, text};
 use super::remote_saved::remote_link_host;
 use super::links::page_release;
 use super::state_lock::OrbitLock;
-use super::zero_link::with_drive_locked;
+use super::link_drive::with_drive_locked;
 
 #[path = "browser_lifecycle.rs"]
 pub(super) mod lifecycle;

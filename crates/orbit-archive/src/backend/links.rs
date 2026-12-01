@@ -25,8 +25,8 @@ use super::{
     state_lock::OrbitLock,
     text::valid_text,
     transfer_probe::{LinkProbe, transfer_probe_link},
-    zero_link::{DriveIdentity, SignedUrl, with_drive_locked},
-    zero_worker::{SubmitError, Worker},
+    link_drive::{DriveIdentity, SignedUrl, with_drive_locked},
+    link_worker::{SubmitError, Worker},
 };
 
 const MAX_LINKS: usize = 20;

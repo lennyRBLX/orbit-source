@@ -27,7 +27,6 @@ use crate::backend::{
     fs,
     json::{self, Json},
     provider_network::{Part, Url},
-    receive_disk::hex_digest,
     release::{Release, set, text},
     transfer_curl::{Easy, Headers, effective, orbit_transfer_head},
     transfer_http::strong_etag,
@@ -387,4 +386,14 @@ mod tests {
         );
         assert!(sample_digest(file.as_raw_fd(), 30).is_none());
     }
+}
+
+fn hex_digest(digest: [u8; 32]) -> [u8; 65] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = [0; 65];
+    for (byte, pair) in digest.into_iter().zip(text[..64].as_chunks_mut::<2>().0) {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 15)];
+    }
+    text
 }

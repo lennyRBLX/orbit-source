@@ -27,7 +27,6 @@ unsafe extern "C" {
     fn orbit_http_system_state_locked() -> System;
     fn orbit_backend_test_mode() -> bool;
     fn power_status() -> *mut Json;
-    fn receive_available() -> bool;
     fn orbit_http_local_peer(connection: *mut c_void) -> bool;
     fn firmware_text(raw: u32, output: *mut c_char, capacity: usize);
     fn firmware_package_limit() -> *const c_char;
@@ -59,24 +58,13 @@ unsafe extern "C" fn orbit_http_system_json(connection: *mut c_void) -> *mut Jso
     text(body, c"version", running_version());
     flag(body, c"stopping", super::service::orbit_is_stopping());
     for key in [
-        c"receiveProtocol",
-        c"zeroLinkProtocol",
         c"linksProtocol",
         c"spaceProtocol",
         c"packageInstallProtocol",
-        c"packageStreamProtocol",
-        c"receiveFolders",
-        c"receivePairingRecovery",
         c"bundleProtocol",
     ] {
         number(body, key, 1.0);
     }
-    number(
-        body,
-        c"receiveSocketBuffer",
-        f64::from(super::http_listener::orbit_http_listener_receive_buffer()),
-    );
-    flag(body, c"receiveAvailable", unsafe { receive_available() });
     flag(body, c"paired", unsafe {
         orbit_http_has_bearer(connection)
     });

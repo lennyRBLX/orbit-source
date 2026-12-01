@@ -1,10 +1,7 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 
 use super::super::{
-    package_platform::{
-        Progress, package_platform_poll, package_platform_stream, package_platform_submit,
-        stream_header,
-    },
+    package_platform::{Progress, package_platform_poll, package_platform_submit},
     private_state::Secret,
 };
 use super::{
@@ -13,12 +10,13 @@ use super::{
 };
 use super::{
     actions::reset_number,
-    files::{HEADER_SIZE, Header, checked_package, delete_installed, package_by_id},
+    files::{checked_package, delete_installed, package_by_id},
 };
 
 pub(super) const DELETED: &CStr = /* i18n */
     c"Installed on PS5. The downloaded package was deleted.";
-const STREAMING: &CStr = /* i18n */ c"Installing from your computer. Keep Orbit Zero open.";
+const NO_STREAM: &CStr = /* i18n */
+    c"Installing from a computer is no longer supported. Download the package to the PS5 instead.";
 const INSTALLING: &CStr = /* i18n */ c"Installing on PS5…";
 const SAVE_FAILED: &CStr =
     /* i18n */
@@ -74,22 +72,14 @@ pub(super) fn result(
     }
 }
 
-pub(super) struct Installer {
-    stream: Option<(CString, Secret<33>)>,
-}
+pub(super) struct Installer;
 
 impl Installer {
     pub(super) fn new() -> Self {
-        Self { stream: None }
+        Self
     }
 
-    fn submit_to_shadowmount(
-        &mut self,
-        record: *const Json,
-        package: *const Json,
-        path: Option<&CStr>,
-        size: i64,
-    ) {
+    fn submit_to_shadowmount(&mut self, record: *const Json, package: *const Json, path: &CStr) {
         let receipt = text(record, c"id");
         let id = text(package, c"id");
         let mut error = [0; 256];
@@ -97,9 +87,9 @@ impl Installer {
         let mut job = 0;
         let rc = unsafe {
             package_platform_submit(
-                path.map_or(std::ptr::null(), CStr::as_ptr),
+                path.as_ptr(),
                 text(package, c"filename").as_ptr(),
-                size,
+                0,
                 &mut job,
                 token.0.as_mut_ptr().cast(),
                 error.as_mut_ptr(),
@@ -130,11 +120,6 @@ impl Installer {
                 orbit_packages_persist_locked();
             }
         }
-
-        if size > 0 {
-            // This capability is never written to the receipt store.
-            self.stream = Some((receipt.to_owned(), token));
-        }
     }
 
     pub(super) fn submit(&mut self, record: *const Json, package: *const Json) {
@@ -144,24 +129,9 @@ impl Installer {
         }
         let receipt = text(record, c"id");
         let id = text(package, c"id");
+        // Receipts saved by older versions can still name a computer stream.
         if yes(record, c"stream") {
-            let url = text(record, c"streamUrl");
-            let size = number(package, c"sizeBytes");
-            let mut header = [0; HEADER_SIZE];
-            let identity = if size >= HEADER_SIZE as i64 && stream_header(url, size, &mut header) {
-                Header::parse(&header, size as u64)
-            } else {
-                None
-            };
-            let Some(identity) = identity else {
-                result(receipt, id, c"error", /* i18n */ c"Could not read the computer package. Keep Orbit Zero open and allow it through your firewall, then try again.", None);
-                return;
-            };
-            if !checkpoint(receipt, id, Some(&identity)) {
-                result(receipt, id, c"error", SAVE_FAILED, None);
-                return;
-            }
-            self.submit_to_shadowmount(record, package, None, size);
+            result(receipt, id, c"error", NO_STREAM, None);
             return;
         }
         let Some(file) = checked_package(record, package) else {
@@ -170,44 +140,30 @@ impl Installer {
             return;
         };
         let path = receipt_path_with_cap(record, text(package, c"filename"), SOURCE_CAP);
-        if !checkpoint(receipt, id, None) {
+        if !checkpoint(receipt, id) {
             result(receipt, id, c"error", SAVE_FAILED, None);
             unsafe { notify_install(text(record, c"title").as_ptr(), false, 0) };
             return;
         }
-        self.submit_to_shadowmount(record, package, Some(&path), 0);
+        self.submit_to_shadowmount(record, package, &path);
         drop(file);
     }
 
     pub(super) fn poll(&mut self, record: *const Json, package: *const Json) -> bool {
         let receipt = text(record, c"id");
         let id = text(package, c"id");
-        let is_stream = yes(record, c"stream");
+        if yes(record, c"stream") {
+            result(receipt, id, c"error", NO_STREAM, None);
+            return false;
+        }
         let filename = text(package, c"filename");
-        let mut full_turn = false;
-        let path;
-        let source = if is_stream {
-            if let Some((current, token)) = self.stream.as_ref()
-                && current.as_c_str() == receipt
-            {
-                full_turn = unsafe {
-                    package_platform_stream(
-                        text(record, c"streamUrl").as_ptr(),
-                        number(package, c"sizeBytes"),
-                        token.text().as_ptr(),
-                    )
-                };
-            }
-            filename
-        } else {
-            path = receipt_path_with_cap(record, filename, SOURCE_CAP);
-            path.as_c_str()
-        };
+        let path = receipt_path_with_cap(record, filename, SOURCE_CAP);
+        let source = path.as_c_str();
         let mut progress = std::mem::MaybeUninit::uninit();
         let rc = unsafe {
             package_platform_poll(
                 number(package, c"installJob"),
-                is_stream,
+                false,
                 source.as_ptr(),
                 progress.as_mut_ptr(),
             )
@@ -215,9 +171,6 @@ impl Installer {
         if rc != 0 {
             if poll_errors(receipt, id, true) >= 5 {
                 result(receipt, id, c"unconfirmed", /* i18n */ c"Orbit could not confirm installation progress. Check the PS5 home screen, then select Check installation. The package was kept.", None);
-                if is_stream {
-                    self.stream = None;
-                }
             }
             return false;
         }
@@ -246,10 +199,7 @@ impl Installer {
                 && progress.total > 0
                 && progress.received >= progress.total)
         {
-            let message = if is_stream {
-                /* i18n */
-                c"Installed on PS5. Your computer copy was kept."
-            } else if unsafe { orbit_package_delete_enabled() } {
+            let message = if unsafe { orbit_package_delete_enabled() } {
                 if delete_installed(record, package) {
                     cleanup = 1;
                     DELETED
@@ -264,15 +214,9 @@ impl Installer {
             };
             (c"installed", message)
         } else {
-            (
-                c"installing",
-                if is_stream { STREAMING } else { INSTALLING },
-            )
+            (c"installing", INSTALLING)
         };
         result(receipt, id, state, message, Some(&progress));
-        if is_stream && state != c"installing" {
-            self.stream = None;
-        }
         if matches!(state.to_bytes(), b"installed" | b"error") {
             unsafe {
                 notify_install(
@@ -282,24 +226,18 @@ impl Installer {
                 )
             };
         }
-        state == c"installed" || (full_turn && state == c"installing")
+        state == c"installed"
     }
 }
 
-fn checkpoint(receipt: &CStr, id: &CStr, header: Option<&Header>) -> bool {
+fn checkpoint(receipt: &CStr, id: &CStr) -> bool {
     let lock = Lock::acquire();
     let Some(package) = live(&lock, receipt, id) else {
         return false;
     };
     remove(package, c"installJob");
     set(package, c"state", c"installing");
-    if let Some(header) = header {
-        set(package, c"message", STREAMING);
-        set(package, c"contentId", header.content_id());
-        set(package, c"platform", header.platform());
-    } else {
-        set(package, c"message", INSTALLING);
-    }
+    set(package, c"message", INSTALLING);
     // Save before submitting to the PS5 so a restart cannot submit twice.
     orbit_packages_persist_locked() == 0
 }

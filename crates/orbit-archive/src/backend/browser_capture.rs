@@ -23,6 +23,7 @@ use super::{
 };
 
 const SESSION_SECONDS: libc::time_t = 120;
+const VERIFIED_RETRY_MS: i64 = 3_000;
 const BUDGET: u64 = 1 << 30;
 const SCAN_SLICE: usize = 1024 * 1024;
 const RETRY_SLOTS: usize = 6;
@@ -578,8 +579,19 @@ pub(super) fn scan_pspkg(
     let mut last_new = 0;
     let marker = collection.marker();
     let collection = ptr::from_mut(collection);
+    let cancel = unsafe { control.cancel.as_ref() }.map(|cancel| &*cancel);
+    let mut verified_at = monotonic_ms();
     let mut reader = browser_reader(pspkg_match, collection.cast(), REVEAL_SPAN);
     while active() && monotonic_ms() / 1000 < deadline && reader.remaining != 0 {
+        // The browser's cookies become usable as soon as its check passes.
+        if monotonic_ms() - verified_at >= VERIFIED_RETRY_MS {
+            verified_at = monotonic_ms();
+            if unsafe { (*collection).progress().0 == 0 }
+                && unsafe { (*collection).try_verified(control.native_dialog, cancel) }
+            {
+                break;
+            }
+        }
         let Ok(count) = targets.refresh(&control, deadline, true) else {
             return fail(PSPKG_STATUS);
         };

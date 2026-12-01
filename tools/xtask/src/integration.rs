@@ -1,6 +1,5 @@
 mod announcements;
 mod files;
-mod receive;
 mod support;
 
 pub use announcements::announcements;
@@ -492,60 +491,36 @@ fn str_at<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn check_http_request_boundary(service: &Service) -> Result<()> {
-    let url = format!("{}/api/v1/receive/chunk", service.url);
+    let url = format!("{}/api/v1/links", service.url);
     let request = || {
         service
             .client
             .post(&url)
-            .header("Content-Type", "application/octet-stream")
-            .body(vec![0; 4097])
+            .header("Content-Type", "application/json")
+            .body(vec![b' '; 4097])
     };
 
     let anonymous = request().send()?;
     ensure!(
         anonymous.status() == 413,
-        "unauthenticated upload exceeded its body limit"
+        "an unauthenticated request exceeded its body limit"
     );
-    let authenticated = request()
-        .bearer_auth(&service.token)
-        .header("X-Orbit-Transfer", "0".repeat(32))
-        .header("X-Orbit-Offset", "0")
-        .header("X-Orbit-SHA256", "0".repeat(64))
-        .send()?;
-    ensure!(
-        authenticated.status() == 409
-            && authenticated.json::<Value>()?["error"] == "This is not your active transfer.",
-        "authorized binary upload did not reach receiver validation"
-    );
-
-    let receive = format!("{}/api/v1/receive", service.url);
-    let old_proof = service
-        .client
-        .get(&receive)
-        .header("X-Orbit-Previous-Pairing", "0".repeat(64))
-        .send()?;
-    ensure!(
-        old_proof.status() == 401,
-        "a former pairing secret authorized a request"
-    );
-    let bad_proof = service
-        .client
-        .get(&receive)
-        .bearer_auth(&service.token)
-        .header("X-Orbit-Previous-Pairing", "bad")
-        .send()?;
-    ensure!(
-        bad_proof.status() == 400,
-        "the receiver accepted an invalid pairing proof"
-    );
-
     let cross_origin = request()
         .bearer_auth(&service.token)
         .header("Origin", "https://example.com")
         .send()?;
     ensure!(
         cross_origin.status() == 403,
-        "cross-origin upload reached the receiver"
+        "a cross-origin request reached the link endpoint"
+    );
+    let removed = service
+        .client
+        .get(format!("{}/api/v1/receive", service.url))
+        .bearer_auth(&service.token)
+        .send()?;
+    ensure!(
+        removed.status() == 404,
+        "the removed Orbit Zero receiver still answers"
     );
 
     let sources: Value = service
@@ -1014,7 +989,6 @@ fn links_in(root: &Path) -> Result<()> {
     let home = root.join("drive/homebrew");
     fs::create_dir_all(&home)?;
     let provider = Fixture::start(&home)?;
-    receive::resume_bundle(&provider).context("checking durable receiver folder restart")?;
     let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
     let origin = format!("http://127.0.0.1:{}", provider.port);
     let fixture_release = |id: &str, title: &str, title_id: &str, path: &str| {
@@ -1237,13 +1211,6 @@ fn links_in(root: &Path) -> Result<()> {
         wait(|| service.job(&remote["id"], "complete"))?["format"] == "FFPKG"
             && fs::read(home.join("remote-disc.ffpkg"))? == provider.provider.lock().unwrap().ufs
     );
-    let stream = json!("e".repeat(32));
-    service.call("/installations/stream",Some(json!({"streamId":stream,"token":"f".repeat(64),"filename":"stream.fpkg","port":provider.port,"sizeBytes":package().len()})))?;
-    wait(|| service.record(&stream, "installed"))?;
-    {
-        let state = provider.provider.lock().unwrap();
-        ensure!(state.stream_bytes == package() && state.stream["name"] == "stream.pkg");
-    }
     check_parallel_download(&service, &provider, &home)
         .context("checking parallel range downloads")?;
     check_favorites(&service, root).context("checking favourites and write rollback")?;
@@ -1382,7 +1349,7 @@ fn links_in(root: &Path) -> Result<()> {
     check_storage(&service, &home, &root.join("state"))
         .context("checking storage listing and preference rollback")?;
     check_diagnostics(&service, root).context("checking diagnostic filtering and export")?;
-    println!("Link queue, install, stream, history, space cleanup, diagnostics and restart passed");
+    println!("Link queue, install, history, space cleanup, diagnostics and restart passed");
     Ok(())
 }
 pub fn icons() -> Result<()> {

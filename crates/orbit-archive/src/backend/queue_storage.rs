@@ -315,15 +315,26 @@ pub(super) unsafe extern "C" fn orbit_queue_job_removable(job: *const c_void) ->
     }
     match paths.status() {
         b"complete" => true,
-        b"cancelled" => {
-            paths.filename().is_empty()
-                || unsafe { open_directory(job) }.is_some_and(|dir| {
-                    fs::metadata(dir.as_raw_fd(), Some(&partial_name(paths.filename())))
-                        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-                })
-        }
+        b"cancelled" => unsafe { partial_absent(job, &paths) },
         _ => false,
     }
+}
+
+unsafe fn partial_absent(job: *const c_void, paths: &JobPaths) -> bool {
+    paths.filename().is_empty()
+        || unsafe { open_directory(job) }.is_some_and(|dir| {
+            fs::metadata(dir.as_raw_fd(), Some(&partial_name(paths.filename())))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        })
+}
+
+/// True when the job has written nothing that removing it would lose.
+pub(super) unsafe fn job_unstarted_locked(job: *const c_void) -> bool {
+    let paths = unsafe { orbit_queue_job_paths(job) };
+    !paths.replacement
+        && !paths.removing
+        && unsafe { orbit_queue_progress(job) }.received <= 0
+        && unsafe { partial_absent(job, &paths) }
 }
 
 #[unsafe(no_mangle)]

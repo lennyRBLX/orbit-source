@@ -134,7 +134,6 @@ enum Opt {
 
 const EFFECTIVE_URL: c_uint = 0x10_0001;
 const RESPONSE_CODE: c_uint = 0x20_0002;
-const CONTENT_TYPE: c_uint = 0x10_0012;
 const CONTENT_LENGTH: c_uint = 0x60_000f;
 const COOKIE_LIST: c_uint = 0x40_001c;
 
@@ -1117,67 +1116,10 @@ impl Easy {
 }
 
 impl Easy {
-    /// The callback context must remain valid until the handle finishes its request.
-    pub(super) unsafe fn source_preflight(
-        release: &Release,
-        test_http: bool,
-        context: *mut c_void,
-        header: DataCallback,
-        body: DataCallback,
-    ) -> Option<Self> {
-        let easy = Self(NonNull::new(unsafe { curl_easy_init() })?);
-        let handle = easy.ptr();
-        let protocols = if test_http { c"http" } else { c"https" };
-        for (option, value) in [
-            (Opt::Url, release.url.as_ptr()),
-            (Opt::Protocols, protocols.as_ptr()),
-            (Opt::RedirectProtocols, protocols.as_ptr()),
-            (Opt::Range, c"0-0".as_ptr()),
-            (Opt::AcceptEncoding, c"identity".as_ptr()),
-        ] {
-            string(handle, option, value);
-        }
-        for (option, value) in [
-            (Opt::VerifyPeer, 1),
-            (Opt::VerifyHost, 2),
-            (Opt::FollowLocation, 1),
-            (Opt::MaxRedirects, 5),
-            (Opt::ConnectTimeout, 4),
-            (Opt::Timeout, 8),
-            (Opt::NoSignal, 1),
-        ] {
-            long(handle, option, value);
-        }
-        let open: unsafe extern "C" fn(
-            *mut c_void,
-            c_int,
-            *const super::provider_network::CurlAddress,
-        ) -> c_int = provider_open_socket;
-        unsafe {
-            curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob));
-            curl_easy_setopt(handle, Opt::OpenSocket, open);
-            curl_easy_setopt(handle, Opt::HeaderFunction, header);
-            curl_easy_setopt(handle, Opt::WriteFunction, body);
-            if text(&release.source) == c"archive" {
-                archive_account_apply(handle);
-            }
-        }
-        pointer(handle, Opt::HeaderData, context);
-        pointer(handle, Opt::WriteData, context);
-        Some(easy)
-    }
-
     pub(super) fn status(&self) -> c_long {
         let mut status: c_long = 0;
         unsafe { curl_easy_getinfo(self.ptr(), RESPONSE_CODE, &mut status as *mut c_long) };
         status
-    }
-
-    pub(super) fn content_type(&self) -> Option<&CStr> {
-        let mut kind: *const c_char = ptr::null();
-        let status =
-            unsafe { curl_easy_getinfo(self.ptr(), CONTENT_TYPE, &mut kind as *mut *const c_char) };
-        (status == 0 && !kind.is_null()).then(|| unsafe { CStr::from_ptr(kind) })
     }
 
     pub(super) fn new(transfer: *mut Transfer) -> Option<Self> {

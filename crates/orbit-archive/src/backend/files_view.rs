@@ -55,8 +55,6 @@ const NAME_TAKEN: &CStr = c"A file or folder with that name already exists here.
 const CREATE_FAILED: &CStr = /* i18n */
     c"Couldn't create the folder. Check the drive and try again.";
 const RENAME_FAILED: &CStr = /* i18n */ c"Couldn't rename it. Check the drive and try again.";
-const RECEIVING: &CStr = /* i18n */
-    c"A transfer from your computer is writing to this PS5. Wait for it to finish.";
 const OP_BUSY: &CStr = /* i18n */
     c"Another file operation is running. Wait for it to finish, or cancel it.";
 const UNKNOWN_ACTION: &CStr = /* i18n */ c"Unknown file action.";
@@ -67,7 +65,6 @@ type Result<T> = std::result::Result<T, Error>;
 unsafe extern "C" {
     fn orbit_files_storage_claim() -> bool;
     fn orbit_files_storage_release();
-    fn orbit_files_receiving() -> bool;
     fn random_hex(output: *mut c_char, bytes: usize);
 }
 
@@ -483,9 +480,6 @@ unsafe fn rename(input: *const Json) -> Result<()> {
     let reason = Guards::collect().locked(&source);
     if !reason.is_empty() {
         return Err((409, locked_text(reason)));
-    }
-    if unsafe { orbit_files_receiving() } {
-        return Err((409, RECEIVING));
     }
     if name == entry.leaf {
         return Ok(());

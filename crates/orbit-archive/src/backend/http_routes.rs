@@ -6,7 +6,7 @@ use std::{
 use super::{
     announcements, bundle, diagnostics, favorites,
     http::{link_endpoint, refresh_catalogue},
-    http_catalog, http_favorites, http_files, http_pairing, http_queue, http_receive,
+    http_catalog, http_favorites, http_files, http_pairing, http_queue,
     http_response::{Message, NO_MEMORY, Request, Response},
     http_settings,
     json::{self, Json},
@@ -23,24 +23,9 @@ unsafe extern "C" {
     fn orbit_http_local_peer(connection: *mut c_void) -> bool;
     fn orbit_http_system_json(connection: *mut c_void) -> *mut Json;
     fn orbit_is_stopping() -> bool;
-    fn zero_companion_status(local: bool) -> *mut Json;
-    fn zero_companion_update(
-        input: *const Json,
-        peer: *const c_char,
-        local: bool,
-        error: *mut c_char,
-        cap: usize,
-    ) -> c_int;
-    fn orbit_http_peer_ipv4(connection: *mut c_void, peer: *mut c_char, cap: usize);
     fn storage_prefer(id: *const c_char, error: *mut c_char, cap: usize) -> c_int;
     fn packages_status() -> *mut Json;
     fn packages_action(input: *const Json, error: *mut c_char, cap: usize) -> c_int;
-    fn packages_stream(
-        input: *const Json,
-        peer: *const c_char,
-        error: *mut c_char,
-        cap: usize,
-    ) -> c_int;
     fn packages_remove_files(
         input: *const Json,
         code: *mut c_int,
@@ -319,23 +304,6 @@ fn protected(response: &Response, path: &CStr, get: bool, request: &mut Request)
                 response.error(code, message.text())
             }
         }
-        (false, b"/api/v1/installations/stream") => {
-            let mut peer = [0; 16];
-            let code = unsafe {
-                orbit_http_peer_ipv4(response.0, peer.as_mut_ptr(), peer.len());
-                packages_stream(
-                    request.0,
-                    peer.as_ptr(),
-                    message.0.as_mut_ptr(),
-                    message.0.len(),
-                )
-            };
-            if code == 202 {
-                response.json(202, unsafe { packages_status() })
-            } else {
-                response.error(code, message.text())
-            }
-        }
         (false, b"/api/v1/installations/files") => {
             let mut code = 200;
             let body = unsafe {
@@ -512,34 +480,6 @@ unsafe fn parse_body(body: *const u8) -> Request {
     }
 }
 
-unsafe fn companion(response: &Response, get: bool, body: *const u8) -> c_int {
-    if !unsafe { orbit_http_authorized(response.0) } {
-        return response.error(401, c"Pair this device first.");
-    }
-    let local = unsafe { orbit_http_local_peer(response.0) };
-    if get {
-        return response.json(200, unsafe { zero_companion_status(local) });
-    }
-    let request = unsafe { parse_body(body) };
-    let mut peer = [0; 16];
-    let mut message = [0; 192];
-    let code = unsafe {
-        orbit_http_peer_ipv4(response.0, peer.as_mut_ptr(), peer.len());
-        zero_companion_update(
-            request.0,
-            peer.as_ptr(),
-            local,
-            message.as_mut_ptr(),
-            message.len(),
-        )
-    };
-    if code >= 400 {
-        response.error(code, unsafe { CStr::from_ptr(message.as_ptr()) })
-    } else {
-        response.json(200, unsafe { zero_companion_status(false) })
-    }
-}
-
 fn api(response: &Response, path: &CStr, get: bool, mut request: Request) -> c_int {
     if !get {
         if unsafe { json::cJSON_IsObject(request.0) } == 0 {
@@ -571,7 +511,6 @@ pub(super) unsafe extern "C" fn orbit_http_route(
     url: *const c_char,
     get: bool,
     body: *mut *mut u8,
-    size: usize,
 ) -> c_int {
     let response = Response(connection);
     let path = unsafe { CStr::from_ptr(url) };
@@ -597,17 +536,9 @@ pub(super) unsafe extern "C" fn orbit_http_route(
             )
         };
     }
-    if bytes == b"/api/v1/zero/companion" {
-        return unsafe { companion(&response, get, *body) };
-    }
     let links = unsafe { link_endpoint(connection, url, get, (*body).cast()) };
     if links >= 0 {
         return links;
-    }
-    if let Some(path) = bytes.strip_prefix(b"/api/v1/receive")
-        && (path.is_empty() || path.starts_with(b"/"))
-    {
-        return unsafe { http_receive::endpoint(&response, path, get, body, size) };
     }
     if get && bytes == b"/api/v1/system" {
         return system(&response);

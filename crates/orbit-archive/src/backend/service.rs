@@ -55,9 +55,6 @@ unsafe extern "C" {
     fn viking_pass_load();
     fn ntfy_load();
     fn packages_init();
-    fn receive_start() -> c_int;
-    fn zero_probe_start() -> c_int;
-    fn zero_link_start() -> c_int;
     fn links_start() -> c_int;
     fn bundle_start() -> c_int;
     fn api_start() -> c_int;
@@ -71,9 +68,6 @@ unsafe extern "C" {
     fn packages_start() -> c_int;
     fn art_start() -> c_int;
     fn power_tick();
-    fn receive_stop();
-    fn zero_probe_stop();
-    fn zero_link_stop();
     fn links_stop();
     fn space_stop();
     fn art_stop();
@@ -314,11 +308,7 @@ fn start_listener(handoff: bool) -> c_int {
         viking_pass_load();
         ntfy_load();
         packages_init();
-        receive_start();
-        zero_probe_start();
     }
-    let zero_link = unsafe { zero_link_start() };
-    stage_result(c"zero-link", zero_link, zero_link != 0);
     if unsafe { links_start() } != 0 {
         log(
             c"Link downloads could not start; the server remains available.",
@@ -413,7 +403,7 @@ fn ready(config: &ServiceConfig, code: &CStr) {
         _ => "Server ready",
     };
     let ready = CString::new(format!(
-        "Orbit Store {endpoint} | Orbit Zero code: {} | {description}",
+        "Orbit Store {endpoint} | Pair: {} | {description}",
         code.to_string_lossy()
     ))
     .expect("ready message contains no NUL");
@@ -445,9 +435,6 @@ fn shutdown() {
     stage(c"shutdown", c"started", 0);
     // Keep HTTP status reachable until jobs have durable checkpoints.
     unsafe {
-        receive_stop();
-        zero_probe_stop();
-        zero_link_stop();
         links_stop();
         space_stop();
         orbit_service_stop_workers();

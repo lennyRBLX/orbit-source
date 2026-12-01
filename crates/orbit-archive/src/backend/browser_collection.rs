@@ -24,6 +24,7 @@ use super::super::super::{
     remote_pspkg_listing::remote_pspkg_session_links,
     remote_public::{
         remote_pspkg_provider_metadata, remote_pspkg_public_fields, remote_pspkg_route,
+        remote_pspkg_verified_fields,
     },
     remote_url::browser_provider,
     state_lock::OrbitLock,
@@ -166,6 +167,43 @@ impl<'a> Collection<'a> {
         let complete =
             self.links.len() == CHOICES || (expected != 0 && self.revealed.len() == expected);
         (self.links.len(), complete)
+    }
+
+    /// Once the console browser passes PSPKG's verification, read the page
+    /// with the browser's cookies and User-Agent instead of waiting for the
+    /// person to reveal every link by hand.
+    pub(in crate::backend) fn try_verified(
+        &mut self,
+        native: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> bool {
+        if self.public_links.has_items() {
+            return true;
+        }
+        let user = unsafe { probe_browser_user() };
+        let Some(session) = Easy::unconfigured() else {
+            return false;
+        };
+        if !pspkg_apply_browser_cookies(session.ptr(), user, native) {
+            return false;
+        }
+        let mut status = Status::None;
+        let mut public = Document::default();
+        let fields = Document(unsafe {
+            remote_pspkg_verified_fields(
+                self.page.as_ptr(),
+                session.ptr(),
+                &mut status,
+                cancel,
+                &mut public.0,
+            )
+        });
+        if !public.has_items() {
+            return false;
+        }
+        self.fields = fields;
+        self.public_links = public;
+        true
     }
 
     pub(in crate::backend) fn marker(&self) -> &'static CStr {
@@ -360,7 +398,7 @@ impl<'a> Collection<'a> {
                 return false;
             }
         }
-        if !self.links.is_empty() {
+        if !self.links.is_empty() || self.public_links.has_items() {
             return true;
         }
         if error.0[0] == 0 {
@@ -638,7 +676,7 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
             pspkg_mirrors::merge(&mut found.links);
         }
     }
-    let _lock = OrbitLock::acquire();
+    let lock = OrbitLock::acquire();
     let final_work = Work::locked();
     let links = found
         .as_ref()
@@ -654,5 +692,21 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
             final_work.failure().as_ptr(),
         );
     }
+    // A successful preview already sent the browser home. Otherwise return it
+    // to this game in Orbit too, so the person sees the result or the error
+    // instead of staying on the provider page.
+    let home = (cfg!(all(feature = "ps5", target_os = "freebsd"))
+        && !ok
+        && final_work.to_browser
+        && !final_work.stopped
+        && !final_work.cancelled)
+        .then(|| {
+            let port = unsafe { orbit_browser_worker_port() };
+            browser_return_url(port, unsafe { CStr::from_ptr(final_work.game) }, true)
+        });
     lifecycle::finish_pspkg_locked(false);
+    drop(lock);
+    if let Some(home) = home {
+        unsafe { probe_browser_open(home.as_ptr()) };
+    }
 }

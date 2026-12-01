@@ -8,12 +8,8 @@
 #include "viking_pass.h"
 #include "ntfy.h"
 #include "debrid.h"
-#include "receive.h"
-#include "zero_probe.h"
-#include "zero_link.h"
 #include "links.h"
 #include "space.h"
-#include "zero_companion.h"
 #include "firmware.h"
 #include "files.h"
 #include "power.h"
@@ -34,7 +30,7 @@
 #include <unistd.h>
 
 extern int orbit_http_handle(void *, const char *, const char *, const char *, size_t *, void **,
-                             size_t, size_t, size_t);
+                             size_t, size_t);
 extern void orbit_http_completed(void **);
 
 /* Queues r with the headers every page and API response carries. */
@@ -134,12 +130,6 @@ OrbitPairing orbit_http_pairing_state(void) {
     return (OrbitPairing){orbit.tokens, orbit.token_used, &orbit.token_count,
                          sizeof orbit.tokens / sizeof *orbit.tokens, orbit.pair_code,
                          &orbit.pair_failures, &orbit.pair_locked_until, &orbit.pair_notify_after};
-}
-
-void orbit_http_peer_ipv4(struct MHD_Connection *c, char *peer, size_t cap) {
-    const union MHD_ConnectionInfo *info = MHD_get_connection_info(c, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
-    if (info && info->client_addr && info->client_addr->sa_family == AF_INET)
-        inet_ntop(AF_INET, &((const struct sockaddr_in *)info->client_addr)->sin_addr, peer, (socklen_t)cap);
 }
 
 const char *orbit_http_value(struct MHD_Connection *c, bool query, const char *name) {
@@ -248,8 +238,7 @@ static enum MHD_Result handle(void *cls, struct MHD_Connection *c, const char *u
                               size_t *size, void **con_cls) {
     (void)cls;
     (void)version;
-    return orbit_http_handle(c, url, method, data, size, con_cls,
-                             ORBIT_RECEIVE_CHUNK, ORBIT_LINKS_BODY, SPACE_BODY);
+    return orbit_http_handle(c, url, method, data, size, con_cls, ORBIT_LINKS_BODY, SPACE_BODY);
 }
 static void completed(void *cls, struct MHD_Connection *c, void **con_cls,
                       enum MHD_RequestTerminationCode reason) {

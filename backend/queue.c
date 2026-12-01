@@ -131,16 +131,24 @@ void orbit_queue_rollback_draft(const QueueDraft *draft, Job *slot) {
 typedef struct {
     const char *status;
     unsigned order;
-    bool replacement, awaiting_replacement, history_removing, retry_worker;
+    bool replacement, awaiting_replacement, history_removing, retry_worker, browser_pending;
 } QueueActionJob;
 
 QueueActionJob orbit_queue_action_job(const Job *j) {
     return (QueueActionJob){j->status, j->order, j->replacement.phase[0] != 0,
-                            job_awaits_replacement(j), j->history_removing, j->retry_worker};
+                            job_awaits_replacement(j), j->history_removing, j->retry_worker,
+                            j->browser_pending};
 }
 
-void orbit_queue_cancel_browser(const Job *j) { browser_job_changed_locked(j->id); }
+bool orbit_queue_cancel_browser(const Job *j) { return browser_job_changed_locked(j->id); }
 void orbit_queue_set_order(Job *j, unsigned order) { j->order = order; }
+
+typedef struct {
+    const char *status, *error;
+    int64_t received;
+} QueueFailure;
+
+QueueFailure orbit_queue_failure(const Job *j) { return (QueueFailure){j->status, j->error, j->received}; }
 
 typedef struct {
     const Release *release;

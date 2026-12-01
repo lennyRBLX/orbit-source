@@ -1,10 +1,9 @@
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    http_pairing::{orbit_http_authorized, orbit_http_has_bearer},
+    http_pairing::orbit_http_authorized,
     http_response::{Asset, Response, orbit_http_asset},
     http_routes::orbit_http_route,
     json::{self, Json},
@@ -21,62 +20,26 @@ unsafe extern "C" {
 
 const YES: c_int = 1;
 const NO: c_int = 0;
-static LARGE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
 struct Request {
-    // The receive implementation can take ownership of this malloc allocation.
     body: *mut u8,
     length: usize,
     limit: usize,
     too_large: bool,
-    large: bool,
 }
 
 impl Request {
-    fn new(
-        connection: *mut c_void,
-        url: &[u8],
-        receive: usize,
-        links: usize,
-        space: usize,
-    ) -> Self {
-        let mut large = false;
+    fn new(connection: *mut c_void, url: &[u8], links: usize, space: usize) -> Self {
         let mut limit = 4096;
         let override_limit = match url {
-            b"/api/v1/receive/chunk" => Some(receive),
             b"/api/v1/links" => Some(links),
             b"/api/v1/space" => Some(space),
             _ => None,
         };
-        if let Some(authorized_limit) = override_limit.filter(|_| unsafe {
-            if url == b"/api/v1/receive/chunk" {
-                orbit_http_has_bearer(connection)
-            } else {
-                orbit_http_authorized(connection)
-            }
-        }) {
-            if url == b"/api/v1/receive/chunk" {
-                let mut count = LARGE_REQUESTS.load(Ordering::Relaxed);
-                while count < 2 {
-                    match LARGE_REQUESTS.compare_exchange_weak(
-                        count,
-                        count + 1,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => {
-                            large = true;
-                            break;
-                        }
-                        Err(actual) => count = actual,
-                    }
-                }
-                if large {
-                    limit = authorized_limit;
-                }
-            } else {
-                limit = authorized_limit;
-            }
+        if let Some(authorized_limit) =
+            override_limit.filter(|_| unsafe { orbit_http_authorized(connection) })
+        {
+            limit = authorized_limit;
         }
         let body = unsafe { libc::malloc(limit + 1).cast::<u8>() };
         if !body.is_null() {
@@ -87,7 +50,6 @@ impl Request {
             length: 0,
             limit,
             too_large: false,
-            large,
         }
     }
 
@@ -114,9 +76,6 @@ impl Drop for Request {
                 libc::free(self.body.cast());
             }
         }
-        if self.large {
-            LARGE_REQUESTS.fetch_sub(1, Ordering::Relaxed);
-        }
     }
 }
 
@@ -128,14 +87,13 @@ unsafe extern "C" fn orbit_http_handle(
     data: *const u8,
     size: *mut usize,
     context: *mut *mut Request,
-    receive: usize,
     links: usize,
     space: usize,
 ) -> c_int {
     let context = unsafe { &mut *context };
     if context.is_null() {
         let url = unsafe { CStr::from_ptr(url) }.to_bytes();
-        let request = Request::new(connection, url, receive, links, space);
+        let request = Request::new(connection, url, links, space);
         if request.body.is_null() {
             return NO;
         }
@@ -161,7 +119,7 @@ unsafe extern "C" fn orbit_http_handle(
     if mutation && !unsafe { power_request_begin() } {
         return unsafe { orbit_http_error(connection, 503, c"Orbit is stopping.".as_ptr()) };
     }
-    let response = unsafe { dispatch(connection, url, method, &mut request.body, request.length) };
+    let response = unsafe { dispatch(connection, url, method, &mut request.body) };
     if mutation {
         unsafe { power_request_end() };
     }
@@ -267,14 +225,10 @@ fn rejection(
     }
     if method == b"POST"
         && !media.is_some_and(|value| {
-            if url == b"/api/v1/receive/chunk" {
-                value == b"application/octet-stream"
-            } else {
-                let json = b"application/json";
-                value
-                    .get(..json.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(json))
-            }
+            let json = b"application/json";
+            value
+                .get(..json.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(json))
         })
     {
         return Some((415, c"Use application/json."));
@@ -305,13 +259,13 @@ unsafe fn dispatch(
     url: *const c_char,
     method: *const c_char,
     body: *mut *mut u8,
-    length: usize,
 ) -> c_int {
     let headers = unsafe { orbit_http_request_headers(connection) };
     let value =
         |text: *const c_char| (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_bytes());
     let method = unsafe { CStr::from_ptr(method) }.to_bytes();
     let response = Response(connection);
+    super::browser_agent::remember(connection, value(response.header(c"User-Agent")));
     if let Some((code, message)) = rejection(
         unsafe { CStr::from_ptr(url) }.to_bytes(),
         method,
@@ -326,7 +280,7 @@ unsafe fn dispatch(
     ) {
         return response.error(code as c_int, message);
     }
-    let routed = unsafe { orbit_http_route(connection, url, method == b"GET", body, length) };
+    let routed = unsafe { orbit_http_route(connection, url, method == b"GET", body) };
     if routed >= 0 {
         return routed;
     }
@@ -464,24 +418,11 @@ unsafe extern "C" {
     fn orbit_http_json(connection: *mut c_void, status: c_uint, object: *mut Json) -> c_int;
     fn links_status() -> *mut Json;
     fn links_request(input: *const Json, message: *mut c_char, capacity: usize) -> c_int;
-    fn zero_link_status() -> *mut Json;
-    fn zero_link_request(input: *const Json, message: *mut c_char, capacity: usize) -> c_int;
-    fn zero_probe_status() -> *mut Json;
-    fn zero_probe_request(id: *const c_char, message: *mut c_char, capacity: usize) -> c_int;
 }
 
 struct LinkEndpoint {
     status: unsafe extern "C" fn() -> *mut Json,
     request: unsafe extern "C" fn(*const Json, *mut c_char, usize) -> c_int,
-}
-
-unsafe extern "C" fn probe_request(
-    input: *const Json,
-    message: *mut c_char,
-    capacity: usize,
-) -> c_int {
-    let id = unsafe { json::text(input, c"releaseId") };
-    unsafe { zero_probe_request(id.as_ptr(), message, capacity) }
 }
 
 pub(super) unsafe fn link_endpoint(
@@ -496,14 +437,6 @@ pub(super) unsafe fn link_endpoint(
             status: links_status,
             request: links_request,
         },
-        b"/api/v1/zero/link" => LinkEndpoint {
-            status: zero_link_status,
-            request: zero_link_request,
-        },
-        b"/api/v1/zero/probe" => LinkEndpoint {
-            status: zero_probe_status,
-            request: probe_request,
-        },
         _ => return -1,
     };
     if !unsafe { orbit_http_authorized(connection) } {
@@ -517,7 +450,7 @@ pub(super) unsafe fn link_endpoint(
     let input = unsafe { json::cJSON_ParseWithLength(body, bytes.to_bytes_with_nul().len()) };
     let code = unsafe { (endpoint.request)(input, message.as_mut_ptr(), message.len()) } as c_uint;
     unsafe { json::cJSON_Delete(input) };
-    if code == 202 || (url == b"/api/v1/zero/probe" && code < 400) {
+    if code == 202 {
         unsafe { orbit_http_json(connection, code, (endpoint.status)()) }
     } else {
         unsafe { orbit_http_error(connection, code, message.as_ptr()) }

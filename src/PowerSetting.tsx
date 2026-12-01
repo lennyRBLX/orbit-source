@@ -69,7 +69,7 @@ export function PowerSetting({
         !countdownOnly && (
           <p>
             {t(
-              "Turn off the PS5 after downloads, transfers and installations finish. A 60-second countdown lets you cancel. Keep Orbit Zero open while it has unfinished downloads.",
+              "Turn off the PS5 after downloads and installations finish. A 60-second countdown lets you cancel.",
             )}
           </p>
         )
@@ -99,7 +99,7 @@ export function PowerSetting({
             { value: "", label: t("All downloads") },
             ...jobs
               .filter(
-                (j) => j.status !== "cancelled" && !j.id.startsWith("zero-"),
+                (j) => j.status !== "cancelled",
               )
               .map((j) => ({ value: j.id, label: j.title || j.filename })),
           ]}
@@ -136,7 +136,7 @@ export function PowerJobDialog({ job, enabled, close, done, refresh }: {
   return <Modal title={t("Automatic PS5 shutdown")} close={() => { if (!active.current) close(); }}>
     <h2>{t(enabled ? "Shut down when finished" : "Cancel automatic shutdown")}</h2>
     <p><bdi>{job.title || job.filename}</bdi></p>
-    {enabled && <p>{t("Turn off the PS5 after downloads, transfers and installations finish. A 60-second countdown lets you cancel. Keep Orbit Zero open while it has unfinished downloads.")}</p>}
+    {enabled && <p>{t("Turn off the PS5 after downloads and installations finish. A 60-second countdown lets you cancel.")}</p>}
     {error && <p role="alert">{t(error)}</p>}
     <div className="dialog-actions">
       <button autoFocus data-initial-focus disabled={busy} onClick={close}>{t("Go back")}</button>

@@ -8,8 +8,8 @@ use super::super::{
     json::{self, Json},
 };
 use super::{
-    Drive, Entry, Error, Guards, OP_BUSY, PATH_LIMIT, RECEIVING, Result, absolute, file_type,
-    game_folder, locked_text, open_entry, orbit_files_receiving, orbit_files_storage_release,
+    Drive, Entry, Error, Guards, OP_BUSY, PATH_LIMIT, Result, absolute, file_type,
+    game_folder, locked_text, open_entry, orbit_files_storage_release,
     path_ok, random_hex,
     worker::{
         DriveView, archive_name, mounted_path, orbit_files_worker_join, orbit_files_worker_spawn,
@@ -343,9 +343,6 @@ pub(super) unsafe fn start(input: *const Json, action: &CStr) -> Result<i32> {
     let entry = unsafe { open_entry(input) }?;
     let folder = entry.info.is_dir();
     let game = folder && game_folder(entry.dir.as_raw_fd(), entry.leaf, entry.drive.device);
-    if action != c"measure" && unsafe { orbit_files_receiving() } {
-        return Err((409, RECEIVING));
-    }
     let source = bounded(
         absolute(&entry.drive.root, entry.path, c"").to_bytes(),
         1199,

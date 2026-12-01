@@ -305,7 +305,7 @@ pub fn package(review: bool) -> Result<()> {
             "name":"Orbit Store (Beta)","filename":"orbit_store.elf",
             "url":format!("https://github.com/saawant12/orbit-store-ps5/releases/download/v{version}/orbit_store.elf"),
             "description":"A modern PS5 download manager with resumable downloads and phone controls.",
-            "version":format!("v{version}"),"category":"Utilities","checksum":hash,"receiveProtocol":1
+            "version":format!("v{version}"),"category":"Utilities","checksum":hash
         }]}),
     )?;
     save_json(

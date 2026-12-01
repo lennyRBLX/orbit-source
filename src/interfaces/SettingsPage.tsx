@@ -24,7 +24,6 @@ export type SettingsSection =
   | "pair"
   | "catalogue"
   | "updates"
-  | "zero"
   | "torbox"
   | "archive"
   | "viking"
@@ -49,7 +48,7 @@ export const settingsGroups: { label: string; sections: { id: SettingsSection; l
 ];
 const aliases: Partial<Record<SettingsSection, SettingsSection>> = {
   language: "appearance", payload: "updates", autostart: "updates",
-  torbox: "accounts", archive: "accounts", viking: "accounts", zero: "pair",
+  torbox: "accounts", archive: "accounts", viking: "accounts",
 };
 export const settingsSections = settingsGroups.flatMap((g) => g.sections);
 
@@ -60,7 +59,6 @@ export function SettingsPage({
   storage,
   downloads,
   notifications,
-  zero,
   pairing,
   updateAvailable,
 }: {
@@ -70,7 +68,6 @@ export function SettingsPage({
   storage: ReactNode;
   downloads: ReactNode;
   notifications: ReactNode;
-  zero: ReactNode;
   pairing: ReactNode;
   updateAvailable: boolean;
 }) {
@@ -126,7 +123,7 @@ export function SettingsPage({
     downloads,
     storage,
     notifications,
-    pair: <>{pairing}<div data-setting="zero">{zero}</div></>,
+    pair: pairing,
     catalogue: <CatalogueUpdates />,
     updates: updatePanels,
     diagnostics: <><dl className="update-versions"><div><dt>{t("Download service")}</dt><dd>{system?.version || t("Unknown")}</dd></div></dl><Diagnostics /></>,
@@ -149,7 +146,7 @@ export function SettingsPage({
                 <span className="settings-section-icon">
                   <Glyph name={s.glyph} size={18} />
                 </span>
-                <span className="settings-section-label">{["TorBox", "Archive.org", "Orbit Zero"].includes(s.label) ? s.label : t(s.label)}</span>
+                <span className="settings-section-label">{["TorBox", "Archive.org"].includes(s.label) ? s.label : t(s.label)}</span>
                 {values[s.id] && <span className="settings-section-value">{values[s.id]}</span>}
                 {s.id === "updates" && updateAvailable && (
                   <i className="nav-dot" role="img" aria-label={t("Update available")} />

@@ -402,6 +402,9 @@ pub(super) unsafe extern "C" fn orbit_transfer_finish(finish: *mut Finish) {
                     notice.as_mut_ptr(),
                     notice.len(),
                 );
+                if !finish.done {
+                    super::queue::drop_unstarted_no_space_locked(finish.job.cast());
+                }
             }
             orbit_state_wake_workers_locked();
         }

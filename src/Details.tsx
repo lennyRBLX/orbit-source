@@ -1556,7 +1556,7 @@ export function Details({
                       </div>
                     </Fragment>
                   ))}
-                  {/* What the chosen version says about itself, under Version (as in Orbit Zero). */}
+                  {/* What the chosen version says about itself, under Version */}
                   {firmwareWarning(release, system) && <p className="cn-note warn">{firmwareWarning(release, system)}</p>}
                   {release.compression && (
                     <p className="cn-note">

@@ -38,7 +38,7 @@ typedef struct {
     ino_t inode;
     bool external;
 } Storage;
-/* What a running Files action or Orbit Zero transfer still writes. Downloads run alongside it: they leave its room on the same
+/* What a running Files or Library action still writes. Downloads run alongside it: they leave its room on the same
  * filesystem and never take a name it is writing or removing. */
 typedef struct {
     dev_t device;      /* The filesystem it writes to. */
@@ -46,7 +46,7 @@ typedef struct {
     char path[1100];   /* What it creates or changes, absolute. */
     char source[1100]; /* What a move or delete takes away, absolute; may be empty. */
 } StorageHold;
-enum { HOLD_FILES, HOLD_RECEIVE, HOLD_LIBRARY, HOLD_COUNT };
+enum { HOLD_FILES, HOLD_LIBRARY, HOLD_COUNT };
 typedef enum {
     DEBRID_UNTRIED, DEBRID_PROCESSING, DEBRID_READY, DEBRID_MISSING, DEBRID_FAILED, DEBRID_TRANSIENT,
     DEBRID_RETRY_CREATE /* TorBox explicitly rejected the POST with a temporary error. */
@@ -230,7 +230,7 @@ cJSON *browser_diagnostics_locked(void);
 int browser_action(const cJSON *input, char *error, size_t cap);
 /* Under orbit.mutex. 1 = started, 0 = browser busy, -1 = cannot start. */
 int browser_start_queued_locked(Job *job, char *error, size_t cap);
-void browser_job_changed_locked(const char *id);
+bool browser_job_changed_locked(const char *id);
 int transfer_validate_capture(Release *release, atomic_bool *cancel, char *etag,
                               char *modified, char *error, size_t cap);
 /* What one small request to a pasted link said about its file (links.c). */

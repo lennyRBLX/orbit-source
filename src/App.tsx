@@ -31,7 +31,6 @@ import { DownloadRetrySettings } from "./DownloadRetrySettings";
 import { DownloadConnections, DownloadLimit } from "./DownloadLimit";
 import { NotificationSettings } from "./NotificationSetting";
 import { DefaultDrive } from "./DefaultDrive";
-import { OrbitZeroSetting } from "./OrbitZeroSetting";
 import { ArchiveSetting } from "./ArchiveSetting";
 import { PackageSetting } from "./PackageSetting";
 import { PowerSetting } from "./PowerSetting";
@@ -77,14 +76,13 @@ export default function App() {
     [focusedId, setFocusedId] = useState("");
   const [storageOpen, setStorageOpen] = useState(false),
     [notificationsOpen, setNotificationsOpen] = useState(false),
-    [zeroOpen, setZeroOpen] = useState(false),
     [autoOpen, setAutoOpen] = useState(false),
     [pairOpen, setPairOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<"debrid" | undefined>();
   // Crossbar, Cinema and Panorama show settings as a page of sections.
   const [settingsPage, setSettingsPage] = useState<SettingsSection | null>(null);
   const browsingStorefront = (tab === "Discover" || tab === "Browse") &&
-    !gameId && !settingsPage && !autoOpen && !storageOpen && !notificationsOpen && !zeroOpen && !pairOpen;
+    !gameId && !settingsPage && !autoOpen && !storageOpen && !notificationsOpen && !pairOpen;
   const quietView = browsingStorefront || (!!gameId && !settingsPage && !autoOpen && !pairOpen);
   const orbit = useOrbit(quietView);
   const iface = useInterfacePrefs().prefs.name;
@@ -296,7 +294,6 @@ export default function App() {
     if (pairOpen) setPairOpen(false);
     else if (storageOpen) setStorageOpen(false);
     else if (notificationsOpen) setNotificationsOpen(false);
-    else if (zeroOpen) setZeroOpen(false);
     else if (autoOpen || settingsPage) closeSettings();
     else if (game) setGameId(null);
     else if (tab !== "Discover") {
@@ -306,7 +303,7 @@ export default function App() {
         first?.focus({ preventScroll: true });
       });
     }
-  }, [game, tab, storageOpen, notificationsOpen, zeroOpen, autoOpen, settingsPage, pairOpen, closeSettings]);
+  }, [game, tab, storageOpen, notificationsOpen, autoOpen, settingsPage, pairOpen, closeSettings]);
   const consoleBrowser =
     orbit.system?.platform === "ps5" && !!orbit.system.localSessionAvailable;
   useController(back, consoleBrowser);
@@ -467,13 +464,13 @@ export default function App() {
     <div className={browsingStorefront || detailsOpen ? "storefront-notices floating" : "storefront-notices"}>
       <UpdateNotice
         enabled={!!orbit.system?.paired && orbit.system.platform !== "desktop"}
-        hidden={detailsOpen || autoOpen || pairOpen || storageOpen || notificationsOpen || zeroOpen}
+        hidden={detailsOpen || autoOpen || pairOpen || storageOpen || notificationsOpen}
         onViewUpdate={() => { setSettingsPage("updates"); if (iface === "store") setAutoOpen(true); }}
         onAvailable={setUpdateAvailable}
       />
       <AnnouncementNotice
         enabled={!!orbit.system?.paired}
-        hidden={detailsOpen || autoOpen || pairOpen || storageOpen || notificationsOpen || zeroOpen}
+        hidden={detailsOpen || autoOpen || pairOpen || storageOpen || notificationsOpen}
       />
       {orbit.error && (
         <div className="connection-error" role="status">
@@ -503,7 +500,7 @@ export default function App() {
         session={orbit.browser}
         cancel={orbit.cancelProvider}
         openQueue={openDownload}
-        hidden={autoOpen || pairOpen || storageOpen || notificationsOpen || zeroOpen}
+        hidden={autoOpen || pairOpen || storageOpen || notificationsOpen}
       />
     </div>
   );
@@ -875,8 +872,6 @@ export default function App() {
 
     </>
   );
-  // Orbit Zero, the same in Store's dialog and the settings page.
-  const zeroPanel = orbit.system?.paired ? <OrbitZeroSetting onConsole={consoleBrowser} /> : null;
   // Notifications, the same in Store's dialog and the settings page.
   const notificationsPanel = orbit.system?.notificationEvents ? (
     <NotificationSettings system={orbit.system} refresh={() => orbit.refresh()} />
@@ -890,7 +885,6 @@ export default function App() {
       storage={storagePanel}
       downloads={downloadsPanel}
       notifications={notificationsPanel}
-      zero={zeroPanel}
       pairing={<Pairing inline system={orbit.system} pair={orbit.pair} close={() => closeSettings()} />}
     />
   ) : null;
@@ -1260,11 +1254,6 @@ export default function App() {
         </Modal>
       )}
       {orbit.system?.paired && <FreeSpaceHost drives={orbit.storage} refresh={() => orbit.refresh()} />}
-      {zeroOpen && (
-        <Modal title="Orbit Zero" close={() => setZeroOpen(false)} className="storage-modal orbit-zero-modal">
-          {zeroPanel}
-        </Modal>
-      )}
       {notificationsOpen && (
         <Modal
           title={t("Notifications")}

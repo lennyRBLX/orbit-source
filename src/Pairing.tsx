@@ -114,7 +114,7 @@ export function Pairing({
             ? networkAddress
             : <p>{t("Open Orbit on your phone or computer and enter this code.")}</p>}
           <div className="pairing-code persistent-code" role="status">
-            <span>{networkAccessSupported && "Orbit Zero · "}{t("Pairing code")}</span>
+            <span>{t("Pairing code")}</span>
             <strong
               aria-label={
                 consoleCode

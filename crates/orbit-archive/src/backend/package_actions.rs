@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     ffi::{CStr, CString, c_char, c_int, c_void},
-    net::Ipv4Addr,
 };
 
 use super::super::extract::copy_text;
@@ -157,7 +156,7 @@ fn edit_action(state: Store, record: *mut Json, action: &CStr, package_id: &CStr
     if yes(record, c"stream") && action != c"check" {
         return Err((
             409,
-            /* i18n */ c"Manage this streaming installation in Orbit Zero.",
+            /* i18n */ c"Installing from a computer is no longer supported. Download the package to the PS5 instead.",
         ));
     }
     if action == c"scan" {
@@ -312,116 +311,6 @@ unsafe extern "C" fn packages_download_action(
     status(action_for(&lock, record, verb, package), error, cap)
 }
 
-fn stream_peer(peer: &CStr, desktop: bool) -> Option<Ipv4Addr> {
-    let peer = peer.to_str().ok()?.parse::<Ipv4Addr>().ok()?;
-    (peer.is_private() || (desktop && peer.is_loopback())).then_some(peer)
-}
-
-fn stream_filename(name: &CStr) -> bool {
-    visible_leaf(name)
-        && name.count_bytes() <= 240
-        && [b".pkg".as_slice(), b".fpkg", b".ffpkg"]
-            .iter()
-            .any(|suffix| {
-                name.to_bytes()
-                    .get(name.count_bytes().saturating_sub(suffix.len())..)
-                    .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
-            })
-}
-
-fn stream(input: *const Json, peer: &CStr) -> ActionResult {
-    const INPUT: (c_int, &CStr) = (
-        400,
-        /* i18n */ c"Choose a completed package in Orbit Zero.",
-    );
-    let origin = text(input, c"streamId");
-    let token = text(input, c"token");
-    let name = text(input, c"filename");
-    let peer = stream_peer(peer, desktop_root().is_some()).ok_or(INPUT)?;
-    let port = json::integer(field(input, c"port"), 1024, 65535).ok_or(INPUT)?;
-    let size =
-        json::integer(field(input, c"sizeBytes"), 0x440, 9_007_199_254_740_991).ok_or(INPUT)?;
-    if !lowercase_hex(origin, 32) || !lowercase_hex(token, 64) || !stream_filename(name) {
-        return Err(INPUT);
-    }
-    let url = CString::new(format!(
-        "http://{peer}:{port}/orbit-package/{}.pkg",
-        token.to_string_lossy()
-    ))
-    .expect("stream URL contains validated ASCII");
-
-    let lock = Lock::acquire();
-    let state = lock.state();
-    if !ready(state) || !unsafe { package_platform_available(true) } {
-        return Err((
-            503,
-            /* i18n */
-            c"The PS5 package installer is unavailable. Check Orbit and your jailbreak.",
-        ));
-    }
-    if let Some(old) = record_by_origin(state.receipts, origin) {
-        return if yes(old, c"stream") && text(old, c"streamUrl") == url.as_c_str() {
-            Ok(())
-        } else {
-            Err((
-                409,
-                /* i18n */ c"This installation belongs to a different computer session.",
-            ))
-        };
-    }
-    if any_active(state.receipts) {
-        return Err((
-            409,
-            /* i18n */
-            c"Finish the current installation or check its status before starting another.",
-        ));
-    }
-
-    let receipt = Document::new(unsafe { json::cJSON_CreateObject() }).ok_or(SAVE_ERROR)?;
-    let package = Document::new(unsafe { json::cJSON_CreateObject() }).ok_or(SAVE_ERROR)?;
-    let row = receipt.ptr();
-    for (key, value) in [
-        (c"id", hash_id(origin.to_bytes()).as_c_str()),
-        (c"origin", origin),
-        (c"output", name),
-        (c"title", name),
-        (c"state", c"ready"),
-        (c"shadowMount", c"none"),
-        (c"delivery", c"stream"),
-        (c"streamUrl", url.as_c_str()),
-    ] {
-        set(row, key, value);
-    }
-    add_bool(row, c"stream", true);
-    let item = package.ptr();
-    set(item, c"id", c"000000000001");
-    set(item, c"filename", name);
-    add_number(item, c"sizeBytes", size);
-    set(item, c"state", c"queued");
-    set(
-        item,
-        c"message",
-        /* i18n */ c"Waiting to install from your computer…",
-    );
-    let packages = unsafe { json::cJSON_AddArrayToObject(row, c"packages".as_ptr()) };
-    if append(packages, package) && append(state.receipts, receipt) && persist(&lock, row, None) {
-        Ok(())
-    } else {
-        Err(SAVE_ERROR)
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn packages_stream(
-    input: *const Json,
-    peer: *const c_char,
-    error: *mut c_char,
-    cap: usize,
-) -> c_int {
-    let peer = unsafe { CStr::from_ptr(peer) };
-    status(stream(input, peer), error, cap)
-}
-
 fn begin_path(job: *const c_void, folder: &CStr, output: &CStr, origin: &CStr) -> ActionResult {
     if (folder != c"." && !relative(folder)) || !visible_leaf(output) {
         return Err((
@@ -530,22 +419,6 @@ unsafe extern "C" fn packages_install_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zero_stream_admission_accepts_only_local_ipv4_and_visible_packages() {
-        assert!(stream_peer(c"10.0.0.4", false).is_some());
-        assert!(stream_peer(c"172.16.0.4", false).is_some());
-        assert!(stream_peer(c"172.32.0.4", false).is_none());
-        assert!(stream_peer(c"192.168.0.4", false).is_some());
-        assert!(stream_peer(c"127.0.0.1", false).is_none());
-        assert!(stream_peer(c"127.0.0.1", true).is_some());
-        assert!(stream_peer(c"127.00.0.1", true).is_none());
-        assert!(stream_peer(c"::ffff:192.168.0.4", true).is_none());
-        assert!(stream_filename(c"Game.FFPKG"));
-        assert!(!stream_filename(c"../Game.pkg"));
-        assert!(!stream_filename(c".pkg"));
-        assert!(!lowercase_hex(c"fF", 2));
-    }
 
     #[test]
     fn review_only_accepts_platform_drives() {
