@@ -298,6 +298,29 @@ html.pointer .top-icon:hover::after,
 html:not(.pointer) .top-icon:focus::after {
   opacity: 1;
 }
+.storefront-notices {
+  display: contents;
+}
+.storefront-notices.floating {
+  position: fixed;
+  z-index: 10;
+  top: 5.5rem;
+  inset-inline-end: var(--gutter);
+  display: grid;
+  gap: 0.5rem;
+  width: min(26rem, calc(100vw - 2 * var(--gutter)));
+  max-height: calc(100vh - 6rem);
+  overflow: auto;
+  pointer-events: none;
+}
+.storefront-notices.floating > :is(.connection-error, .update-notice) {
+  position: relative;
+  inset: auto;
+  max-width: none;
+  margin: 0;
+  background: rgba(20, 20, 20, 0.96);
+  pointer-events: auto;
+}
 .connection-error {
   display: flex;
   align-items: center;

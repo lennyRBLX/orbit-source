@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, ApiError } from "./api";
+import { useSnapshot } from "./useSnapshot";
 import { torboxSizeAllowed, type Release } from "./types";
 import { t } from "./i18n";
 import { rich } from "./Rich";
@@ -31,7 +32,7 @@ export function torboxAvailable(status: DebridStatus | null, release: Release) {
   );
 }
 export function useDebrid(enabled = true) {
-  const [status, setStatus] = useState<DebridStatus | null>(null);
+  const [status, setStatus] = useSnapshot<DebridStatus | null>(null);
   const [error, setError] = useState("");
   const alive = useRef(false),
     loading = useRef(false);
@@ -41,20 +42,20 @@ export function useDebrid(enabled = true) {
     try {
       const next = await api<DebridStatus>("/debrid");
       if (alive.current) {
-        setStatus((current) =>
-          JSON.stringify(current) === JSON.stringify(next) ? current : next,
-        );
+        setStatus(next);
         setError("");
       }
     } catch (e) {
       if (alive.current) {
-        setStatus(null);
+        // A dropped poll does not change the account or its supported hosts.
+        if (e instanceof ApiError && e.status < 500 && e.status !== 408 && e.status !== 429)
+          setStatus(null);
         setError((e as Error).message);
       }
     } finally {
       loading.current = false;
     }
-  }, []);
+  }, [setStatus]);
   useEffect(() => {
     alive.current = enabled;
     if (!enabled) return;
@@ -67,7 +68,7 @@ export function useDebrid(enabled = true) {
       clearInterval(timer);
     };
   }, [enabled, refresh]);
-  return { status, error, refresh };
+  return { status: enabled ? status : null, error, refresh };
 }
 export function Debrid() {
   const { status, error: connectionError, refresh } = useDebrid();

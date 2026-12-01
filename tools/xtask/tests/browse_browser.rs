@@ -129,6 +129,13 @@ fn release(index: usize) -> Value {
 #[derive(Default)]
 struct Traffic {
     startup: u8,
+    catalogue_revision: u32,
+    remote_generation: u32,
+    catalogue_unavailable: bool,
+    console_browser: bool,
+    fail_next_title: bool,
+    omit_first_game: bool,
+    second_drive_free: u64,
     cross_platform: bool,
     system_polls: usize,
     catalogue_requests: usize,
@@ -208,8 +215,10 @@ impl Fixture {
                 };
                 json!({
                     "version": "fixture", "instanceId": "browser-test", "paired": true,
-                    "platform": "fixture", "catalogueRevision": 1, "remoteGeneration": 1,
-                    "queueWritable": true, "bundleProtocol": 1,
+                    "platform": if state.console_browser { "ps5" } else { "fixture" },
+                    "localSessionAvailable": state.console_browser,
+                    "catalogueRevision": state.catalogue_revision + 1, "remoteGeneration": state.remote_generation + 1,
+                    "stateHealthy": true, "bundleProtocol": 1,
                     "startupComplete": state.startup != 0, "catalogueStartup": catalogue,
                     "catalogueStartupError": "Could not connect to the catalogue.",
                     "catalogueRetryAvailable": true,
@@ -221,14 +230,20 @@ impl Fixture {
                 json!({})
             }
             "/api/v1/catalog" => {
-                let cross_platform = {
+                let (cross_platform, omit_first_game, unavailable) = {
                     let mut state = traces.lock().unwrap();
                     state.catalogue_requests += 1;
-                    state.cross_platform
+                    (state.cross_platform, state.omit_first_game, state.catalogue_unavailable)
                 };
                 thread::sleep(Duration::from_millis(500));
-                json!((0..65 + usize::from(cross_platform)).map(catalogue_row).collect::<Vec<_>>())
+                if unavailable {
+                    code = 503;
+                    json!({"error": "Fixture catalogue temporarily unavailable"})
+                } else {
+                    json!((usize::from(omit_first_game)..65 + usize::from(cross_platform)).map(catalogue_row).collect::<Vec<_>>())
+                }
             }
+            "/api/v1/session" => json!({"token": "fixture-session"}),
             "/api/v1/addons" => json!([catalogue_row(100)]),
             "/api/v1/catalog/metadata" => {
                 let ids = query("ids")
@@ -260,11 +275,19 @@ impl Fixture {
             "/api/v1/community-title" => {
                 let id = query("release").context("title request missing release")?;
                 let index: usize = id[3..].parse()?;
-                let first = {
+                let (first, fail, revision) = {
                     let mut state = traces.lock().unwrap();
                     state.details.push(index);
-                    state.details.len() == 1
+                    (
+                        state.details.len() == 1,
+                        std::mem::take(&mut state.fail_next_title),
+                        state.catalogue_revision,
+                    )
                 };
+                if fail {
+                    request.respond(Response::from_string(r#"{"error":"Please wait…"}"#).with_status_code(503))?;
+                    return Ok(());
+                }
                 if first {
                     thread::sleep(Duration::from_millis(450));
                     traces.lock().unwrap().delayed_details_finished = true;
@@ -298,7 +321,7 @@ impl Fixture {
                             "thumbnailUrl": DETAIL_THUMBNAIL,
                             "previewUrls": PREVIEWS,
                             "themeColor": "#672D9B",
-                            "developerName": "Fixture Studio",
+                            "developerName": if revision == 0 { "Fixture Studio" } else { "Updated Studio" },
                             "maturityLabel": "ESRB Teen",
                             "playStationRating": 4.75,
                             "playStationRatingCount": 1240,
@@ -338,8 +361,16 @@ impl Fixture {
                 }
                 json!({"id": "", "state": "idle", "items": [], "message": ""})
             }
-            "/api/v1/storage" => json!([{"id": "drive", "label": "Drive", "path": "/drive",
-                "freeBytes": 1e12, "totalBytes": 2e12, "projectedFreeBytes": 1e12, "pendingBytes": 0}]),
+            "/api/v1/storage" => {
+                let mut drives = vec![json!({"id": "drive", "label": "Drive", "path": "/drive",
+                    "freeBytes": 1e12, "totalBytes": 2e12, "projectedFreeBytes": 1e12, "pendingBytes": 0})];
+                let second = traces.lock().unwrap().second_drive_free;
+                if second > 0 {
+                    drives.push(json!({"id": "second", "label": "Other drive", "path": "/second",
+                        "freeBytes": second, "totalBytes": 2e12, "projectedFreeBytes": second, "pendingBytes": 0}));
+                }
+                json!(drives)
+            }
             "/api/v1/downloads" => json!([{
                 "id": "archived-job", "gameId": game_id(0), "releaseId": "old-package",
                 "titleId": "PPSA10000", "title": "Archive download", "filename": "game-00.pkg",
@@ -685,6 +716,88 @@ fn build_frontend(directory: &Path) -> Result<()> {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Firefox; run with --ignored"]
+fn details_keep_open_choices_and_artwork_through_service_and_catalogue_refreshes() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    let directory = output.path();
+    build_frontend(directory)?;
+    let fixture = Fixture::start(directory.to_path_buf())?;
+    fixture.set_startup(4);
+    let mut browser = Browser::start(directory)?;
+    browser.command(
+        "browsingContext.navigate",
+        json!({"context": browser.context, "url": format!("{}/?game=game-00", fixture.origin), "wait": "complete"}),
+    )?;
+    wait("initial game details and backdrop", || {
+        Ok(browser.text(".game-detail-facts", "Fixture Studio")?
+            && browser.artwork(".backdrop-layer.wide.active img", 3)?)
+    })?;
+    browser.click(".hub-primary")?;
+    browser.focus("[data-setting='source']")?;
+    browser.evaluate(
+        r#"window.openGame = document.querySelector(".product");
+           window.openSheet = document.querySelector(".game-sheet");
+           window.detailTop = window.openGame.offsetTop;
+           window.detailArt = document.querySelector(".backdrop-layer.wide.active img").currentSrc"#,
+    )?;
+    let details_unchanged = r#"Boolean(window.openGame && window.openSheet &&
+        window.openGame === document.querySelector(".product") &&
+        window.openSheet === document.querySelector(".game-sheet") &&
+        window.openGame.offsetTop === window.detailTop &&
+        document.activeElement === window.openSheet.querySelector("[data-setting='source']") &&
+        window.detailArt === document.querySelector(".backdrop-layer.wide.active img")?.currentSrc)"#;
+    fixture.set_startup(1);
+    wait("restart notice", || {
+        browser.text(".connection-error[role=status]", "Opening Orbit Store")
+    })?;
+    assert_eq!(browser.evaluate(details_unchanged)?, true);
+    {
+        let mut traffic = fixture.traffic.lock().unwrap();
+        traffic.startup = 4;
+        traffic.catalogue_revision = 1;
+        traffic.fail_next_title = true;
+    }
+    wait("first request for the updated title", || {
+        Ok(fixture.inspect(|traffic| traffic.details.len() >= 2))
+    })?;
+    assert!(browser.text(".game-detail-facts", "Fixture Studio")?);
+    assert_eq!(browser.evaluate(details_unchanged)?, true);
+    wait("title retry publishes new metadata", || {
+        browser.text(".game-detail-facts", "Updated Studio")
+    })?;
+    assert_eq!(browser.evaluate(details_unchanged)?, true);
+    assert!(browser.text("[data-setting='storage'] strong", "Drive")?);
+    fixture.traffic.lock().unwrap().second_drive_free = 1_500_000_000_000;
+    let polls = fixture.inspect(|traffic| traffic.system_polls);
+    wait("system poll after drive space changes", || {
+        Ok(fixture.inspect(|traffic| traffic.system_polls > polls))
+    })?;
+    browser.click("[data-setting='storage']")?;
+    wait("new drive appears in the storage choices", || {
+        browser.text(".game-sheet-storage", "Other drive")
+    })?;
+    assert!(browser.text(".game-sheet-storage [aria-pressed='true']", "Drive")?);
+    browser.click(".sheet-back")?;
+    browser.focus("[data-setting='source']")?;
+    browser.evaluate(r#"window.openSheet = document.querySelector(".game-sheet")"#)?;
+    let previous_catalogue_requests = {
+        let mut traffic = fixture.traffic.lock().unwrap();
+        traffic.catalogue_revision = 2;
+        traffic.omit_first_game = true;
+        traffic.catalogue_requests
+    };
+    wait("request for the catalogue without the open title", || {
+        Ok(fixture.inspect(|traffic| traffic.catalogue_requests > previous_catalogue_requests))
+    })?;
+    wait("removed title notice", || {
+        Ok(browser.evaluate(r#"[...document.querySelectorAll('.connection-error[role=status]')]
+            .some(notice => notice.textContent.includes('no longer available'))"#)? == true)
+    })?;
+    assert_eq!(browser.evaluate(details_unchanged)?, true);
     Ok(())
 }
 
@@ -1488,6 +1601,151 @@ fn browse_and_details_request_only_visible_data() -> Result<()> {
             .iter()
             .any(|path| path.contains("retired-game-id"))
     }));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Firefox; run with --ignored"]
+fn storefront_stays_mounted_when_background_refresh_fails() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    let directory = output.path();
+    build_frontend(directory)?;
+    let fixture = Fixture::start(directory.to_path_buf())?;
+    fixture.set_startup(4);
+    let mut browser = Browser::start(directory)?;
+    browser.command(
+        "browsingContext.navigate",
+        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+    )?;
+    wait("Discover ready", || browser.text(".hero h1", "Fixture Game 00"))?;
+    browser.evaluate("window.discoverHero = document.querySelector('.hero h1')")?;
+    {
+        let mut traffic = fixture.traffic.lock().unwrap();
+        traffic.remote_generation += 1;
+        traffic.favorites.push(game_id(0));
+    }
+    wait("activity poll sees favorite", || {
+        Ok(browser.evaluate("document.querySelector('.hero-favorite').getAttribute('aria-pressed')")? == "true")
+    })?;
+    assert_eq!(fixture.inspect(|traffic| traffic.catalogue_requests), 1);
+    fixture.set_startup(0);
+    wait("service restarting", || {
+        browser.text(".storefront-notices [role=status].connection-error", "Opening Orbit Store…")
+    })?;
+    assert_eq!(browser.evaluate("window.discoverHero === document.querySelector('.hero h1')")?, true);
+    fixture.set_startup(2);
+    wait("catalogue startup error", || {
+        browser.text(".storefront-notices [role=status].connection-error", "Could not connect to the catalogue.")
+    })?;
+    assert_eq!(browser.evaluate("window.discoverHero === document.querySelector('.hero h1')")?, true);
+    fixture.set_startup(4);
+    wait("service recovered", || {
+        Ok(browser.evaluate("!document.querySelector('.connection-error')")? == true)
+    })?;
+
+    browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b => b.textContent.trim() === 'Browse').click()")?;
+    browser.focus(".search-field input")?;
+    for character in "Fixture Game 0".chars() {
+        browser.key(&character.to_string())?;
+    }
+    wait("filtered results", || Ok(browser.tiles()? == 10))?;
+    browser.focus("#browse-results [data-game='game-07']")?;
+    browser.evaluate(r#"(() => {
+        window.selectedTile = document.activeElement;
+        window.browseGrid = document.querySelector('#browse-results');
+        window.gridTop = window.browseGrid.getBoundingClientRect().top;
+        window.browseInput = document.querySelector('.search-field input');
+    })()"#)?;
+    {
+        let mut traffic = fixture.traffic.lock().unwrap();
+        traffic.catalogue_revision += 1;
+        traffic.catalogue_unavailable = true;
+        traffic.omit_first_game = true;
+        traffic.favorites.push(game_id(7));
+    }
+    wait("live favorite during catalogue failure", || {
+        Ok(browser.evaluate("Boolean(window.selectedTile.querySelector('.tile-favorite'))")? == true)
+    })?;
+    assert_eq!(browser.tiles()?, 10);
+    assert_eq!(browser.evaluate(r#"document.activeElement === window.selectedTile
+        && document.querySelector('#browse-results') === window.browseGrid
+        && window.browseGrid.getBoundingClientRect().top === window.gridTop
+        && window.browseInput.value === "Fixture Game 0""#)?, true);
+    fixture.traffic.lock().unwrap().catalogue_unavailable = false;
+    wait("new catalogue applied automatically", || Ok(browser.tiles()? == 9))?;
+    assert_eq!(browser.evaluate(r#"document.activeElement === window.selectedTile
+        && document.querySelector('#browse-results') === window.browseGrid
+        && window.browseInput.value === "Fixture Game 0""#)?, true);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Firefox; run with --ignored"]
+fn browse_retries_metadata_without_leaving_the_page() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    let directory = output.path();
+    build_frontend(directory)?;
+    let fixture = Fixture::start(directory.to_path_buf())?;
+    fixture.set_startup(4);
+    let mut browser = Browser::start(directory)?;
+    browser.command(
+        "browsingContext.navigate",
+        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+    )?;
+    wait("Discover ready", || browser.text(".hero h1", "Fixture Game 00"))?;
+    browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b => b.textContent.trim() === 'Browse').click()")?;
+    browser.focus(".search-field input")?;
+    // Emulate a paste so an intermediate search cannot preload game 64.
+    browser.evaluate(r#"(() => {
+        const input = document.querySelector(".search-field input");
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setValue.call(input, "Fixture Game 64");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()"#)?;
+    wait("metadata initially failed", || Ok(fixture.inspect(|traffic| traffic.failed_page)))?;
+    wait("metadata recovered", || {
+        browser.text("#browse-results .game-tile .metacritic-score", "88")
+    })?;
+    assert_eq!(browser.tiles()?, 1);
+    assert_eq!(browser.evaluate("document.activeElement.value")?, "Fixture Game 64");
+    assert_eq!(fixture.inspect(|traffic| traffic.metadata.iter().filter(|ids| ids[0] == anchor(64)).count()), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Firefox; run with --ignored"]
+fn ps5_catalogue_releases_distant_covers_after_scrolling() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    let directory = output.path();
+    build_frontend(directory)?;
+    let fixture = Fixture::start(directory.to_path_buf())?;
+    fixture.set_startup(4);
+    fixture.traffic.lock().unwrap().console_browser = true;
+    let mut browser = Browser::start(directory)?;
+    browser.command(
+        "browsingContext.setViewport",
+        json!({"context": browser.context, "viewport": {"width": 900, "height": 620}}),
+    )?;
+    browser.command(
+        "browsingContext.navigate",
+        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+    )?;
+    wait("PS5 Discover", || {
+        browser.text(".console-browser .hero h1", "Fixture Game 00")
+    })?;
+    let cover = ".discover-grid [data-game='game-07'] .cover > img";
+    browser.evaluate(&format!("document.querySelector({}).scrollIntoView()", json!(cover)))?;
+    wait("nearby cover loads", || browser.artwork(cover, 1))?;
+    browser.evaluate(r#"(() => {
+        const grid = document.querySelector(".discover-grid");
+        grid.style.rowGap = "42rem";
+        grid.lastElementChild.scrollIntoView();
+    })()"#)?;
+    wait("distant cover releases its image", || {
+        Ok(browser.evaluate(&format!("!document.querySelector({}).hasAttribute('src')", json!(cover)))? == true)
+    })?;
+    browser.evaluate(&format!("document.querySelector({}).scrollIntoView()", json!(cover)))?;
+    wait("returning to the cover restores it", || browser.artwork(cover, 1))?;
     Ok(())
 }
 

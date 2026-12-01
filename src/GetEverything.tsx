@@ -32,6 +32,7 @@ import {
 } from "./bundle";
 import { fetchTitleDetails } from "./catalog/collect";
 import { metadataScope, METADATA_BATCH_SIZE } from "./catalog/metadataCache";
+import { apiSessionRevision } from "./api";
 import { rememberChoice } from "./downloadChoice";
 import { placeName, t } from "./i18n";
 import { Icon } from "./components";
@@ -76,6 +77,7 @@ export function useEverything({
   library,
   system,
   catalog,
+  downloadRefreshing,
   open,
 }: {
   game: Game;
@@ -86,6 +88,7 @@ export function useEverything({
   library: LibraryGame[];
   system: System | null;
   catalog: BundleCatalog;
+  downloadRefreshing: boolean;
   open: boolean;
 }) {
   const { catalogueOnly, titleId, platform } = release;
@@ -93,9 +96,12 @@ export function useEverything({
     addonOptions(catalog.addons, { titleId, platform }, true),
   [catalog.addons, game.addonId, catalogueOnly, titleId, platform]);
   const ids = open ? [...new Set(addonAnchors.flatMap(({ releases }) => releases.map(r => r.id)))].join(",") : "";
-  const scope = metadataScope(system);
-  const key = ids ? JSON.stringify([ids, release.titleId, scope]) : "";
-  const [loaded, setLoaded] = useState<{ key: string; releases: Map<string, Release[]>; error?: string }>();
+  const scope = metadataScope(system, false);
+  const selection = ids ? JSON.stringify([ids, release.titleId, apiSessionRevision()]) : "";
+  const key = selection ? JSON.stringify([selection, scope]) : "";
+  const [loaded, setLoaded] = useState<{
+    key: string; selection: string; releases: Map<string, Release[]>; error?: string;
+  }>();
   useEffect(() => {
     if (!ids) {
       setLoaded(undefined);
@@ -114,18 +120,20 @@ export function useEverything({
             releases.set(id, details.releases.filter(r => !r.catalogueOnly));
           }));
         }
-        if (live) setLoaded({ key, releases });
+        if (live) setLoaded({ key, selection, releases });
       } catch (error) {
         if (!live) return;
-        setLoaded({ key, releases: new Map(),
-          error: error instanceof Error ? error.message : t("Orbit could not complete this request.") });
+        setLoaded(previous => ({
+          key, selection, releases: previous?.selection === selection ? previous.releases : new Map(),
+          error: error instanceof Error ? error.message : t("Orbit could not complete this request."),
+        }));
       }
     }
     void hydrate();
     return () => { live = false; };
-  }, [ids, key, scope]);
-  const hydration = loaded?.key === key ? loaded : undefined;
-  const loading = !!ids && !hydration;
+  }, [ids, key, scope, selection]);
+  const hydration = system?.paired && loaded?.selection === selection ? loaded : undefined;
+  const loading = !!ids && hydration?.key !== key;
   const addons = useMemo(() => {
     if (!hydration?.releases.size) return catalog.addons;
     return catalog.addons.map(addon => addon.releases.some(r => hydration.releases.has(r.id)) ? {
@@ -162,7 +170,7 @@ export function useEverything({
     setTicks({ basis, keys: next });
   }
   async function start() {
-    if (!drive || !chosen.length || loading || hydration?.error) return;
+    if (downloadRefreshing || !drive || !chosen.length || loading || hydration?.error) return;
     setPending(true);
     setError("");
     try {
@@ -221,7 +229,7 @@ export function useEverything({
     offer: addonAnchors.length && !hydration
       ? t("{count} DLC", { count: addonAnchors.length })
       : `${offerText(rows)} · ${bytes(offered.reduce((n, r) => n + r.release.sizeBytes, 0))}`,
-    canStart: !!drive && chosen.length > 0 && space.enough && !pending && !loading &&
+    canStart: !!drive && chosen.length > 0 && space.enough && !pending && !loading && !downloadRefreshing &&
       !hydration?.error && !bundleRunning(catalog.bundle),
     // Why Download all can't start, for the line above it.
     blocker: !drive

@@ -2,6 +2,7 @@ import { insightSorts, playStyles, playStyleLabels, scoreChoices, timeChoices } 
 import { addonTypes, addonCountLabel } from "./AddonInfo";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useOrbit } from "./useOrbit";
+import { apiSessionRevision } from "./api";
 import { groupBrowseGames } from "./catalog/categorize";
 import { CATALOG_STEP, useCatalogueMetadata, useTitleDetails } from "./catalog/collect";
 import { metadataScope } from "./catalog/metadataCache";
@@ -15,7 +16,7 @@ import { Downloads } from "./Downloads";
 import { running } from "./jobs";
 import { Library } from "./Library";
 import { useLibrary } from "./useLibrary";
-import { ArtworkScope, LibraryIcons } from "./Artwork";
+import { ArtworkScope, BoundTileArtwork, LibraryIcons } from "./Artwork";
 import { GameTitle } from "./GameTitle";
 import { MetacriticLogo } from "./GameInsights";
 import { PadSymbol } from "./PadSymbol";
@@ -36,7 +37,7 @@ import { PackageSetting } from "./PackageSetting";
 import { PowerSetting } from "./PowerSetting";
 import { HistorySetting } from "./HistoryRemoval";
 import { Pairing } from "./Pairing";
-import type { Game, LibraryTarget } from "./types";
+import type { Game, LibraryGame, LibraryTarget } from "./types";
 import { browseGames, searchGames, catalogueFranchises, catalogueGenres, catalogueTags, choiceCounts, regionChoices, discoverRows, defaultFilters, releaseFormat, DOWNLOAD_FORMATS, TAGS, type BrowseFilters, type CountedFilter } from "./catalog/qualify";
 import { useInfiniteList } from "./infiniteList";
 import {
@@ -51,6 +52,7 @@ import { InterfaceShell } from "./interfaces/Shell";
 import { SettingsPage, type SettingsSection } from "./interfaces/SettingsPage";
 import { Glyph } from "./interfaces/Glyph";
 const emptyIds: ReadonlySet<string> = new Set();
+const noLibraryGames: LibraryGame[] = [];
 const defaultAddonFilters = { ...defaultFilters, sort: "added" };
 
 // Keep the sorted result set reusable while only the text in the search box changes.
@@ -66,7 +68,25 @@ function useBrowseFilters(initial: BrowseFilters) {
 }
 
 export default function App() {
-  const orbit = useOrbit();
+  const [tab, setTab] = useState<
+      "Discover" | "Browse" | "Add-ons" | "Library" | "Downloads"
+    >("Discover"),
+    [gameId, setGameId] = useState<string | null>(() =>
+      new URLSearchParams(window.location.search).get("game"),
+    ),
+    [focusedId, setFocusedId] = useState("");
+  const [storageOpen, setStorageOpen] = useState(false),
+    [notificationsOpen, setNotificationsOpen] = useState(false),
+    [zeroOpen, setZeroOpen] = useState(false),
+    [autoOpen, setAutoOpen] = useState(false),
+    [pairOpen, setPairOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<"debrid" | undefined>();
+  // Crossbar, Cinema and Panorama show settings as a page of sections.
+  const [settingsPage, setSettingsPage] = useState<SettingsSection | null>(null);
+  const browsingStorefront = (tab === "Discover" || tab === "Browse") &&
+    !gameId && !settingsPage && !autoOpen && !storageOpen && !notificationsOpen && !zeroOpen && !pairOpen;
+  const quietView = browsingStorefront || (!!gameId && !settingsPage && !autoOpen && !pairOpen);
+  const orbit = useOrbit(quietView);
   const iface = useInterfacePrefs().prefs.name;
   const [handoffHash, setHandoffHash] = useState(() => window.location.hash);
   const [handoffReady, setHandoffReady] = useState("");
@@ -90,13 +110,6 @@ export default function App() {
       current = false;
     };
   }, [handoffHash, orbit.refresh]);
-  const [tab, setTab] = useState<
-      "Discover" | "Browse" | "Add-ons" | "Library" | "Downloads"
-    >("Discover"),
-    [gameId, setGameId] = useState<string | null>(() =>
-      new URLSearchParams(window.location.search).get("game"),
-    ),
-    [focusedId, setFocusedId] = useState("");
   const [focusedRail, setFocusedRail] = useState<"added" | "latest">("added");
   const selectAdded = useCallback((id: string) => {
     setFocusedRail("added");
@@ -112,6 +125,7 @@ export default function App() {
       handoffReady !== handoffHash ||
       orbit.error ||
       !orbit.ready ||
+      !orbit.catalogueCurrent ||
       !orbit.system?.paired
     )
       return;
@@ -138,18 +152,11 @@ export default function App() {
     handoffReady,
     orbit.error,
     orbit.ready,
+    orbit.catalogueCurrent,
     orbit.system?.paired,
     orbit.games,
     orbit.addons,
   ]);
-  const [storageOpen, setStorageOpen] = useState(false),
-    [notificationsOpen, setNotificationsOpen] = useState(false),
-    [zeroOpen, setZeroOpen] = useState(false),
-    [autoOpen, setAutoOpen] = useState(false),
-    [pairOpen, setPairOpen] = useState(false);
-  const [settingsSection, setSettingsSection] = useState<"debrid" | undefined>();
-  // Crossbar, Cinema and Panorama show settings as a page of sections.
-  const [settingsPage, setSettingsPage] = useState<SettingsSection | null>(null);
   const settingsReturn = useRef<(() => void) | null>(null);
   const closeSettings = useCallback((restoreSelection = true) => {
     setAutoOpen(false);
@@ -168,9 +175,10 @@ export default function App() {
   const library = useLibrary(
     !!orbit.system?.paired,
     tab === "Library" || storageOpen || settingsPage === "storage",
+    quietView,
   );
   const { games: displayGames, byId: gameAliases } = useMemo(() => groupBrowseGames(orbit.games), [orbit.games]);
-  const inventory = library.snapshot?.status === "ready" ? library.snapshot.games : undefined;
+  const inventory = orbit.system?.paired ? library.snapshot?.games : undefined;
   const libraryIcons = useMemo(() => {
     const icons = new Map<string, string>();
     for (const game of inventory || []) if (game.icon) icons.set(game.titleId, game.icon);
@@ -179,7 +187,7 @@ export default function App() {
   const allGames = useMemo(() => displayGames.concat(orbit.addons), [displayGames, orbit.addons]);
   // Progress changes the job objects on each poll. Catalogue membership only
   // depends on release IDs and the library inventory.
-  const libraryGames = library.stale ? undefined : library.snapshot?.games;
+  const libraryGames = inventory;
   const showCollection = tab === "Browse" || tab === "Discover" || tab === "Add-ons";
   const jobsByRelease = useMemo(() => groupById(showCollection ? orbit.jobs : [], j => j.releaseId), [showCollection, orbit.jobs]);
   const jobReleaseKey = useMemo(() => JSON.stringify([...jobsByRelease.keys()]), [jobsByRelease]);
@@ -225,8 +233,14 @@ export default function App() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const query = filters.query;
-  const selectedGame = gameId ? gameAliases.get(gameId) ?? orbit.addons.find(entry => entry.id === gameId) : undefined;
-  const titleDetails = useTitleDetails(selectedGame, orbit.system);
+  const currentGame = gameId ? gameAliases.get(gameId) ?? orbit.addons.find(entry => entry.id === gameId) : undefined;
+  const [lastGame, setLastGame] = useState<{ id: string; game: Game }>();
+  if (gameId && currentGame && (lastGame?.id !== gameId || lastGame.game !== currentGame))
+    setLastGame({ id: gameId, game: currentGame });
+  else if (!gameId && lastGame) setLastGame(undefined);
+  const selectedGame = currentGame ?? (lastGame?.id === gameId ? lastGame.game : undefined);
+  const titleAvailable = !!currentGame && orbit.ready && orbit.catalogueCurrent;
+  const titleDetails = useTitleDetails(gameId, selectedGame, orbit.system, titleAvailable);
   const game = useMemo(() => {
     if (!selectedGame || !titleDetails.data) return selectedGame;
     const { releases: _releases, pspkg: _pspkg, pspkgIndexed: _indexed, insights: _insights, textLogo, releaseDate, ...metadata } =
@@ -299,9 +313,8 @@ export default function App() {
   // Games in the PS5's Library, for Hide installed games. Like the TV app, the
   // last scan still counts while the Library rescans.
   const installedGames = useMemo(() => {
-    const games = library.snapshot?.status === "ready" ? library.snapshot.games : [];
-    return installedGameIds(displayGames, games);
-  }, [displayGames, library.snapshot?.status, library.snapshot?.games]);
+    return installedGameIds(displayGames, libraryGames ?? noLibraryGames);
+  }, [displayGames, libraryGames]);
   const selectedFavorites = criteria.collection === "favorites" ? favorites : emptyIds;
   const hiddenGames = criteria.hideInstalled ? installedGames : emptyIds;
   const sortedGames = useMemo(
@@ -327,21 +340,29 @@ export default function App() {
     };
   }, [catalogueGames, filters, favorites, installedGames, franchises, formatValues, gameTags, gameGenres]);
   const browsePage = tab === "Browse" || addonsPage;
-  const browsing = orbit.ready && !detailsOpen && !settingsPage && browsePage;
+  const browsing = !!orbit.system && !detailsOpen && !settingsPage && browsePage;
   const browseReset = useMemo(() => ({}), [filters, tab, iface]);
-  const metadataReset = useMemo(() => ({}), [browseReset, filtered]);
   const browseViewport = iface === "cinema" ? "#browse-results .cn-rows"
     : iface === "panorama" ? ".pn-browse .pn-page" : undefined;
   const browseList = useInfiniteList(browsePage ? filtered.length : 0, CATALOG_STEP,
     browseReset, browseViewport, iface === "panorama", 480);
   const browseSlice = useMemo(() => filtered.slice(0, browseList.visible), [filtered, browseList.visible]);
+  const catalogueScope = metadataScope(orbit.catalogueSystem && orbit.system
+    ? { ...orbit.catalogueSystem, paired: orbit.system.paired,
+      instanceId: orbit.catalogueSystem.catalogueRevision ? undefined : orbit.catalogueSystem.instanceId } : null, false);
+  const session = apiSessionRevision();
+  // Keep unchanged artwork URLs cached while a game is open.
+  const detailsArtworkScope = useMemo(() => catalogueScope, [detailsOpen, gameId, orbit.system?.paired, session]);
   const visibleGames = useCatalogueMetadata(
-    browseSlice, browsing, orbit.system, metadataReset,
+    browseSlice, browsing && orbit.ready && orbit.catalogueCurrent, catalogueScope, browseReset,
   );
   const { visible: browseVisibleCount, more: growBrowse } = browseList;
   const reachBrowse = useCallback((index: number) => {
     if (browsing && index >= Math.max(0, browseVisibleCount - 8)) growBrowse();
   }, [browsing, browseVisibleCount, growBrowse]);
+  const focusBrowseTile = useCallback((id: string) => {
+    reachBrowse(browseSlice.findIndex(game => game.id === id));
+  }, [browseSlice, reachBrowse]);
   useLayoutEffect(() => {
     if (tab !== "Browse" && !addonsPage) return;
     if (browseViewport) {
@@ -378,17 +399,17 @@ export default function App() {
   const discover = tab === "Discover" && !game;
   useEffect(() => {
     if (
-      orbit.games.length &&
+      !detailsOpen && orbit.games.length &&
       document.activeElement === document.body &&
       !document.querySelector('[role="dialog"]')
     )
       document
         .querySelector<HTMLElement>(".browse-grid .game-tile, .hero .primary")
         ?.focus({ preventScroll: true });
-  }, [orbit.games.length, orbit.ready]);
+  }, [detailsOpen, orbit.games.length, orbit.ready]);
   useEffect(() => {
-    if (orbit.ready && gameId && !game) setGameId(null);
-  }, [gameId, game, orbit.ready]);
+    if (orbit.ready && orbit.catalogueCurrent && gameId && !game) setGameId(null);
+  }, [gameId, game, orbit.ready, orbit.catalogueCurrent]);
   useLayoutEffect(() => {
     // Returning from a game page puts the list back where it was, before it
     // paints, with focus on the tile that opened it.
@@ -443,22 +464,33 @@ export default function App() {
   // with their own state (a game, Library, Downloads) and today's Browse
   // controls. Each interface only arranges them.
   const noticesNode = (
-    <>
+    <div className={browsingStorefront || detailsOpen ? "storefront-notices floating" : "storefront-notices"}>
       <UpdateNotice
         enabled={!!orbit.system?.paired && orbit.system.platform !== "desktop"}
-        hidden={autoOpen || pairOpen || storageOpen || notificationsOpen || zeroOpen}
+        hidden={detailsOpen || autoOpen || pairOpen || storageOpen || notificationsOpen || zeroOpen}
         onViewUpdate={() => { setSettingsPage("updates"); if (iface === "store") setAutoOpen(true); }}
         onAvailable={setUpdateAvailable}
       />
       <AnnouncementNotice
         enabled={!!orbit.system?.paired}
-        hidden={autoOpen || pairOpen || storageOpen || notificationsOpen || zeroOpen}
+        hidden={detailsOpen || autoOpen || pairOpen || storageOpen || notificationsOpen || zeroOpen}
       />
       {orbit.error && (
         <div className="connection-error" role="status">
           {orbit.error}
           <button onClick={() => void orbit.reconnect()}>{t("Reconnect")}</button>
         </div>
+      )}
+      {!orbit.ready && !!orbit.system && !orbit.error && (
+        <div className="connection-error" role="status">
+          {orbit.catalogueRetryError || orbit.catalogueFailure?.message || t("Opening Orbit Store…")}
+          {orbit.catalogueFailure?.retry && (
+            <button disabled={orbit.catalogueRetryBusy} onClick={() => void orbit.retryCatalogue()}>{t("Try again")}</button>
+          )}
+        </div>
+      )}
+      {orbit.ready && orbit.catalogueCurrent && detailsOpen && !currentGame && (
+        <div className="connection-error" role="status">{t("This download option is no longer available.")}</div>
       )}
       {orbit.system && !orbit.system.stateHealthy && (
         <div className="connection-error" role="alert">
@@ -473,7 +505,7 @@ export default function App() {
         openQueue={openDownload}
         hidden={autoOpen || pairOpen || storageOpen || notificationsOpen || zeroOpen}
       />
-    </>
+    </div>
   );
   const handoffNoticesNode = (
     <>
@@ -507,8 +539,9 @@ export default function App() {
   };
   const detailsNode = game ? (
     <Details
-      key={`${game.id}:${handoff?.releaseId || ""}:${handoff?.storageId || ""}`}
+      key={JSON.stringify([gameId, handoff?.releaseId, handoff?.storageId])}
       game={game}
+      serviceReady={titleAvailable && !orbit.error}
       titleDetails={titleDetails}
       back={back}
       initialSelection={handoff && handoff.gameId === gameId ? handoff : undefined}
@@ -523,7 +556,7 @@ export default function App() {
       fetchPspkgLinks={orbit.fetchPspkgLinks}
       downloadPspkgLink={orbit.downloadPspkgLink}
       openQueue={openDownload}
-      library={library.stale ? [] : library.snapshot?.games || []}
+      library={orbit.system?.paired ? libraryGames ?? noLibraryGames : noLibraryGames}
       openLibrary={openLibrary}
       favorite={favorites.has(game.id)}
       setFavorite={(value) => setFavorite(game.id, value)}
@@ -861,7 +894,7 @@ export default function App() {
       pairing={<Pairing inline system={orbit.system} pair={orbit.pair} close={() => closeSettings()} />}
     />
   ) : null;
-  if (!orbit.ready) {
+  if (!orbit.system && !detailsOpen) {
     const catalogueFailure = orbit.catalogueFailure;
     return (
       <main className="opening-screen">
@@ -898,7 +931,8 @@ export default function App() {
     );
   }
   return (
-    <ArtworkScope.Provider value={metadataScope(orbit.system, false)}>
+    <ArtworkScope.Provider value={detailsOpen ? detailsArtworkScope : catalogueScope}>
+    <BoundTileArtwork.Provider value={consoleBrowser}>
     <LibraryIcons.Provider value={libraryIcons}>
     <div
       className={`app screen-${game ? "details" : tab.toLowerCase()} ${discover ? "discover" : ""} ${consoleBrowser ? "console-browser" : ""} iface-${iface}`}
@@ -1165,7 +1199,7 @@ export default function App() {
                       favorite={favorites.has(g.id)}
                       priority={index < firstCovers}
                       open={open}
-                      onFocus={() => reachBrowse(index)}
+                      onFocus={focusBrowseTile}
                       hoverTitle={!addonsPage}
                     />
                   ))}
@@ -1257,6 +1291,7 @@ export default function App() {
       <FavoriteNotice notice={orbit.favoriteNotice} />
     </div>
     </LibraryIcons.Provider>
+    </BoundTileArtwork.Provider>
     </ArtworkScope.Provider>
   );
 }

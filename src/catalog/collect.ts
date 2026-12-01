@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, ApiError, freshRequestId } from "../api";
+import { api, ApiError, apiSessionRevision, freshRequestId } from "../api";
 import { t } from "../i18n";
 import { type GameInsights, mergeInsights } from "../insights";
 import { gamePlatform, type PlayStationPlatform } from "../platform";
@@ -7,6 +7,7 @@ import type { Game, GameDetailMetadata, Release, System } from "../types";
 import { mergeGameMetadata } from "./categorize";
 import { createMetadataCache, metadataScope, METADATA_BATCH_SIZE } from "./metadataCache";
 import { catalogueAnchor } from "./qualify";
+import { shareSnapshot } from "../snapshot";
 
 export const CATALOG_STEP = METADATA_BATCH_SIZE;
 
@@ -23,7 +24,11 @@ export function catalogueMetadataBatches(games: Game[]) {
 }
 
 type CatalogueMetadata = Partial<Release> & Pick<Release, "id">;
-type MetadataBatch = Map<string, CatalogueMetadata>;
+type MetadataBatch = {
+  rows: Map<string, CatalogueMetadata>;
+  attempts: number;
+  retryAt: number;
+};
 const catalogueMetadata = createMetadataCache(async (ids) => {
   const result = await api<{ games: CatalogueMetadata[] }>(
     `/catalog/metadata?ids=${encodeURIComponent(ids.join(","))}`,
@@ -31,47 +36,61 @@ const catalogueMetadata = createMetadataCache(async (ids) => {
   return new Map(result.games.map(row => [row.id, row]));
 }, () => 15 * 60 * 1000, 1024);
 
-export function useCatalogueMetadata(games: Game[], active: boolean, system: System | null, reset: unknown) {
+export function useCatalogueMetadata(games: Game[], active: boolean, scope: string, reset: object) {
   const batches = useMemo(() => catalogueMetadataBatches(games), [games]);
-  const scope = metadataScope(system, false);
-  const key = useMemo(() => ({}), [reset, scope, active]);
-  const [snapshot, setSnapshot] = useState<{ key: object; batches: Map<string, MetadataBatch> }>();
-  const loaded = snapshot?.key === key ? snapshot.batches : undefined;
-  const next = active ? batches.find((ids) => ids && !loaded?.has(ids)) : undefined;
+  const [snapshot, setSnapshot] = useState<{ scope: string; reset: object; batches: Map<string, MetadataBatch> }>();
+  const loaded = snapshot?.scope === scope && snapshot.reset === reset ? snapshot.batches : undefined;
+  const pending = active ? batches.find((ids) => ids && !loaded?.has(ids)) : undefined;
+  let next = pending;
+  if (active && !next && loaded) {
+    let earliest = Infinity;
+    for (const ids of batches) {
+      const retryAt = loaded.get(ids)?.retryAt;
+      if (!retryAt || retryAt >= earliest) continue;
+      earliest = retryAt;
+      next = ids;
+    }
+  }
+  const previous = next ? loaded?.get(next) : undefined;
   useEffect(() => {
     if (!next) return;
     let live = true;
     const ids = next.split(",");
-    const finish = (batch: MetadataBatch) => {
-      if (!live) return;
-      setSnapshot((current) => {
-        const completed = new Map(current?.key === key ? current.batches : undefined);
-        completed.set(next, batch);
-        return { key, batches: completed };
-      });
-    };
     // Let consecutive search and filter changes settle. Appending another
     // visible batch leaves the current request in flight.
+    const delay = previous ? Math.max(0, previous.retryAt - Date.now())
+      : ids.every(id => catalogueMetadata.peek(scope, id)) ? 0 : 120;
     const timer = setTimeout(() => {
-      void Promise.allSettled(ids.map(id => catalogueMetadata.load(scope, id))).then(results => {
-        const rows = new Map<string, CatalogueMetadata>();
+      const rows = new Map(previous?.rows);
+      void Promise.allSettled(ids.filter(id => !rows.has(id)).map(id => catalogueMetadata.load(scope, id))).then(results => {
+        if (!live) return;
+        let failed = false;
         for (const result of results) {
           if (result.status === "fulfilled" && result.value) rows.set(result.value.id, result.value);
+          if (result.status === "rejected" &&
+              (!(result.reason instanceof ApiError) || result.reason.status >= 500 || result.reason.status === 429))
+            failed = true;
         }
-        finish(rows);
+        const attempts = (previous?.attempts ?? 0) + 1;
+        const retryAt = failed && attempts < 4 ? Date.now() + 3500 * 2 ** (attempts - 1) : 0;
+        setSnapshot((current) => {
+          const completed = new Map(current?.scope === scope && current.reset === reset ? current.batches : undefined);
+          completed.set(next, { rows, attempts, retryAt });
+          return { scope, reset, batches: completed };
+        });
       });
-    }, ids.every(id => catalogueMetadata.peek(scope, id)) ? 0 : 120);
+    }, delay);
     return () => {
       clearTimeout(timer);
       live = false;
     };
-  }, [next, key, scope]);
+  }, [next, previous, scope, reset]);
   return useMemo(() => games.map((game, index) => {
     const anchor = catalogueAnchor(game);
     if (!anchor) return game;
     const ids = batches[Math.floor(index / CATALOG_STEP)];
     const cached = catalogueMetadata.peek(scope, anchor.id);
-    const metadata = loaded?.get(ids)?.get(anchor.id) ?? cached?.row;
+    const metadata = loaded?.get(ids)?.rows.get(anchor.id) ?? cached?.row;
     if (!metadata) return { ...game, deferCover: !cached && !loaded?.has(ids) };
     const result = { ...game };
     mergeGameMetadata(result, {
@@ -125,45 +144,63 @@ export async function fetchTitleDetails(id: string, scope: string) {
   return detail;
 }
 
-export function useTitleDetails(game: Game | undefined, system: System | null) {
-  const anchors = useMemo(() => {
-    if (!game || !system?.paired) return [];
+export function useTitleDetails(
+  gameId: string | null, game: Game | undefined, system: System | null, available: boolean,
+) {
+  const anchorKey = useMemo(() => {
+    if (!game || !system?.paired) return "";
     const packaged = game.releases.filter(r => r.catalogueOnly);
-    if (packaged.length) return packaged;
-    return game.addonId ? [] : game.releases.slice(0, 1);
+    const anchors = packaged.length ? packaged : game.addonId ? [] : game.releases.slice(0, 1);
+    return anchors.length ? JSON.stringify(anchors.map(r => [r.id, r.gameId, gamePlatform(r)])) : "";
   }, [game, system?.paired]);
   const scope = metadataScope(system);
-  const key = anchors.length ? JSON.stringify([anchors.map(row => row.id), scope]) : "";
-  const [snapshot, setSnapshot] = useState<{ key: string; data?: TitleDetails; error?: string }>();
+  const publication = metadataScope(system, false);
+  const session = apiSessionRevision();
+  const key = anchorKey ? JSON.stringify([anchorKey, scope]) : "";
+  const [snapshot, setSnapshot] = useState<{
+    key: string; publication: string; anchorKey: string;
+    gameId: string | null; session: number; data?: TitleDetails; error?: string;
+  }>();
   useEffect(() => {
-    if (!anchors.length) {
+    if (!key) {
       setSnapshot(undefined);
       return;
     }
+    if (!available) return;
+    const anchors: [string, string, PlayStationPlatform][] = JSON.parse(anchorKey);
     let live = true;
-    void Promise.allSettled(anchors.map(async anchor => {
-      const title = await fetchTitleDetails(anchor.id, scope);
-      return {
-        ...title,
-        pspkg: (title.pspkgIndexed ? title.pspkg : []).map(listing => ({
-          ...listing,
-          gameId: listing.gameId || anchor.gameId,
-          platform: listing.platform ?? gamePlatform(anchor),
-        })),
-      };
-    }
-    )).then(results => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function load(delay: number) {
+      const results = await Promise.allSettled(anchors.map(async ([id, anchorGameId, platform]) => {
+        const title = await fetchTitleDetails(id, scope);
+        return {
+          ...title,
+          pspkg: (title.pspkgIndexed ? title.pspkg : []).map(listing => ({
+            ...listing,
+            gameId: listing.gameId || anchorGameId,
+            platform: listing.platform ?? platform,
+          })),
+        };
+      }));
       if (!live) return;
+      const retry = results.find(result => result.status === "rejected" &&
+        (!(result.reason instanceof ApiError) || result.reason.status >= 500 ||
+          result.reason.status === 408 || result.reason.status === 429));
+      if (retry?.status === "rejected") {
+        const wait = Math.max(delay, (retry.reason instanceof ApiError ? retry.reason.retryAfter ?? 0 : 0) * 1000);
+        timer = setTimeout(() => void load(Math.min(delay * 2, 15_000)), wait);
+        return;
+      }
       const titles = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
       if (!titles.length) {
         const error = results[0].status === "rejected" ? results[0].reason : undefined;
-        setSnapshot({ key, error: error instanceof Error ? error.message : "" });
+        setSnapshot({ key, publication, anchorKey, gameId, session, error: error instanceof Error ? error.message : "" });
         return;
       }
       const { releases: _releases, pspkg: _pspkg, pspkgIndexed: _indexed, ...metadata } =
         titles.find(title => title.keyArt) ??
         titles.find(title => title.thumbnailUrl || title.backgroundUrl || title.playStationRatingCount) ?? titles[0];
-      setSnapshot({ key, data: {
+      const data: TitleDetails = {
         ...metadata,
         releases: [...new Map(titles.flatMap(title => title.releases).map(row => [row.id, row])).values()],
         pspkg: [...new Map(titles.flatMap(title => title.pspkg).map(row => [row.id, row])).values()],
@@ -171,14 +208,25 @@ export function useTitleDetails(game: Game | undefined, system: System | null) {
         textLogo: titles.find(title => title.textLogo)?.textLogo,
         insights: titles.reduce<GameInsights | undefined>((insights, title) =>
           mergeInsights(insights, title.insights), undefined),
-      }});
-    });
-    return () => { live = false; };
-  }, [anchors, key, scope]);
+      };
+      setSnapshot(current => ({
+        key, publication, anchorKey, gameId, session,
+        data: current?.gameId === gameId && current.session === session && current.data
+          ? shareSnapshot(current.data, data) : data,
+      }));
+    }
+    void load(1000);
+    return () => { live = false; clearTimeout(timer); };
+  }, [anchorKey, available, gameId, key, publication, scope, session]);
+  const sameGame = !!key && snapshot?.gameId === gameId && snapshot.session === session;
+  const current = sameGame && snapshot.key === key;
   return {
-    data: snapshot?.key === key ? snapshot?.data : undefined,
-    error: snapshot?.key === key ? snapshot.error : undefined,
-    loading: !!key && snapshot?.key !== key,
+    // Keep the open page populated while the catalogue or service changes.
+    data: sameGame ? snapshot.data : undefined,
+    error: current ? snapshot.error : undefined,
+    loading: available && !!key && !current,
+    stale: sameGame && !!snapshot.data &&
+      (snapshot.publication !== publication || snapshot.anchorKey !== anchorKey),
   };
 }
 
@@ -204,7 +252,8 @@ const providerMetadata = createMetadataCache(async (ids) => {
 
 export function useProviderMetadata(ids: string, system: System | null, torboxRevision: number | undefined) {
   const scope = JSON.stringify([metadataScope(system), torboxRevision]);
-  const [snapshot, setSnapshot] = useState<{ scope: string; files: Record<string, ProviderFile> }>();
+  const publication = JSON.stringify([metadataScope(system, false), torboxRevision]);
+  const [snapshot, setSnapshot] = useState<{ publication: string; files: Record<string, ProviderFile> }>();
   useEffect(() => {
     if (!system?.paired || !ids) return;
     let live = true;
@@ -224,7 +273,9 @@ export function useProviderMetadata(ids: string, system: System | null, torboxRe
         return !!row.value?.pending;
       });
       if (Object.keys(files).length) {
-        setSnapshot(current => ({ scope, files: { ...(current?.scope === scope ? current.files : {}), ...files } }));
+        setSnapshot(current => shareSnapshot(current, {
+          publication, files: { ...(current?.publication === publication ? current.files : {}), ...files },
+        }));
       }
       if (pending.length) {
         timer = setTimeout(() => void poll(), delay);
@@ -236,8 +287,8 @@ export function useProviderMetadata(ids: string, system: System | null, torboxRe
     }
     void poll();
     return () => { live = false; clearTimeout(timer); };
-  }, [ids, scope, system?.paired]);
-  return system?.paired && snapshot?.scope === scope ? snapshot.files : {};
+  }, [ids, publication, scope, system?.paired]);
+  return system?.paired && snapshot?.publication === publication ? snapshot.files : {};
 }
 
 type CurrentVersion = { version: string; titleId: string };

@@ -1,7 +1,7 @@
 /* Defer artwork outside the loading area even on browsers without native
- * lazy loading. Catalogue tiles stop observing once they start loading. */
+ * lazy loading. The PS5 also releases distant covers after a long scroll. */
 const watched = new Map<Element, (visible: boolean) => void>();
-const geometry = new Map<Element, { load: (visible: boolean) => void; margin: number }>();
+const geometry = new Map<Element, (rect: DOMRect) => void>();
 const defaultMargin = 180;
 const tileMargin = 520;
 let observer: IntersectionObserver | undefined;
@@ -25,26 +25,23 @@ function cleanup() {
 function checkVisible() {
   frame = 0;
   // Read tile geometry even when a horizontal rail clips the next few cards.
-  const visibility = [...geometry].map(([element, { load, margin }]) => {
-    const rect = element.getBoundingClientRect();
-    const visible =
-      rect.width > 0 &&
-      rect.height > 0 &&
-      rect.bottom > -margin &&
-      rect.top < window.innerHeight + margin &&
-      rect.right > -margin &&
-      rect.left < window.innerWidth + margin;
-    return { load, visible };
-  });
-  visibility.forEach(({ load, visible }) => load(visible));
+  const positions = [...geometry].map(([element, check]) => ({ rect: element.getBoundingClientRect(), check }));
+  positions.forEach(({ rect, check }) => check(rect));
 }
 function schedule() {
   if (!frame) frame = requestAnimationFrame(checkVisible);
 }
-export function watchArtwork(element: Element, load: (visible: boolean) => void, retainOffscreen = false) {
-  let previous: boolean | undefined;
+export function watchArtwork(
+  element: Element, load: (visible: boolean) => void,
+  { retainOffscreen, boundRetention, initiallyVisible }: {
+    retainOffscreen: boolean;
+    boundRetention: boolean;
+    initiallyVisible: boolean;
+  },
+) {
+  let previous: boolean | undefined = initiallyVisible || undefined;
   const report = (visible: boolean) => {
-    if (retainOffscreen && !visible) return;
+    if (retainOffscreen && !boundRetention && !visible) return;
     if (visible !== previous) {
       previous = visible;
       load(visible);
@@ -58,7 +55,16 @@ export function watchArtwork(element: Element, load: (visible: boolean) => void,
     );
     observer.observe(element);
   } else {
-    geometry.set(element, { load: report, margin: retainOffscreen ? tileMargin : defaultMargin });
+    geometry.set(element, (rect) => {
+      // A catalogue tucked behind Details keeps the covers it already has.
+      if (boundRetention && (!rect.width || !rect.height)) return;
+      const margin = retainOffscreen ? tileMargin : defaultMargin;
+      const horizontal = boundRetention && previous ? Math.max(margin, window.innerWidth * 2) : margin;
+      const vertical = boundRetention && previous ? Math.max(margin, window.innerHeight * 2) : margin;
+      report(rect.width > 0 && rect.height > 0 &&
+        rect.bottom > -vertical && rect.top < window.innerHeight + vertical &&
+        rect.right > -horizontal && rect.left < window.innerWidth + horizontal);
+    });
     if (!listening) {
       window.addEventListener("scroll", schedule, {
         capture: true,

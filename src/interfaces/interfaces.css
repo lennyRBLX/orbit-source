@@ -503,7 +503,7 @@ html:not(.pointer) .pn-nav button:focus {
   margin-inline-start: -0.45rem;
 }
 .pn-shell main .update-notice,
-.pn-shell > .update-notice {
+.pn-shell > .storefront-notices > .update-notice {
   border-radius: 0;
 }
 .pn-page {

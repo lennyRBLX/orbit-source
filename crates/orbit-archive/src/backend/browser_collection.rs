@@ -30,8 +30,8 @@ use super::super::super::{
     viking_cookies::pspkg_apply_browser_cookies,
 };
 use super::{
-    Resolved, Work, active, lifecycle, orbit_backend_test_mode, orbit_browser_worker_port,
-    probe_browser_open, selected, state,
+    Resolved, Work, active, browser_return_url, lifecycle, orbit_backend_test_mode,
+    orbit_browser_worker_port, probe_browser_open, selected, state,
 };
 
 const CHOICES: usize = 256;
@@ -550,13 +550,9 @@ fn preview(links: &[PspkgLink]) -> bool {
     if cfg!(all(feature = "ps5", target_os = "freebsd")) && work.to_browser && !work.stopped {
         let port = unsafe { orbit_browser_worker_port() };
         let game = unsafe { CStr::from_ptr(work.game) };
-        let mut home = format!("http://127.0.0.1:{port}/?game=").into_bytes();
-        home.extend_from_slice(game.to_bytes());
-        home.extend_from_slice(b"#pspkg");
-        if let Ok(home) = CString::new(home) {
-            drop(lock);
-            unsafe { probe_browser_open(home.as_ptr()) };
-        }
+        let home = browser_return_url(port, game, true);
+        drop(lock);
+        unsafe { probe_browser_open(home.as_ptr()) };
     }
     true
 }

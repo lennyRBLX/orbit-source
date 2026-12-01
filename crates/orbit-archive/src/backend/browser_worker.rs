@@ -7,6 +7,7 @@ use std::{
 };
 
 use super::super::{
+    archive_account::percent_encode,
     http_response::Message,
     private_state::scrub,
     release::{Release, text},
@@ -130,6 +131,22 @@ impl Work {
     fn failure(&self) -> &CStr {
         unsafe { CStr::from_ptr(self.failure) }
     }
+}
+
+fn browser_return_url(port: c_int, game: &CStr, pspkg: bool) -> CString {
+    let mut home = format!("http://127.0.0.1:{port}/").into_bytes();
+    if !game.is_empty() {
+        home.extend_from_slice(b"?game=");
+        let offset = home.len();
+        home.resize(offset + game.count_bytes() * 3, 0);
+        let mut end = offset;
+        percent_encode(&mut home, &mut end, game.to_bytes()).expect("space for encoded game ID");
+        home.truncate(end);
+        if pspkg {
+            home.extend_from_slice(b"#pspkg");
+        }
+    }
+    CString::new(home).expect("local UI URL")
 }
 
 fn same_release(selected: &Release, current: &Release) -> bool {
@@ -503,7 +520,12 @@ fn download(work: Work, mut lock: OrbitLock) {
         && unsafe { CStr::from_ptr(current.phase) } == c"queued"
     {
         let port = unsafe { orbit_browser_worker_port() };
-        let home = CString::new(format!("http://127.0.0.1:{port}/")).expect("local UI URL");
+        let game = if current.refresh.is_null() {
+            text(&current.release().game_id)
+        } else {
+            c""
+        };
+        let home = browser_return_url(port, game, false);
         drop(lock);
         let returned = unsafe { probe_browser_open(home.as_ptr()) };
         lock = OrbitLock::acquire();
@@ -574,6 +596,22 @@ extern "C" fn browser_stop() {
 mod tests {
     use super::super::super::release::set;
     use super::*;
+
+    #[test]
+    fn provider_return_opens_the_game_or_orbit_home() {
+        assert_eq!(
+            browser_return_url(34177, c"catalogue&title#one", false).as_c_str(),
+            c"http://127.0.0.1:34177/?game=catalogue%26title%23one",
+        );
+        assert_eq!(
+            browser_return_url(34177, c"game-01", true).as_c_str(),
+            c"http://127.0.0.1:34177/?game=game-01#pspkg",
+        );
+        assert_eq!(
+            browser_return_url(34177, c"", false).as_c_str(),
+            c"http://127.0.0.1:34177/",
+        );
+    }
 
     #[test]
     fn browser_selection_rejects_changed_provider_path_or_file_identity() {

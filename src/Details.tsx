@@ -60,6 +60,7 @@ export function Details({
   browseFilters,
   back,
   game,
+  serviceReady,
   titleDetails,
   drives,
   system,
@@ -86,7 +87,8 @@ export function Details({
   browseFilters?: BrowseFilters;
   back: () => void;
   game: Game;
-  titleDetails: { data?: TitleDetails; loading: boolean; error?: string };
+  serviceReady: boolean;
+  titleDetails: { data?: TitleDetails; loading: boolean; stale: boolean; error?: string };
   drives: Storage[];
   system: System | null;
   jobs: Job[];
@@ -109,8 +111,7 @@ export function Details({
   // The section the game was opened from, for Crossbar's breadcrumb.
   section?: string;
 }) {
-  // Only a drive the user picked (here or before a browser handoff). Until
-  // then the default follows the selected option's size.
+  // A drive the user picked (here or before a browser handoff).
   const [destination, setDestination] = useState(
       initialSelection?.storageId || "",
     ),
@@ -118,6 +119,7 @@ export function Details({
     [pending, setPending] = useState(false),
     [error, setError] = useState("");
   const [downloadAgain, setDownloadAgain] = useState(false);
+  const [suggestedDrive, setSuggestedDrive] = useState<{ releaseId: string; driveId: string }>();
   const [sheet, setSheet] = useState<SheetView | null>(
     initialSelection ? "downloads" : null,
   );
@@ -203,7 +205,8 @@ export function Details({
     ...platformReleases.map((r) => community?.releases.find((extra) => extra.id === r.id) ?? r),
     ...(community?.releases.filter((r) => !game.releases.some((existing) => existing.id === r.id)) ?? []),
   ].filter(r => gamePlatform(r) === downloadPlatform && !r.catalogueOnly && !isPspkgListing(r));
-  const torboxRevision = debrid.status?.connected && !debrid.status.busy ? debrid.status.revision : undefined;
+  // An account check can toggle busy without invalidating the last revision.
+  const torboxRevision = debrid.status?.connected ? debrid.status.revision : undefined;
   const metadataIds = communityOptions
     .filter((r) => r.providerMetadata)
     .map((r) => r.id)
@@ -265,10 +268,11 @@ export function Details({
   // Preserve the game and its library actions when every download option is missing.
   const gameOptions = availableReleases.filter(r => !r.pspkgContentKind || r.pspkgContentKind === "game");
   const sourceFilters = browseFilters && { ...browseFilters, platform: "" };
-  const release = availableReleases.find((r) => r.id === releaseId) ||
+  const release = options.find((r) => r.id === releaseId) ||
     (gameOptions.length ? preferredRelease(gameOptions, sourceFilters) : undefined) ||
-    availableReleases[0] || catalogueOptions.find((r) => r.id === releaseId) ||
-    catalogueOptions[0] || packagedAnchor || platformReleases[0];
+    availableReleases[0] || catalogueOptions[0] || packagedAnchor || platformReleases[0] ||
+    community?.releases.find(r => gamePlatform(r) === downloadPlatform) || game.releases[0];
+  const downloadRefreshing = !serviceReady || titleDetails.stale;
   const selectedOptionAvailable = availableReleases.some(r =>
     r.id === release.id && (!handoff || r.id === releaseId) &&
     (r.id !== handoff?.releaseId || r.browserAvailable));
@@ -291,9 +295,17 @@ export function Details({
     option.id === release.id ? torbox : torboxAvailable(debrid.status, option));
   const transferRelease = torbox && release.torboxSizeBytes
     ? { ...release, sizeBytes: release.torboxSizeBytes } : release;
+  const previousDrive = suggestedDrive?.releaseId === release.id
+    ? drives.find(d => d.id === suggestedDrive.driveId) : undefined;
   const drive = destination
     ? drives.find((d) => d.id === destination)
-    : defaultDrive(drives, system?.preferredStorage, transferRelease, jobs);
+    : previousDrive && downloadSpacePlan(transferRelease, previousDrive, jobs).enough
+      ? previousDrive
+      : defaultDrive(drives, system?.preferredStorage, transferRelease, jobs);
+  // Preserve the suggested drive when another transfer changes the ranking.
+  if (!destination && drive &&
+      (suggestedDrive?.releaseId !== release.id || suggestedDrive?.driveId !== drive.id))
+    setSuggestedDrive({ releaseId: release.id, driveId: drive.id });
   // Jobs are per option and drive. A finished one can be downloaded again once its file is gone.
   const existing = jobs.find((job) => job.releaseId === release.id && job.storageId === drive?.id);
   const space = drive ? downloadSpacePlan(transferRelease, drive, jobs) : null;
@@ -305,6 +317,7 @@ export function Details({
   // Get everything: this option with its DLC, on the drive Download uses.
   const everything = useEverything({
     game, release, delivery, drive, jobs, library, system, catalog,
+    downloadRefreshing,
     open: sheet === "everything" || xbMenu === "everything" || panoramaEverything,
   });
   // Bundles accept catalogue release IDs; a fetched provider uses the PSPKG download action.
@@ -328,6 +341,7 @@ export function Details({
   const showDownload =
     downloadAgain || !collection || collection.kind === "related";
   const downloadUnavailable =
+    downloadRefreshing ||
     (release.providerMissing && !canTorbox) ||
     !selectedOptionAvailable ||
     pending ||
@@ -340,21 +354,21 @@ export function Details({
   // Download doesn't fit on this drive: it opens Not enough space instead.
   const short = !!drive && !enough;
   useEffect(() => {
-    if (!handoff && releases.length && release.id !== releaseId)
+    if (!handoff && !downloadRefreshing && !releaseId && selectedOptionAvailable)
       setReleaseId(release.id);
-  }, [handoff, releases.length, release.id, releaseId]);
+  }, [handoff, downloadRefreshing, release.id, releaseId, selectedOptionAvailable]);
   useEffect(() => {
     setError("");
     setDownloadAgain(false);
     setDelivery(null);
-  }, [downloadPlatform, releaseId]);
+  }, [platformChoice, releaseId]);
   useEffect(() => {
     window.scrollTo(0, 0);
     if (initialSelection) return;
     page.current
       ?.querySelector<HTMLElement>(".hub-primary")
       ?.focus({ preventScroll: true });
-  }, [game.id, initialSelection]);
+  }, [initialSelection]);
   // Not enough space: free some up on this drive, or use another drive with room.
   // Either way the download carries on by itself.
   function freeSpace(run: (driveId?: string) => void) {
@@ -372,7 +386,7 @@ export function Details({
     else void start();
   }
   async function start(driveId = drive?.id) {
-    if (!selectedOptionAvailable) return;
+    if (downloadRefreshing || !selectedOptionAvailable) return;
     if (externalPage) {
       window.location.assign(externalPage);
       return;
@@ -395,7 +409,7 @@ export function Details({
     }
   }
   async function verifyProvider(driveId = drive?.id) {
-    if (!driveId) return;
+    if (downloadRefreshing || !selectedOptionAvailable || !driveId) return;
     setPending(true);
     setError("");
     try {
@@ -415,7 +429,7 @@ export function Details({
     }
   }
   async function fetchLinks() {
-    if (!listingId) return;
+    if (downloadRefreshing || !listingId) return;
     setPending(true);
     setError("");
     try {
@@ -464,7 +478,7 @@ export function Details({
     else if (!downloadAgain && collection?.job) openQueue(collection.job.id);
     else if (!downloadAgain && collection?.kind === "library" && libraryGame)
       viewLibrary();
-    else if (selectedOptionAvailable && (!release.providerMissing || canTorbox)) {
+    else if (!downloadRefreshing && selectedOptionAvailable && (!release.providerMissing || canTorbox)) {
       rememberChoice(release);
       const run = (id?: string) => void (useBrowser && delivery === "direct" && !release.pspkgListingId ? verifyProvider(id) : start(id));
       if (short && !externalPage) freeSpace(run);
@@ -479,7 +493,7 @@ export function Details({
         ? t("View in Library")
         : release.providerMissing && !canTorbox
           ? release.torboxPending ? t("Please wait…") : t("Unavailable")
-          : pending
+          : pending || downloadRefreshing
           ? t("Please wait…")
           : noDownloadOptions
             ? titleDetails.loading ? t("Please wait…") : t("Unavailable")
@@ -522,7 +536,7 @@ export function Details({
     }
   };
   const showPspkg = !game.addonId && !!listingId;
-  const fetchDisabled = pending || !!browser?.active || !browser?.available;
+  const fetchDisabled = downloadRefreshing || pending || !!browser?.active || !browser?.available;
   const fetchLabel = fetched.length ? t("Refresh PSPKG links") : t("Fetch PSPKG");
   const fetchButton = showPspkg && (
     <button className={iface === "cinema" ? "cn-button" : "pspkg-fetch"} type="button"

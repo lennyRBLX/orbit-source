@@ -64,7 +64,7 @@ export function UpdateNotice({
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [enabled, hidden]);
+  }, [enabled]);
   if (
     !enabled ||
     hidden ||

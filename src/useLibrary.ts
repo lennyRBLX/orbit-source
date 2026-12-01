@@ -2,14 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, libraryAction } from "./api";
 import { t } from "./i18n";
 import { useSnapshot } from "./useSnapshot";
+import { useVisiblePolling } from "./useVisiblePolling";
 import { refreshDeadline } from "./snapshot";
 import type { LibrarySnapshot, LibraryStorage } from "./types";
 
-export function useLibrary(paired: boolean, includeStorage: boolean) {
+export function useLibrary(paired: boolean, includeStorage: boolean, browsing: boolean) {
   const [snapshot, setSnapshot] = useSnapshot<LibrarySnapshot | null>(null);
   const [storage, setStorage] = useSnapshot<LibraryStorage | null>(null);
-  const [error, setError] = useState("");
-  const [storageError, setStorageError] = useState("");
+  const [error, setError] = useSnapshot("");
+  const [storageError, setStorageError] = useSnapshot("");
   const [submitting, setSubmitting] = useState(false);
   const [refreshAt, setRefreshAt] = useState(0);
   const epoch = useRef(0);
@@ -43,7 +44,7 @@ export function useLibrary(paired: boolean, includeStorage: boolean) {
       await task;
       if (reads.current === task) reads.current = null;
     },
-    [paired, setSnapshot],
+    [paired, setError, setSnapshot],
   );
   const readStorage = useCallback(
     async (manual = false) => {
@@ -72,7 +73,7 @@ export function useLibrary(paired: boolean, includeStorage: boolean) {
       await task;
       if (storageReads.current === task) storageReads.current = null;
     },
-    [paired, setStorage],
+    [paired, setStorage, setStorageError],
   );
   useEffect(() => {
     epoch.current++;
@@ -82,20 +83,13 @@ export function useLibrary(paired: boolean, includeStorage: boolean) {
       setError("");
       setStorageError("");
     }
-    void read();
-    // One shared inventory subscription feeds cards, details, downloads and Library.
-    const timer = setInterval(() => void read(), 2000);
     return () => {
       epoch.current++;
-      clearInterval(timer);
     };
-  }, [paired, read]);
-  useEffect(() => {
-    if (!paired || !includeStorage) return;
-    void readStorage();
-    const timer = setInterval(() => void readStorage(), 2000);
-    return () => clearInterval(timer);
-  }, [paired, includeStorage, readStorage]);
+  }, [paired, setError, setSnapshot, setStorage, setStorageError]);
+  // Browsing uses the same last known inventory, with fewer background scans.
+  useVisiblePolling(read, !paired ? null : browsing ? 8000 : 2000);
+  useVisiblePolling(readStorage, paired && includeStorage ? 2000 : null);
   useEffect(() => {
     if (!refreshAt) return;
     const timer = setTimeout(

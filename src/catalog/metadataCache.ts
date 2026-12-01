@@ -3,7 +3,9 @@ import type { System } from "../types";
 
 export const METADATA_BATCH_SIZE = 32;
 
-export function metadataScope(system: System | null, includeRemote = true) {
+type MetadataIdentity = Pick<System, "version" | "instanceId" | "catalogueRevision" | "remoteGeneration" | "paired">;
+
+export function metadataScope(system: MetadataIdentity | null, includeRemote = true) {
   return JSON.stringify([system?.version, system?.instanceId, system?.catalogueRevision,
     includeRemote ? system?.remoteGeneration : undefined, system?.paired, apiSessionRevision()]);
 }

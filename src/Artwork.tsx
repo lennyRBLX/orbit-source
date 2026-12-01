@@ -6,6 +6,7 @@ import type { Game, Job, LibraryGame } from "./types";
 
 export const LibraryIcons = createContext<ReadonlyMap<string, string>>(new Map());
 export const ArtworkScope = createContext("");
+export const BoundTileArtwork = createContext(false);
 type DownloadArtwork = Pick<Job, "titleId" | "gameId">;
 export type ArtworkGame = (Pick<Game, "releases" | "deferCover"> | Pick<LibraryGame, "titleId"> | DownloadArtwork) &
   Pick<LibraryGame, "cover" | "coverFallback">;
@@ -120,6 +121,7 @@ function ArtworkImage({
 }) {
   const scope = useContext(ArtworkScope);
   const ref = useRef<HTMLImageElement>(null);
+  const boundRetention = useContext(BoundTileArtwork) && retainOffscreen;
   const [candidates] = useState(() => prepareSources(sources, bundleFallbacks));
   const [attempt, setAttempt] = useState(() => {
     if (keepFirst || candidates[0]?.request?.policy === "text-logo") return 0;
@@ -131,6 +133,7 @@ function ArtworkImage({
     return retainOffscreen && (priority || (request && cachedArtwork(request, scope))) ? true : undefined;
   });
   const [ready, setReady] = useState<{ request: ArtworkRequest; lease: ArtworkLease }>();
+  const initiallyVisible = useRef(visible === true);
   const candidate = candidates[attempt];
   const request = candidate?.request;
   const load = priority || visible === true;
@@ -146,9 +149,11 @@ function ArtworkImage({
 
   useEffect(() => {
     if (retainOffscreen && priority) setVisible(true);
-    if (priority || !ref.current || (retainOffscreen && visible)) return;
-    return watchArtwork(ref.current, setVisible, retainOffscreen);
-  }, [priority, retainOffscreen, retainOffscreen && visible === true]);
+    if (priority || !ref.current || (retainOffscreen && !boundRetention && visible)) return;
+    return watchArtwork(ref.current, setVisible, {
+      retainOffscreen, boundRetention, initiallyVisible: initiallyVisible.current,
+    });
+  }, [priority, retainOffscreen, boundRetention, retainOffscreen && !boundRetention && visible === true]);
 
   useEffect(() => {
     if (!load || !request) {
