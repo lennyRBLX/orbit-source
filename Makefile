@@ -48,7 +48,7 @@ ifeq ($(shell uname -s),Darwin)
 endif
 PS5_BACKEND_LIBS := -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto
 PAYLOAD_LIBS := $(PS5_BACKEND_LIBS) $(PS5_LAUNCHER_LIBS)
-PS5_FS_WRAPS := -Wl,--wrap=openat -Wl,--wrap=mkdirat -Wl,--wrap=fstatat -Wl,--wrap=linkat -Wl,--wrap=renameat -Wl,--wrap=unlinkat -Wl,--wrap=futimens
+PS5_WRAPS := -Wl,--wrap=openat -Wl,--wrap=mkdirat -Wl,--wrap=fstatat -Wl,--wrap=linkat -Wl,--wrap=renameat -Wl,--wrap=unlinkat -Wl,--wrap=futimens -Wl,--wrap=clock_nanosleep
 .PHONY: host safari payload payload-core test-launcher
 SQLITE_FLAGS := -O2 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_THREADSAFE=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_DEFAULT_MEMSTATUS=0
 .deps/sqlite/sqlite3.c .deps/sqlite/sqlite3.h &: tools/xtask/src/dependencies.rs
@@ -98,7 +98,7 @@ build/orbit-test: $(SOURCES) $(HEADERS) $(GENERATED)
 payload: build/orbit_store.elf
 # The runtime is the copy saved on the console for payload managers to start.
 build/orbit_runtime.elf: $(PAYLOAD_SOURCES) $(HEADERS) launcher/install.h $(GENERATED) Makefile
-	$(PAYLOAD_CC) $(PAYLOAD_SOURCES) -o $@ $(PAYLOAD_LIBS) $(PS5_FS_WRAPS)
+	$(PAYLOAD_CC) $(PAYLOAD_SOURCES) -o $@ $(PAYLOAD_LIBS) $(PS5_WRAPS)
 	$(PS5_STRIP) --strip-debug $@
 # The public payload: the same server and icon setup, carrying the runtime it saves.
 build/orbit-runtime-image.o: build/orbit_runtime.elf
@@ -107,13 +107,13 @@ build/orbit-runtime-image.o: build/orbit_runtime.elf
 	  --redefine-sym _binary_build_orbit_runtime_elf_start=orbit_runtime_image \
 	  --redefine-sym _binary_build_orbit_runtime_elf_end=orbit_runtime_image_end $< $@
 build/orbit_store.elf: $(PAYLOAD_SOURCES) $(HEADERS) launcher/install.h $(GENERATED) build/orbit-runtime-image.o Makefile
-	$(PAYLOAD_CC) -DORBIT_EMBED_RUNTIME $(PAYLOAD_SOURCES) build/orbit-runtime-image.o -o $@ $(PAYLOAD_LIBS) $(PS5_FS_WRAPS)
+	$(PAYLOAD_CC) -DORBIT_EMBED_RUNTIME $(PAYLOAD_SOURCES) build/orbit-runtime-image.o -o $@ $(PAYLOAD_LIBS) $(PS5_WRAPS)
 .PHONY: trace-payload
 trace-payload: $(PS5_ARCHIVE_DEPS) $(GENERATED)
-	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -nostartfiles -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(filter-out backend/main.c,$(SOURCES)) $(TRACE_DIR)/orbit-main.c diagnostics/fs_probe.c $(TRACE_DIR)/trace-crt1.o -o $(TRACE_ELF) $(PS5_BACKEND_LIBS) $(TRACE_LIBS) $(PS5_FS_WRAPS)
+	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -nostartfiles -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(filter-out backend/main.c,$(SOURCES)) $(TRACE_DIR)/orbit-main.c diagnostics/fs_probe.c $(TRACE_DIR)/trace-crt1.o -o $(TRACE_ELF) $(PS5_BACKEND_LIBS) $(TRACE_LIBS) $(PS5_WRAPS)
 payload-core: build/orbit_core.elf
 build/orbit_core.elf: $(SOURCES) $(HEADERS) $(GENERATED) Makefile
-	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(SOURCES) -o $@ -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto $(PS5_FS_WRAPS)
+	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(SOURCES) -o $@ -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto $(PS5_WRAPS)
 
 .PHONY: test-archives
 test-archives:
@@ -134,7 +134,7 @@ BENCH_SOURCES := $(filter-out backend/main.c backend/api.c,$(SOURCES)) experimen
 .PHONY: transfer-benchmark-ps5
 transfer-benchmark-ps5: build/orbit_transfer_benchmark.elf
 build/orbit_transfer_benchmark.elf: $(BENCH_SOURCES) $(HEADERS) $(GENERATED) build/generated/benchmark-secret.h Makefile
-	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -DORBIT_BENCHMARK -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(BENCH_SOURCES) -o $@ -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto $(PS5_FS_WRAPS)
+	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -DORBIT_BENCHMARK -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(BENCH_SOURCES) -o $@ -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto $(PS5_WRAPS)
 build/orbit-launcher-test build/orbit-launcher-platform-test &: $(ARCHIVE_INPUTS) tests/launcher_driver.rs tests/launcher_platform_driver.rs build/generated/launcher-manifest.json launcher/sce_sys/icon0.png Makefile
 	$(HOST_RUST_ENV) $(CARGO) build --locked --manifest-path $(ARCHIVE_MANIFEST) --features launcher --bins --target-dir build/rust-launcher-host
 	cp build/rust-launcher-host/debug/orbit-launcher-test build/rust-launcher-host/debug/orbit-launcher-platform-test build/

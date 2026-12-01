@@ -99,7 +99,6 @@ void orbit_service_state_fd(int fd) { orbit.state_fd = fd; }
 void orbit_service_configure_signals(void (*callback)(int)) {
     signal(SIGTERM, callback);
     signal(SIGINT, callback);
-    signal(SIGPIPE, SIG_IGN);
 }
 
 bool orbit_service_identity(void) {
@@ -177,6 +176,8 @@ struct OrbitBootFixture orbit_boot_fixture(void) {
 }
 
 int main(int argc, char **argv) {
+    /* The payload loader can close its output pipe before Orbit is ready. */
+    signal(SIGPIPE, SIG_IGN);
     orbit_service_trace("main: stdio", 0);
 #ifdef ORBIT_TEST
     state_file_enable_test_delay();

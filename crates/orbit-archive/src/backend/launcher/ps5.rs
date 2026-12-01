@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::io::{self, Write};
 use std::os::fd::{BorrowedFd, RawFd};
 use std::ptr;
 use std::time::Duration;
@@ -103,7 +104,8 @@ impl Operations for Native {
         let exists = unsafe { std::mem::transmute::<*mut c_void, Exists>(address) };
         let mut registered = 0;
         let result = unsafe { exists(title.as_ptr(), &mut registered) };
-        println!(
+        let _ = writeln!(
+            io::stdout(),
             "Orbit launcher title status: 0x{:08x}, registered={}",
             result as u32,
             i32::from(registered != 0)
@@ -163,7 +165,10 @@ unsafe extern "C" fn orbit_launcher_ensure(state: RawFd) -> c_int {
         buffer[length] = 0;
     });
     if code < 0 {
-        println!("Orbit launcher is not ready: {message}. Server remains available.");
+        let _ = writeln!(
+            io::stdout(),
+            "Orbit launcher is not ready: {message}. Server remains available."
+        );
     }
     code
 }

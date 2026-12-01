@@ -1,4 +1,5 @@
 use std::ffi::CStr;
+use std::io::{self, Write};
 
 use super::{Error, Registration};
 
@@ -111,7 +112,11 @@ impl<O: Operations> Registration for Platform<O> {
         let result = self.ops.initialize_user();
         self.user = result == 0;
         if result != 0 {
-            println!("Orbit launcher user service: 0x{:x}", result as u32);
+            let _ = writeln!(
+                io::stdout(),
+                "Orbit launcher user service: 0x{:x}",
+                result as u32
+            );
         }
         let platform = self.ops.initialize_app();
         if platform != 0 {
@@ -132,7 +137,9 @@ impl<O: Operations> Registration for Platform<O> {
         } else {
             self.ops.refresh()
         };
-        println!(
+        // Payload loaders can close stdout while registration is still running.
+        let _ = writeln!(
+            io::stdout(),
             "Orbit launcher registration ({}): 0x{:08x}",
             self.method.name().to_string_lossy(),
             platform as u32

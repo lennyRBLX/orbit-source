@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/link_elf.h>
+#include <time.h>
 #include <unistd.h>
 
 int orbit_unrar_input_fd(void);
@@ -35,6 +36,17 @@ int pthread_setname_np(pthread_t thread, const char *name) {
     (void)name;
     return 0;
 }
+
+/* Rust's FreeBSD thread::sleep requests a relative monotonic delay, but
+ * clock_nanosleep can return ENOSYS on PS5. The Rust runtime expects an
+ * errno value directly and uses the remaining delay to retry EINTR. */
+int __wrap_clock_nanosleep(clockid_t clock, int flags,
+                           const struct timespec *delay, struct timespec *remaining) {
+    if (clock != CLOCK_MONOTONIC && clock != CLOCK_REALTIME) return EINVAL;
+    if (flags != 0) return ENOTSUP;
+    return nanosleep(delay, remaining) == 0 ? 0 : errno;
+}
+
 /* Keep the SDK's libc layouts on the C side of this boundary. */
 typedef struct { int64_t seconds, nanos; } OrbitRustTimestamp;
 
