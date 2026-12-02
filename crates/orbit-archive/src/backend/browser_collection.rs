@@ -1,6 +1,6 @@
 //! Collect and enrich PSPKG choices for the selected browser session.
 use std::{
-    ffi::{CStr, CString, c_char, c_int, c_void},
+    ffi::{CStr, CString, c_char, c_int},
     ptr, slice,
     sync::atomic::AtomicBool,
 };
@@ -20,6 +20,7 @@ use super::super::super::{
     private_state::scrub,
     pspkg_mirrors,
     release::{Release, set, text},
+    remote_handoff::{Route, Unresolved, verified_batch},
     remote_metadata::{FileMetadata, Status},
     remote_pspkg_listing::remote_pspkg_session_links,
     remote_public::{
@@ -44,15 +45,6 @@ const NO_LINKS: &CStr =
 unsafe extern "C" {
     fn probe_browser_user() -> c_int;
     fn cJSON_HasObjectItem(object: *const Json, key: *const c_char) -> c_int;
-    fn remote_pspkg_verified_provider(
-        page: *const c_char,
-        link: *const PspkgLink,
-        cookies: *mut c_void,
-        user: c_int,
-        cancel: *const AtomicBool,
-        output: *mut c_char,
-        capacity: usize,
-    ) -> *const c_char;
     fn remote_pspkg_patch_metadata(
         links: *mut PspkgLink,
         count: usize,
@@ -478,32 +470,89 @@ fn route(
     }
 }
 
+/// download.php routes opened per batch: each batch shares one countdown wait.
+const RESOLVE_BATCH: usize = 12;
+
+/// What the verified download.php exchange decided for one choice.
+type Verified = Option<(Option<&'static CStr>, [c_char; 2048])>;
+
+fn verified_reason(result: Result<&'static CStr, Unresolved>) -> Option<&'static CStr> {
+    match result {
+        Ok(reason) => Some(reason),
+        Err(Unresolved::Public) => None,
+        Err(Unresolved::Missing) => Some(c"missing-page"),
+        // Still listed by PSPKG: it stays selectable and finishes in the browser.
+        Err(Unresolved::Browser | Unresolved::Retry) => Some(c"verify-required"),
+    }
+}
+
+/// Resolves every download.php choice with the browser's PSPKG session before
+/// any provider lookups, while the listing verification is still valid.
+fn resolve_routes(
+    release: &Release,
+    links: &[PspkgLink],
+    cookies: &Easy,
+    user: c_int,
+    cancel: Option<&AtomicBool>,
+) -> Vec<Verified> {
+    let mut verified: Vec<Verified> = vec![None; links.len()];
+    let wanted: Vec<usize> = (0..links.len())
+        .filter(|&index| {
+            let link = &links[index];
+            link.intermediate && !link.external_page && link.reason[0] == 0
+        })
+        .collect();
+    let page = text(&release.browser_url);
+    let mut expired = false;
+    for batch in wanted.chunks(RESOLVE_BATCH) {
+        if !active() {
+            break;
+        }
+        if expired {
+            for &index in batch {
+                verified[index] = Some((Some(c"verify-required"), [0; 2048]));
+            }
+            continue;
+        }
+        let mut outputs = vec![[0 as c_char; 2048]; batch.len()];
+        let mut routes: Vec<Route<'_>> = batch
+            .iter()
+            .zip(outputs.iter_mut())
+            .map(|(&index, output)| Route {
+                link: &links[index],
+                output: &mut output[..],
+                result: None,
+            })
+            .collect();
+        unsafe { verified_batch(page, &mut routes, cookies.ptr(), user, cancel) };
+        let results: Vec<_> = routes.iter().map(|route| route.result).collect();
+        drop(routes);
+        // Every route sent back to the listing: the verification has expired.
+        expired = !results.is_empty()
+            && results
+                .iter()
+                .all(|result| matches!(result, Some(Err(Unresolved::Browser))));
+        for ((&index, result), output) in batch.iter().zip(results).zip(outputs) {
+            verified[index] = result.map(|result| (verified_reason(result), output));
+        }
+    }
+    verified
+}
+
 fn enrich(
     release: &Release,
     link: &mut PspkgLink,
     index: usize,
-    cookies: Option<&Easy>,
-    user: c_int,
+    verified: Verified,
     cancel: Option<&AtomicBool>,
 ) {
     let mut resolved = [0; 2048];
     let mut metadata = FileMetadata::EMPTY;
     let mut reason = if link.external_page {
         Some(c"external-page")
-    } else if let Some(cookies) = cookies.filter(|_| link.intermediate) {
-        unsafe {
-            remote_pspkg_verified_provider(
-                release.browser_url.as_ptr(),
-                link,
-                cookies.ptr(),
-                user,
-                cancel.map_or(ptr::null(), ptr::from_ref),
-                resolved.as_mut_ptr(),
-                resolved.len(),
-            )
-            .as_ref()
-            .map(|value| CStr::from_ptr(value))
-        }
+    } else if let Some((reason, route)) = verified {
+        resolved = route;
+        reason
     } else {
         None
     };
@@ -646,6 +695,10 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
             None
         };
         ok = ok && preview(&found.links);
+        let verified = match cookies.as_ref().filter(|_| ok && active()) {
+            Some(cookies) => resolve_routes(&release.0, &found.links, cookies, user, cancel),
+            None => vec![None; found.links.len()],
+        };
         for (index, link) in found.links.iter_mut().enumerate() {
             if !ok || !active() {
                 break;
@@ -653,7 +706,7 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
             if link.reason[0] != 0 {
                 continue;
             }
-            enrich(&release.0, link, index, cookies.as_ref(), user, cancel);
+            enrich(&release.0, link, index, verified[index], cancel);
             let _lock = OrbitLock::acquire();
             if !Work::locked().cancelled {
                 let mut count = 0;

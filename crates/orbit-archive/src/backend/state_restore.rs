@@ -482,6 +482,7 @@ fn restore_job(job: *const Json, schema: c_int) -> Option<()> {
     slot.keep_packed = (compressed || page_pending) && flag(job, c"keepPacked");
     slot.inspected_size = saved.inspected_size;
     slot.auto_install = flag(job, c"autoInstall");
+    slot.stream_install = flag(job, c"streamInstall");
     slot.mirror_torbox = release.mirror_key[0] != 0 && flag(job, c"mirrorTorBox");
     let mirror = slot.mirror_id[0] != 0;
     let first_mirror = slot.mirror_first[0] != 0;

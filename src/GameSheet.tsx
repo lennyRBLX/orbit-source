@@ -51,7 +51,7 @@ export function GameSheet({
       title={title}
       close={close}
       className={`game-sheet game-sheet-${view}`}
-      scrimClassName="game-sheet-scrim"
+      scrimClassName={`game-sheet-scrim game-sheet-scrim-${view}`}
     >
       <header className="sheet-heading">
         <button

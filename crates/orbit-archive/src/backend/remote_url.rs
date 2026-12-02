@@ -101,6 +101,9 @@ unsafe extern "C" fn provider_percent_decode(
 #[derive(Clone, Copy)]
 enum PageId {
     Alphanumeric,
+    /// Letters and digits with at least one digit or capital, so short site
+    /// paths such as `/status` or `/report` are never taken for a file id.
+    Mixed,
     Slug,
     Archive,
     Rapidgator,
@@ -113,6 +116,9 @@ struct Page {
     provider: &'static CStr,
     size: std::ops::RangeInclusive<usize>,
     id: PageId,
+    /// The page may also carry the file name as one trailing path segment,
+    /// as in `https://datavaults.co/<id>/<name>`. That URL is still the page.
+    named: bool,
 }
 
 impl Page {
@@ -131,7 +137,13 @@ impl Page {
             provider,
             size,
             id,
+            named: false,
         }
+    }
+
+    const fn named(mut self) -> Self {
+        self.named = true;
+        self
     }
 
     fn valid_id(&self, id: &[u8]) -> bool {
@@ -142,7 +154,7 @@ impl Page {
                     || match self.id {
                         PageId::Slug => b"_-".contains(byte),
                         PageId::Archive => b"_.-".contains(byte),
-                        PageId::Alphanumeric | PageId::Rapidgator => false,
+                        PageId::Alphanumeric | PageId::Mixed | PageId::Rapidgator => false,
                     }
             })
             .count();
@@ -150,7 +162,17 @@ impl Page {
             return false;
         }
         let (id, rest) = id.split_at(length);
+        if self.named
+            && let Some(name) = rest.strip_prefix(b"/")
+        {
+            return !name.is_empty() && !name.iter().any(|byte| b"/?".contains(byte));
+        }
         match self.id {
+            PageId::Mixed => {
+                id.iter()
+                    .any(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
+                    && rest == self.suffix
+            }
             PageId::Rapidgator => id.iter().all(u8::is_ascii_hexdigit) && rapidgator_name(rest),
             PageId::Archive => {
                 !id.starts_with(b".")
@@ -162,7 +184,7 @@ impl Page {
     }
 }
 
-use PageId::{Alphanumeric, Archive, Rapidgator, Slug};
+use PageId::{Alphanumeric, Archive, Mixed, Rapidgator, Slug};
 
 const PAGES: &[Page] = &[
     Page::new(b"buzzheavier.com", b"/", b"", c"buzzheavier", 6..=64, Slug),
@@ -239,7 +261,8 @@ const PAGES: &[Page] = &[
         c"datanodes",
         12..=12,
         Alphanumeric,
-    ),
+    )
+    .named(),
     Page::new(
         b"datanodes.co",
         b"/",
@@ -247,7 +270,8 @@ const PAGES: &[Page] = &[
         c"datanodes",
         12..=12,
         Alphanumeric,
-    ),
+    )
+    .named(),
     Page::new(
         b"filekeeper.net",
         b"/f/",
@@ -264,8 +288,30 @@ const PAGES: &[Page] = &[
         32..=32,
         Alphanumeric,
     ),
+    // XFileSharing pages: a 12 character file code, optionally followed by
+    // the file name. Other short paths keep the older single-slug shape.
+    Page::new(
+        b"filekeeper.net",
+        b"/",
+        b"",
+        c"filekeeper",
+        12..=12,
+        Alphanumeric,
+    )
+    .named(),
     Page::new(b"filekeeper.net", b"/", b"", c"filekeeper", 6..=64, Slug),
+    Page::new(
+        b"datavaults.co",
+        b"/",
+        b"",
+        c"datavaults",
+        12..=12,
+        Alphanumeric,
+    )
+    .named(),
     Page::new(b"datavaults.co", b"/", b"", c"datavaults", 6..=64, Slug),
+    Page::new(b"sharer.sh", b"/", b"", c"sharer", 5..=16, Mixed),
+    Page::new(b"gofile.io", b"/d/", b"", c"gofile", 4..=40, Slug),
     Page::new(
         b"archive.org",
         b"/details/",
@@ -321,18 +367,68 @@ pub(super) fn browser_provider(address: &[u8]) -> &'static CStr {
         return c"";
     };
     let (host, path) = address.split_at(slash);
-    for page in PAGES {
-        if page.host == host
-            && let Some(id) = path.strip_prefix(page.prefix)
-        {
-            return if page.valid_id(id) {
-                page.provider
-            } else {
-                c""
-            };
-        }
+    PAGES
+        .iter()
+        .find(|page| {
+            page.host == host
+                && path
+                    .strip_prefix(page.prefix)
+                    .is_some_and(|id| page.valid_id(id))
+        })
+        .map_or(c"", |page| page.provider)
+}
+
+fn page_host_provider(host: &[u8]) -> &'static CStr {
+    PAGES
+        .iter()
+        .find(|page| page.host == host)
+        .map_or(c"", |page| page.provider)
+}
+
+/// Whether a provider page may land on `target` and still be the same page.
+/// Covers the provider's own pages and the `/download` landing that
+/// DataNodes and FileKeeper redirect to after setting their file cookie.
+pub(super) fn same_provider_page(initial: &[u8], target: &[u8]) -> bool {
+    let provider = browser_provider(initial);
+    if provider.is_empty() || provider == c"pspkg" {
+        return false;
     }
-    c""
+    if browser_provider(target) == provider {
+        return true;
+    }
+    target
+        .strip_prefix(b"https://")
+        .and_then(|rest| rest.strip_suffix(b"/download"))
+        .is_some_and(|host| page_host_provider(host) == provider)
+}
+
+/// FFDL (`ffdl.cybar.to/<id>`) is a BuzzHeavier redirector: it answers with a
+/// redirect to the BuzzHeavier file server for the same file id.
+pub(super) fn redirector_route(initial: &[u8], target: &[u8]) -> bool {
+    let Some(id) = initial.strip_prefix(b"https://ffdl.cybar.to/") else {
+        return false;
+    };
+    if !(6..=64).contains(&id.len()) || !id.iter().all(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    let Some((host, path)) = target.strip_prefix(b"https://").and_then(|rest| {
+        rest.iter()
+            .position(|&b| b == b'/')
+            .map(|at| rest.split_at(at))
+    }) else {
+        return false;
+    };
+    let server = host == b"buzzheavier.com"
+        || host.strip_suffix(b".buzzheavier.com").is_some_and(|label| {
+            !label.is_empty()
+                && label
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        });
+    let route = path.split(|&b| b == b'?').next().unwrap_or_default();
+    server
+        && (route.strip_prefix(b"/d/") == Some(id) || route.strip_prefix(b"/") == Some(id))
+        && !target.contains(&b'#')
 }
 
 #[unsafe(no_mangle)]
@@ -377,6 +473,7 @@ pub(super) fn normalize(raw: &CStr, capacity: usize) -> Option<Vec<u8>> {
             b"https://filekeeper.net/".as_slice(),
             b"https://datavaults.co/",
             b"https://datanodes.to/",
+            b"https://datanodes.co/",
         ] {
             if let Some(rest) = route.strip_prefix(prefix)
                 && let Some(slash) = rest.iter().position(|&byte| byte == b'/')
@@ -498,6 +595,80 @@ mod tests {
             ),
             c""
         );
+    }
+
+    #[test]
+    fn provider_pages_cover_new_hosts_and_named_pages() {
+        for (url, provider) in [
+            (b"https://sharer.sh/4tWYZkY".as_slice(), c"sharer"),
+            (b"https://sharer.sh/oltom0X", c"sharer"),
+            (b"https://sharer.sh/status", c""),
+            (b"https://sharer.sh/report", c""),
+            (b"https://sharer.sh/api/v1/download-grants", c""),
+            (b"https://gofile.io/d/5ee5EnOb", c"gofile"),
+            (b"https://gofile.io/d/", c""),
+            (b"https://datavaults.co/031dx2d6gmvo", c"datavaults"),
+            (b"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat", c"datavaults"),
+            (b"https://datavaults.co/031dx2d6gmvo/a/b.exfat", c""),
+            (
+                b"https://filekeeper.net/7qfq2jpsh9r3/Grand_Theft_Auto_VI_[PPSA38500]_[v01.002]-[PSPKG.com].pkg",
+                c"filekeeper",
+            ),
+            (b"https://filekeeper.net/images/FileKeeper.png", c""),
+            (b"https://filekeeper.net/download", c"filekeeper"),
+            (b"https://datanodes.to/adhdtiorsk26/CODENAME-VICE-Compressed.7z", c"datanodes"),
+            (b"https://datanodes.co/adhdtiorsk26", c"datanodes"),
+            (b"https://datanodes.to/download", c""),
+            (b"https://akirabox.com/2WVGrvXyMGkx/file", c"akirabox"),
+            (b"https://akirabox.to/dkD3Y2vPozLQ/file", c"akirabox"),
+            (b"https://vik1ngfile.site/f/54VHFcPHGM", c"vikingfile"),
+            (b"https://vik1ngf1le.online/f/54VHFcPHGM", c"vikingfile"),
+            (b"https://rootz.so/d/10DTs0", c"rootz"),
+            // FFDL redirects straight to a file; it is not a page.
+            (b"https://ffdl.cybar.to/vpm9prasjrr9", c""),
+        ] {
+            assert_eq!(browser_provider(url), provider, "{}", String::from_utf8_lossy(url));
+        }
+    }
+
+    #[test]
+    fn provider_landings_and_redirectors_stay_bound_to_their_page() {
+        assert!(same_provider_page(
+            b"https://datanodes.to/adhdtiorsk26",
+            b"https://datanodes.to/download"
+        ));
+        assert!(same_provider_page(
+            b"https://filekeeper.net/7qfq2jpsh9r3/Game.pkg",
+            b"https://filekeeper.net/download"
+        ));
+        assert!(same_provider_page(
+            b"https://akirabox.com/k0emb954lGVb/file",
+            b"https://akirabox.to/k0emb954lGVb/file"
+        ));
+        assert!(!same_provider_page(
+            b"https://datanodes.to/adhdtiorsk26",
+            b"https://filekeeper.net/download"
+        ));
+        assert!(!same_provider_page(
+            b"https://datanodes.to/adhdtiorsk26",
+            b"https://datanodes.to/download/other"
+        ));
+        assert!(!same_provider_page(
+            b"https://example.com/a",
+            b"https://example.com/download"
+        ));
+        assert!(redirector_route(
+            b"https://ffdl.cybar.to/vpm9prasjrr9",
+            b"https://ts.buzzheavier.com/d/vpm9prasjrr9?v=token"
+        ));
+        assert!(!redirector_route(
+            b"https://ffdl.cybar.to/vpm9prasjrr9",
+            b"https://ts.buzzheavier.com/d/otherfile000?v=token"
+        ));
+        assert!(!redirector_route(
+            b"https://ffdl.cybar.to/vpm9prasjrr9",
+            b"https://buzzheavier.com.evil.to/d/vpm9prasjrr9"
+        ));
     }
 
     #[test]

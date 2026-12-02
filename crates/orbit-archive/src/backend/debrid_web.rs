@@ -283,7 +283,11 @@ impl Lookup<'_> {
     }
 }
 
-fn metadata(release: &Release, revision: c_uint, check_account: bool) -> (Option<i64>, time_t) {
+pub(super) fn metadata(
+    release: &Release,
+    revision: c_uint,
+    check_account: bool,
+) -> (Option<i64>, time_t) {
     let mut canonical = [0; 2048];
     let url = unsafe { CStr::from_ptr(provider_torbox_url(release, canonical.as_mut_ptr())) };
     let Some(hash) = hash(url) else {
@@ -354,9 +358,7 @@ fn selected_file(
     }
     let needs_metadata = (text(&release.source) == c"remote"
         && (release.filename[0] == 0 || release.size == 0))
-        || (text(&release.source) == c"link"
-            && release.browser_url[0] != 0
-            && release.size == 0);
+        || (text(&release.source) == c"link" && release.browser_url[0] != 0 && release.size == 0);
     let mut selected = *release;
     let mut name = file.name;
     if let Some(mirror) = mirror {

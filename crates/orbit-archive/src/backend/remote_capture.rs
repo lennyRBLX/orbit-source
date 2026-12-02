@@ -9,7 +9,7 @@ use crate::pspkg::{fixture_origin_allowed, page_redirect};
 
 use super::{
     provider_network::{CurlAddress, DISALLOW_USER, Part, Url, provider_open_socket, public_url},
-    remote_url::browser_provider,
+    remote_url::{browser_provider, redirector_route, same_provider_page},
     transfer_curl::effective,
     transfer_validation::{SAMPLE_LIMIT, Sample},
 };
@@ -96,6 +96,9 @@ fn metadata_origin(initial: &CStr, next: &CStr) -> bool {
     if provider != c"" && provider == browser_provider(next) {
         return true;
     }
+    if same_provider_page(initial, next) || redirector_route(initial, next) {
+        return true;
+    }
     if authority(initial).zip(authority(next)).is_some_and(
         |((scheme, host), (other_scheme, other_host))| {
             scheme.eq_ignore_ascii_case(other_scheme) && host.eq_ignore_ascii_case(other_host)
@@ -140,7 +143,8 @@ fn redirect_allowed(input: &Input<'_>, initial: &CStr, location: &[u8]) -> bool 
     resolved_url(base, &location, URL_LIMIT).is_some_and(|target| {
         metadata_origin(initial, &target)
             && (!input.html_only
-                || browser_provider(initial.to_bytes()) == browser_provider(target.to_bytes()))
+                || browser_provider(initial.to_bytes()) == browser_provider(target.to_bytes())
+                || same_provider_page(initial.to_bytes(), target.to_bytes()))
     })
 }
 

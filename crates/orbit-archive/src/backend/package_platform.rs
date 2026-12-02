@@ -122,6 +122,14 @@ fn request(route: &CStr, body: &CStr, error: *mut c_char, cap: usize) -> Object 
     })
 }
 
+/// The WebSocket port ShadowMountPlus gave the latest stream installation (0 if
+/// none). It runs one installation at a time.
+static STREAM_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+pub(super) fn stream_port() -> u16 {
+    STREAM_PORT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn package_platform_submit(
     source: *const c_char,
@@ -185,6 +193,10 @@ pub(super) unsafe extern "C" fn package_platform_submit(
     }
     let id = response.int(c"job_id");
     let key = response.text(c"token");
+    if stream {
+        let port = u16::try_from(response.int(c"stream_port")).unwrap_or(0);
+        STREAM_PORT.store(port, std::sync::atomic::Ordering::Release);
+    }
     if status.is_none() || id <= 0 || (stream && !valid_token(key)) {
         // An unconfirmed mutation may have reached the installer.
         return 1;

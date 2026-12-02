@@ -12,6 +12,7 @@ use super::{
     links::link_url_allowed,
     provider_network::{provider_transfer_url_allowed, public_url},
     release::{Release, set, text},
+    remote_saved::same_file_name,
     remote_url::{browser_provider, filename as url_filename, percent_decode},
 };
 
@@ -27,7 +28,96 @@ fn browser_source(source: &[u8]) -> bool {
     matches!(
         source,
         b"vikingfile" | b"akirabox" | b"datanodes" | b"1fichier" | b"pspkg"
+    ) || hosted_source(source)
+}
+
+/// Providers whose page needs the console browser (a countdown, a captcha or
+/// a script-driven Download button). Their file routes are matched by host in
+/// `hosted_route`.
+fn hosted_source(source: &[u8]) -> bool {
+    matches!(
+        source,
+        b"datavaults" | b"filekeeper" | b"rootz" | b"sharer" | b"gofile"
     )
+}
+
+/// Connections per download each provider is documented or reported to
+/// accept. More than this risks refused ranges, throttling or IP bans.
+/// - TorBox: its help centre recommends 4 or fewer for download managers.
+/// - AkiraBox: recommends Hyper Download Manager, 8 connections per file free.
+/// - 1fichier and Rapidgator: free downloads take a single connection.
+/// - The rest publish no figure; 4 matches the downloaders used with them.
+const PROVIDER_CONNECTIONS: &[(&[u8], &[&[u8]], u32)] = &[
+    (b"vikingfile", &[b"vikingfile.com", b"vik1ngfile.site", b"vik1ngf1le.online"], 4),
+    (b"akirabox", &[b"akirabox.com", b"akirabox.to"], 8),
+    (b"filekeeper", &[b"filekeeper.net"], 4),
+    (b"datanodes", &[b"datanodes.to", b"datanodes.co"], 4),
+    (b"datavaults", &[b"datavaults.co"], 4),
+    (b"1fichier", &[b"1fichier.com", b"alterupload.com", b"cjoint.net", b"desfichiers.com", b"dfichiers.com", b"megadl.fr", b"mesfichiers.org", b"piecejointe.net", b"pjointe.com", b"tenvoi.com", b"dl4free.com"], 1),
+    (b"rapidgator", &[b"rapidgator.net", b"rg.to"], 1),
+    (b"gofile", &[b"gofile.io"], 4),
+    (b"mediafire", &[b"mediafire.com"], 4),
+    (b"buzzheavier", &[b"buzzheavier.com", b"ffdl.cybar.to"], 4),
+    (b"rootz", &[b"rootz.so"], 4),
+    (b"archive", &[b"archive.org"], 4),
+];
+const TORBOX_CONNECTIONS: u32 = 4;
+/// Direct links, PSPKG file mirrors and other servers without a known limit.
+pub(super) const DEFAULT_CONNECTIONS: u32 = 8;
+
+fn url_host(url: &[u8]) -> &[u8] {
+    let rest = url
+        .strip_prefix(b"https://")
+        .or_else(|| url.strip_prefix(b"http://"))
+        .unwrap_or_default();
+    let end = rest
+        .iter()
+        .position(|&byte| matches!(byte, b'/' | b'?' | b':' | b'#'))
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+fn host_matches(host: &[u8], domain: &[u8]) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || (host.len() > domain.len()
+            && host[host.len() - domain.len() - 1] == b'.'
+            && suffix(host, domain))
+}
+
+/// Connections per download for `release`: its provider's limit, or TorBox's.
+pub(super) fn recommended_connections(release: &Release, torbox: bool) -> u32 {
+    if torbox {
+        return TORBOX_CONNECTIONS;
+    }
+    let source = text(&release.source).to_bytes();
+    if let Some((_, _, count)) = PROVIDER_CONNECTIONS.iter().find(|(name, _, _)| *name == source) {
+        return *count;
+    }
+    // Catalogue and PSPKG listings name the provider by their page or file URL.
+    for url in [
+        &release.remote_provider_page[..],
+        &release.browser_url[..],
+        &release.url[..],
+    ] {
+        let host = url_host(text(url).to_bytes());
+        if host.is_empty() {
+            continue;
+        }
+        if let Some((_, _, count)) = PROVIDER_CONNECTIONS
+            .iter()
+            .find(|(_, hosts, _)| hosts.iter().any(|domain| host_matches(host, domain)))
+        {
+            return *count;
+        }
+    }
+    DEFAULT_CONNECTIONS
+}
+
+#[unsafe(no_mangle)]
+pub(super) unsafe extern "C" fn provider_connections(release: *const Release, torbox: bool) -> u32 {
+    unsafe { release.as_ref() }.map_or(DEFAULT_CONNECTIONS, |release| {
+        recommended_connections(release, torbox)
+    })
 }
 
 fn alnum(input: &[u8]) -> bool {
@@ -141,9 +231,12 @@ fn browser_page(source: &[u8], address: &[u8]) -> bool {
         .iter()
         .find_map(|prefix| address.strip_prefix(*prefix))
         .is_some_and(|token| token.len() == 10 && alnum(token)),
-        b"datanodes" => address
-            .strip_prefix(b"https://datanodes.to/")
-            .is_some_and(|token| token.len() == 12 && alnum(token)),
+        b"datanodes" => {
+            address.starts_with(b"https://") && browser_provider(address) == c"datanodes"
+        }
+        source if hosted_source(source) => {
+            address.starts_with(b"https://") && browser_provider(address).to_bytes() == source
+        }
         _ => [b"https://akirabox.com/".as_slice(), b"https://akirabox.to/"]
             .iter()
             .find_map(|prefix| address.strip_prefix(*prefix))
@@ -200,6 +293,9 @@ fn generated_route(source: &[u8], url: &[u8], expected_name: &[u8]) -> bool {
     if source == b"1fichier" {
         return fichier_route(host, path);
     }
+    if hosted_source(source) {
+        return hosted_route(source, host, path, url, expected_name);
+    }
 
     let akira = source == b"akirabox";
     let gateway = source == b"datanodes" && host == b"tunnel5.dlproxy.uk";
@@ -233,7 +329,94 @@ fn generated_route(source: &[u8], url: &[u8], expected_name: &[u8]) -> bool {
                 .strip_prefix(b"sig=")
                 .is_some_and(|token| !token.is_empty() && !token.contains(&b'&'));
     }
-    decoded_name(name, akira, 2048).is_some_and(|name| name == expected_name)
+    decoded_name(name, akira, 2048).is_some_and(|name| same_file_name(expected_name, &name))
+}
+
+/// `host` is `domain` itself or one of its subdomains, with an optional port.
+fn domain_host<'a>(host: &'a [u8], domain: &[u8]) -> Option<&'a [u8]> {
+    let name = match split_byte(host, b':') {
+        Some((name, port)) => {
+            (!port.is_empty() && port.len() <= 5 && port.iter().all(u8::is_ascii_digit))
+                .then_some(name)?
+        }
+        None => host,
+    };
+    if !name
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    if name == domain {
+        return Some(b"");
+    }
+    let label = name.strip_suffix(domain)?.strip_suffix(b".")?;
+    (!label.is_empty() && !label.starts_with(b".") && !label.ends_with(b"-")).then_some(label)
+}
+
+fn route_name(path: &[u8], cap: usize) -> Option<Vec<u8>> {
+    let body = split_byte(path, b'?').map_or(path, |(body, _)| body);
+    let leaf = &body[body.iter().rposition(|&b| b == b'/')? + 1..];
+    (!leaf.is_empty())
+        .then(|| percent_decode(leaf, true, cap))
+        .flatten()
+        .filter(|name| !name.is_empty())
+}
+
+/// File routes of the browser-handoff providers. Each route stays on the
+/// provider's own file servers. Pages are refused earlier in `capture_url`.
+fn hosted_route(source: &[u8], host: &[u8], path: &[u8], url: &[u8], expected: &[u8]) -> bool {
+    let body = split_byte(path, b'?').map_or(path, |(body, _)| body);
+    if !printable_url(url)
+        || body.len() < 2
+        || !body[1..].split(|&b| b == b'/').all(decoded_segment)
+    {
+        return false;
+    }
+    let named = || route_name(path, 2048).is_some_and(|name| same_file_name(expected, &name));
+    match source {
+        // XFileSharing hands out /d/<hash>/<name> style routes on its file
+        // servers. The bare domain only serves pages, the account and the
+        // two-segment /<code>/<name> page, so it needs a deeper route.
+        b"datavaults" | b"filekeeper" => {
+            let domain: &[u8] = if source == b"datavaults" {
+                b"datavaults.co"
+            } else {
+                b"filekeeper.net"
+            };
+            let Some(label) = domain_host(host, domain) else {
+                return false;
+            };
+            let deep = body[1..].split(|&b| b == b'/').count() >= 3;
+            (if label.is_empty() {
+                deep && !host.contains(&b':')
+            } else {
+                label != b"www"
+            }) && named()
+        }
+        b"gofile" => {
+            domain_host(host, b"gofile.io")
+                .is_some_and(|label| !matches!(label, b"" | b"www" | b"api"))
+                && body.starts_with(b"/download/")
+                && named()
+        }
+        // Sharer's Download button asks its grant API for a short-lived
+        // link on dl.sharer.sh. The link does not carry the file name, so
+        // the transfer verifies the response identity.
+        b"sharer" => host == b"dl.sharer.sh" && body.len() > 8,
+        b"rootz" => {
+            matches!(host, b"rootz.so" | b"www.rootz.so")
+                && body
+                    .strip_prefix(b"/api/files/proxy-download/")
+                    .is_some_and(|id| {
+                        (4..=64).contains(&id.len())
+                            && id
+                                .iter()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+        }
+        _ => false,
+    }
 }
 
 fn archive_storage(url: &[u8], name: &[u8]) -> bool {
@@ -427,7 +610,7 @@ fn viking_storage(url: &[u8], expected: &[u8], capacity: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~%".contains(b))
         && object.iter().any(|&b| b != b'.')
         && storage_query(query)
-        && disposition_name(url, capacity).is_some_and(|name| name == expected)
+        && disposition_name(url, capacity).is_some_and(|name| same_file_name(expected, &name))
 }
 
 fn viking_direct(url: &[u8], expected: &[u8], cap: usize) -> bool {
@@ -461,7 +644,7 @@ fn viking_direct(url: &[u8], expected: &[u8], cap: usize) -> bool {
     };
     printable_url(name)
         && !name.iter().any(|&b| matches!(b, b'?' | b'#' | b'/'))
-        && percent_decode(name, true, 2048).is_some_and(|name| name == expected)
+        && percent_decode(name, true, 2048).is_some_and(|name| same_file_name(expected, &name))
         && query.is_none_or(viking_signature)
 }
 
@@ -547,6 +730,9 @@ fn page_bound_filename(release: &Release) -> Option<Vec<u8>> {
         ),
         b"akirabox" => (&page[1..], path.strip_prefix(b"/download/")?, 12),
         b"datanodes" => (&page[1..], &path[1..], 12),
+        b"datavaults" | b"filekeeper" | b"gofile" => {
+            return route_name(path, release.filename.len());
+        }
         _ => return None,
     };
     let (id, tail) = split_byte(route, b'/')?;
@@ -635,6 +821,15 @@ fn capture_url(release: &Release, url: &CStr, test: bool) -> bool {
     if source == b"pspkg" {
         return pspkg_capture(release, url);
     }
+    // A provider page is where the user presses Download, never the file.
+    if url == text(&release.browser_url)
+        || (url.to_bytes().starts_with(b"https://") && !browser_provider(url.to_bytes()).is_empty())
+    {
+        return false;
+    }
+    if source == b"rootz" && !rootz_bound(text(&release.browser_url).to_bytes(), url.to_bytes()) {
+        return false;
+    }
     let mut resolved = *release;
     set(&mut resolved.url, url.to_bytes());
     if resolved.filename[0] == 0 {
@@ -644,6 +839,20 @@ fn capture_url(release: &Release, url: &CStr, test: bool) -> bool {
         set(&mut resolved.filename, &name);
     }
     supported(&resolved, test)
+}
+
+/// Rootz proxies a file by the page's short id or by its longer stored file
+/// id, which only the page knows. Any other short id belongs to another page.
+fn rootz_bound(page: &[u8], url: &[u8]) -> bool {
+    let Some(short) = page.split(|&b| b == b'/').next_back() else {
+        return false;
+    };
+    let id = url
+        .split(|&b| b == b'?')
+        .next()
+        .and_then(|route| route.split(|&b| b == b'/').next_back())
+        .unwrap_or_default();
+    id == short || id.len() >= 16
 }
 
 pub(super) fn link_page_capture(release: &Release, url: &CStr) -> bool {
@@ -701,11 +910,7 @@ pub(super) fn link_page_capture(release: &Release, url: &CStr) -> bool {
             })
         }
         b"akirabox" => {
-            let Some(token) = page
-                .split(|&b| b == b'/')
-                .rev()
-                .nth(1)
-            else {
+            let Some(token) = page.split(|&b| b == b'/').rev().nth(1) else {
                 return false;
             };
             let Some((actual, tail)) = path
@@ -739,10 +944,7 @@ fn link_url(release: &Release, test: bool) -> &CStr {
     }
     let source = text(&release.source).to_bytes();
     if release.remote_page
-        || (matches!(
-            source,
-            b"datanodes" | b"1fichier" | b"akirabox" | b"vikingfile"
-        ) && browser_supported(release, test))
+        || (source != b"pspkg" && browser_source(source) && browser_supported(release, test))
     {
         text(&release.browser_url)
     } else {
@@ -889,7 +1091,10 @@ mod link_page_tests {
         ));
         let signed = c"https://orbit.s3.bhs.io.cloud.ovh.net/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key&X-Amz-Date=20261201T000000Z&X-Amz-SignedHeaders=host&X-Amz-Signature=abc&response-content-disposition=attachment%3B%20filename%3D%22CODENAME-VICE-Compressed.7z%22";
         assert!(link_page_capture(&viking, signed));
-        assert_eq!(link_page_signed_filename(signed, 256).as_deref(), Some(b"CODENAME-VICE-Compressed.7z".as_slice()));
+        assert_eq!(
+            link_page_signed_filename(signed, 256).as_deref(),
+            Some(b"CODENAME-VICE-Compressed.7z".as_slice())
+        );
         let akira = page_release(c"https://akirabox.to/k0emb954lGVb/file").unwrap();
         assert!(link_page_capture(
             &akira,
@@ -899,5 +1104,248 @@ mod link_page_tests {
             &akira,
             c"https://akirabox.to/download/AAAAAAAAAAAA/CODENAME-VICE-Compressed.7z"
         ));
+    }
+}
+
+#[cfg(test)]
+mod hosted_tests {
+    use super::*;
+
+    fn locator(source: &[u8], page: &[u8], title: &[u8], name: &[u8]) -> Release {
+        let mut release = Release::empty();
+        set(&mut release.source, source);
+        set(&mut release.browser_url, page);
+        set(&mut release.url, page);
+        set(&mut release.title_id, title);
+        set(&mut release.filename, name);
+        set(&mut release.format, b"Unknown");
+        release.remote_page = true;
+        release
+    }
+
+    fn captures(release: &Release, url: &CStr) -> bool {
+        capture_url(release, url, false)
+    }
+
+    #[test]
+    fn akirabox_mirror_accepts_its_own_name_for_the_same_file() {
+        let akira = locator(
+            b"akirabox",
+            b"https://akirabox.to/N2p3D0r5p3Ma/file",
+            b"PPSA38500",
+            b"GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes [PSPKG.com].pkg",
+        );
+        assert!(captures(
+            &akira,
+            c"https://akirabox.to/download/N2p3D0r5p3Ma/GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg"
+        ));
+        assert!(!captures(
+            &akira,
+            c"https://akirabox.to/download/N2p3D0r5p3Ma/GTA_VI_Ultimate_PPSA38500_01.001.000.pkg"
+        ));
+    }
+
+    #[test]
+    fn handoff_providers_use_the_browser() {
+        for source in [
+            b"datavaults".as_slice(),
+            b"filekeeper",
+            b"rootz",
+            b"sharer",
+            b"gofile",
+        ] {
+            assert!(browser_source(source));
+        }
+        let page = locator(
+            b"datavaults",
+            b"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat",
+            b"PPSA03190",
+            b"PPSA03190.exfat",
+        );
+        assert!(browser_supported(&page, false));
+        assert_eq!(link_url(&page, false), text(&page.browser_url));
+        let wrong = locator(
+            b"sharer",
+            b"https://gofile.io/d/5ee5EnOb",
+            b"PPSA03190",
+            b"PPSA03190.exfat",
+        );
+        assert!(!browser_supported(&wrong, false));
+    }
+
+    #[test]
+    fn captured_routes_are_never_the_page_itself() {
+        let datavaults = locator(
+            b"datavaults",
+            b"https://datavaults.co/031dx2d6gmvo",
+            b"PPSA03190",
+            b"PPSA03190.exfat",
+        );
+        assert!(!captures(
+            &datavaults,
+            c"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat"
+        ));
+        assert!(!captures(
+            &datavaults,
+            c"https://datavaults.co/031dx2d6gmvo"
+        ));
+        assert!(captures(
+            &datavaults,
+            c"https://s3.datavaults.co:183/d/abcdefghijkl0123/PPSA03190.exfat"
+        ));
+        assert!(captures(
+            &datavaults,
+            c"https://datavaults.co/d/abcdefghijkl0123/PPSA03190.exfat"
+        ));
+        assert!(!captures(
+            &datavaults,
+            c"https://s3.datavaults.co/d/abcdefghijkl0123/Other.exfat"
+        ));
+        assert!(!captures(
+            &datavaults,
+            c"https://datavaults.co.evil.to/d/abcdefghijkl0123/PPSA03190.exfat"
+        ));
+
+        let datanodes = locator(
+            b"datanodes",
+            b"https://datanodes.to/p67rpqj70uly",
+            b"PPSA38500",
+            b"CODENAME-VICE.7z",
+        );
+        assert!(!captures(
+            &datanodes,
+            c"https://datanodes.to/p67rpqj70uly/CODENAME-VICE.7z"
+        ));
+        assert!(captures(
+            &datanodes,
+            c"https://dl3.datanodes.to/files/abcdef/CODENAME-VICE.7z"
+        ));
+    }
+
+    #[test]
+    fn hosted_routes_stay_on_their_provider() {
+        let name = b"Grand_Theft_Auto_VI_[PPSA38500]_[v01.002]-[PSPKG.com].pkg";
+        let filekeeper = locator(
+            b"filekeeper",
+            b"https://filekeeper.net/7qfq2jpsh9r3",
+            b"PPSA38500",
+            name,
+        );
+        assert!(captures(
+            &filekeeper,
+            c"https://fs3.filekeeper.net/d/abcdef0123456789/Grand_Theft_Auto_VI_%5BPPSA38500%5D_%5Bv01.002%5D-%5BPSPKG.com%5D.pkg"
+        ));
+        assert!(!captures(&filekeeper, c"https://filekeeper.net/download"));
+        assert!(!captures(
+            &filekeeper,
+            c"https://www.filekeeper.net/d/abcdef0123456789/Grand_Theft_Auto_VI_%5BPPSA38500%5D_%5Bv01.002%5D-%5BPSPKG.com%5D.pkg"
+        ));
+
+        let gofile = locator(
+            b"gofile",
+            b"https://gofile.io/d/5ee5EnOb",
+            b"PPSA38500",
+            b"CODENAME-VICE.7z",
+        );
+        assert!(captures(
+            &gofile,
+            c"https://store7.gofile.io/download/web/0a1b2c3d-4e5f-6789-abcd-ef0123456789/CODENAME-VICE.7z"
+        ));
+        assert!(!captures(
+            &gofile,
+            c"https://api.gofile.io/download/web/0a1b2c3d/CODENAME-VICE.7z"
+        ));
+        assert!(!captures(&gofile, c"https://gofile.io/d/5ee5EnOb"));
+
+        let sharer = locator(
+            b"sharer",
+            b"https://sharer.sh/4tWYZkY",
+            b"PPSA38500",
+            b"13_DLCs_Scene[PSPKG.com].zip",
+        );
+        assert!(captures(
+            &sharer,
+            c"https://dl.sharer.sh/f/4tWYZkY/abcdef0123456789?expires=1"
+        ));
+        assert!(!captures(&sharer, c"https://dl.sharer.sh/"));
+        assert!(!captures(&sharer, c"https://sharer.sh/4tWYZkY"));
+        assert!(!captures(
+            &sharer,
+            c"https://status.sharer.sh/incidents/1234"
+        ));
+
+        let rootz = locator(
+            b"rootz",
+            b"https://rootz.so/d/10DTs0",
+            b"PPSA21022",
+            b"PPSA21022 backport files.zip",
+        );
+        assert!(captures(
+            &rootz,
+            c"https://rootz.so/api/files/proxy-download/10DTs0"
+        ));
+        assert!(captures(
+            &rootz,
+            c"https://rootz.so/api/files/proxy-download/0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+        ));
+        assert!(!captures(
+            &rootz,
+            c"https://rootz.so/api/files/proxy-download/10MEZU"
+        ));
+        assert!(!captures(&rootz, c"https://rootz.so/d/10DTs0"));
+    }
+
+    #[test]
+    fn unnamed_hosted_captures_take_the_route_name() {
+        let mut gofile = locator(
+            b"gofile",
+            b"https://gofile.io/d/5ee5EnOb",
+            b"PPSA38500",
+            b"",
+        );
+        gofile.filename[0] = 0;
+        assert!(captures(
+            &gofile,
+            c"https://store7.gofile.io/download/web/0a1b2c3d/CODENAME-VICE.7z"
+        ));
+        let mut sharer = locator(b"sharer", b"https://sharer.sh/4tWYZkY", b"PPSA38500", b"");
+        sharer.filename[0] = 0;
+        assert!(!captures(
+            &sharer,
+            c"https://dl.sharer.sh/f/4tWYZkY/abcdef0123456789"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    fn release(source: &[u8], page: &[u8], url: &[u8]) -> Release {
+        let mut release = Release::empty();
+        set(&mut release.source, source);
+        set(&mut release.remote_provider_page, page);
+        set(&mut release.url, url);
+        release
+    }
+
+    #[test]
+    fn uses_each_providers_recommended_connections() {
+        assert_eq!(recommended_connections(&release(b"vikingfile", b"", b""), false), 4);
+        assert_eq!(recommended_connections(&release(b"1fichier", b"", b""), false), 1);
+        assert_eq!(
+            recommended_connections(&release(b"remote", b"https://akirabox.to/abc/file", b""), false),
+            8
+        );
+        assert_eq!(
+            recommended_connections(&release(b"pspkg", b"", b"https://cdn1.vik1ngf1le.online/d/x"), false),
+            4
+        );
+        assert_eq!(
+            recommended_connections(&release(b"link", b"", b"https://example.com/game.pkg"), false),
+            DEFAULT_CONNECTIONS
+        );
+        assert_eq!(recommended_connections(&release(b"akirabox", b"", b""), true), 4);
+        assert!(!host_matches(b"notakirabox.to", b"akirabox.to"));
     }
 }

@@ -36,6 +36,7 @@ const DRIVE_MISSING: &CStr = /* i18n */ c"Reconnect the selected drive first.";
 const STOPPING: &CStr = /* i18n */ c"Orbit is stopping. Nothing was added to Downloads.";
 const JOB_MISSING: &CStr = /* i18n */ c"This download is no longer in Downloads.";
 const INVALID_URL: &CStr = /* i18n */ c"Paste a download link that starts with https://.";
+const STREAM_PKG_ONLY: &CStr = /* i18n */ c"Only a single PKG file can be installed from its link.";
 
 unsafe extern "C" {
     fn orbit_queue_stopping() -> bool;
@@ -73,6 +74,9 @@ unsafe extern "C" {
     fn orbit_browser_queue_storage_locked() -> *const c_void;
     fn orbit_browser_queue_record_locked(job: *const c_void);
     fn OPENSSL_cleanse(data: *mut c_void, length: usize);
+    fn orbit_job_set_stream_install_locked(job: *mut c_void);
+    fn orbit_job_clear_stream_install_locked(job: *mut c_void);
+    fn package_platform_available(stream: bool) -> bool;
 }
 
 unsafe fn optional_str<'a>(value: *const c_char) -> &'a CStr {
@@ -278,6 +282,11 @@ fn classification(name: &[u8]) -> (&'static CStr, &'static CStr) {
         c"File"
     };
     (compression, format)
+}
+
+/// The PS5 installer reads one PKG file in ranges; archives and other files can't be fed to it.
+fn stream_installable(release: &Release) -> bool {
+    matches!(text(&release.format).to_bytes(), b"PKG" | b"FPKG") && release.compression[0] == 0
 }
 
 fn classify_release(release: &mut Release) {
@@ -530,6 +539,17 @@ struct Request {
     batch: Batch,
     target: Target,
     urls: Vec<SignedUrl>,
+    /// How each file reaches the PS5 installer.
+    install: Install,
+}
+
+/// `Default` installs single PKG files from their link when ShadowMountPlus
+/// can; `Download` always saves the file; `Stream` requires installing from the link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Install {
+    Default,
+    Download,
+    Stream,
 }
 
 static WORKER: Worker<Request, Batch> = Worker::new(Batch::EMPTY);
@@ -687,11 +707,16 @@ fn browser_page(item: &mut Item, page: &CStr, target: &Target, cancel: &AtomicBo
     item.report(c"failed", /* i18n */ c"Provider verification timed out. Try this link again.");
 }
 
-fn check(item: &mut Item, url: SignedUrl, target: &Target, cancel: &AtomicBool) {
+fn check(item: &mut Item, url: SignedUrl, target: &Target, install: Install, cancel: &AtomicBool) {
+    let stream = install == Install::Stream;
     let mut release = Candidate(Release::empty());
     release.0.url.copy_from_slice(&url.0);
     drop(url);
     if provider_page(text(&release.0.url)) {
+        if stream {
+            item.report(c"failed", /* i18n */ c"Paste the direct file link to install from it.");
+            return;
+        }
         let page = text(&release.0.url).to_owned();
         if !try_torbox_page(item, &page, target, cancel) {
             browser_page(item, &page, target, cancel);
@@ -742,8 +767,18 @@ fn check(item: &mut Item, url: SignedUrl, target: &Target, cancel: &AtomicBool) 
             );
         }
         ptr::null_mut()
+    } else if stream && !stream_installable(&release.0) {
+        set(&mut error, STREAM_PKG_ONLY.to_bytes());
+        ptr::null_mut()
     } else {
-        add(target, &release.0, &probe.0, false, &mut error)
+        let job = add(target, &release.0, &probe.0, false, &mut error);
+        // Still under the lock, so the transfer never starts as a normal download.
+        if stream && !job.is_null() {
+            unsafe { orbit_job_set_stream_install_locked(job) };
+        } else if install == Install::Download && !job.is_null() {
+            unsafe { orbit_job_clear_stream_install_locked(job) };
+        }
+        job
     };
     if job.is_null() {
         item.report(c"failed", text(&error));
@@ -771,7 +806,7 @@ fn run(request: Request, cancel: &AtomicBool) -> Batch {
         }
         item.report(c"checking", /* i18n */ c"Checking the file…");
         WORKER.update(|status| status.items[index] = *item);
-        check(item, url, &request.target, cancel);
+        check(item, url, &request.target, request.install, cancel);
         WORKER.update(|status| status.items[index] = *item);
     }
     batch
@@ -802,7 +837,7 @@ impl Reply {
         code
     }
 
-    fn submit(&self, target: Target, links: Vec<(&CStr, [c_char; 128])>) -> c_int {
+    fn submit(&self, target: Target, links: Vec<(&CStr, [c_char; 128])>, install: Install) -> c_int {
         let submitted = WORKER.submit(|| {
             let mut batch = Batch {
                 count: links.len(),
@@ -827,6 +862,7 @@ impl Reply {
                     batch,
                     target,
                     urls,
+                    install,
                 },
                 batch,
             )
@@ -858,6 +894,20 @@ fn host_field(host: &CStr) -> [c_char; 128] {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn links_request(input: *const Json, error: *mut c_char, cap: usize) -> c_int {
     let reply = Reply { error, cap };
+    let install = match unsafe { json::text(input, c"install") }.to_bytes() {
+        b"" => Install::Default,
+        b"download" => Install::Download,
+        b"stream" => Install::Stream,
+        _ => return reply.fail(400, /* i18n */ c"Choose download or stream installation.".to_bytes()),
+    };
+    if install == Install::Stream && !unsafe { package_platform_available(true) } {
+        return reply.fail(
+            409,
+            /* i18n */
+            c"Enable the local API on a ShadowMountPlus version that supports installing from a link."
+                .to_bytes(),
+        );
+    }
     let urls = unsafe { json::cJSON_GetObjectItemCaseSensitive(input, c"urls".as_ptr()) };
     let count = if unsafe { json::cJSON_IsArray(urls) } != 0 {
         (unsafe { json::cJSON_GetArraySize(urls) }) as usize
@@ -909,7 +959,7 @@ unsafe extern "C" fn links_request(input: *const Json, error: *mut c_char, cap: 
     };
     let mut id = [0; 24];
     set(&mut id, drive.to_bytes());
-    reply.submit(Target::Drive(id, identity), links)
+    reply.submit(Target::Drive(id, identity), links, install)
 }
 
 #[unsafe(no_mangle)]
@@ -947,7 +997,7 @@ unsafe extern "C" fn links_replace_request(
         let job = unsafe { CStr::from_ptr(orbit_http_download_id(job)) };
         set(&mut id, job.to_bytes());
     }
-    reply.submit(Target::Replace(id), vec![(url, host_field(host.as_ref()))])
+    reply.submit(Target::Replace(id), vec![(url, host_field(host.as_ref()))], Install::Download)
 }
 
 #[unsafe(no_mangle)]

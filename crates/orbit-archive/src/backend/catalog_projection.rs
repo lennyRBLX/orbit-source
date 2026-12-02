@@ -880,7 +880,9 @@ unsafe extern "C" fn catalog_archive_find_locked(id: *const c_char, release: *mu
     if id.is_null() || release.is_null() {
         return false;
     }
-    let id_bytes = unsafe { CStr::from_ptr(id) }.to_bytes();
+    let id = unsafe { CStr::from_ptr(id) };
+    let id_bytes = id.to_bytes();
+    let id = id.as_ptr();
     let selected = if id_bytes.len() == 23 && id_bytes.starts_with(b"pc-") {
         unsafe { orbit_catalog_anchor_by_id(archive, id).as_ref() }
             .map(|anchor| read_anchor(archive, anchor).0)
@@ -890,6 +892,9 @@ unsafe extern "C" fn catalog_archive_find_locked(id: *const c_char, release: *mu
     } else {
         None
     };
+    // A file discovered on a PSPKG page wins over the catalogue's copy of the
+    // same route: it carries the other hosts to fall back through.
+    let selected = crate::backend::pspkg_sources::find(unsafe { CStr::from_ptr(id) }).or(selected);
     if let Some(selected) = selected {
         unsafe { release.write(selected) };
         true
@@ -976,6 +981,13 @@ fn detail_view(detail: Node, archive: &Archive, selected: &Release, game: &Game)
         insights(detail, meta, true)?;
         art_route(detail, meta, c"textLogo", "text-logo")?;
     }
+    // A file found again through PSPKG replaces the catalogue's copy of it:
+    // the merged source carries every host it can fall back through.
+    let discovered = if group.is_none() {
+        crate::backend::pspkg_sources::for_game(game_identity(selected), platform_name(platform))
+    } else {
+        Vec::new()
+    };
     visit_options(
         archive,
         game,
@@ -991,6 +1003,9 @@ fn detail_view(detail: Node, archive: &Archive, selected: &Release, game: &Game)
             if !host.is_empty() && host.count_bytes() < release.remote_label.len() {
                 set(&mut release.remote_label, host.to_bytes());
             }
+            if discovered.iter().any(|found| found.release.id() == release.id()) {
+                return Some(());
+            }
             let choice =
                 Owned::new(unsafe { catalog_remote_choice_locked(&release, ptr::null(), 0) })?;
             unsafe { catalog_wire::read_link(option.wire, choice.node().0) }?;
@@ -1005,7 +1020,35 @@ fn detail_view(detail: Node, archive: &Archive, selected: &Release, game: &Game)
             )?;
             choices.push(choice)
         },
-    )
+    )?;
+    // Files discovered on PSPKG pages, one source per file.
+    {
+        for found in discovered {
+            let mut release = found.release;
+            if !unsafe { remote_link_listed_locked(&release) } {
+                continue;
+            }
+            let label = host(&release);
+            let label = text(&label);
+            if !label.is_empty() && label.count_bytes() < release.remote_label.len() {
+                set(&mut release.remote_label, label.to_bytes());
+            }
+            let choice =
+                Owned::new(unsafe { catalog_remote_choice_locked(&release, ptr::null(), 0) })?;
+            game_view(choice.node(), game, None, false)?;
+            // One source per file: the hosts it falls back through, in order.
+            let providers = choice.node().array(c"providers")?;
+            for provider in &found.providers {
+                providers.push_text(provider)?;
+            }
+            let keywords = choice.node().array(c"keywords")?;
+            for keyword in &found.keywords {
+                keywords.push_text(keyword)?;
+            }
+            choices.push(choice)?;
+        }
+    }
+    Some(())
 }
 
 #[unsafe(no_mangle)]

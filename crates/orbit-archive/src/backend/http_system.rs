@@ -1,7 +1,7 @@
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 
 use super::{
-    http_pairing::{orbit_http_has_bearer, orbit_http_lan_peer},
+    http_pairing::{orbit_http_authorized, orbit_http_lan_peer},
     json::{self, Json},
     public_feed::running_version,
     state_lock::OrbitLock,
@@ -65,9 +65,8 @@ unsafe extern "C" fn orbit_http_system_json(connection: *mut c_void) -> *mut Jso
     ] {
         number(body, key, 1.0);
     }
-    flag(body, c"paired", unsafe {
-        orbit_http_has_bearer(connection)
-    });
+    // Pairing is gone: any device Orbit lets in counts as paired.
+    flag(body, c"paired", unsafe { orbit_http_authorized(connection) });
     flag(body, c"localNetworkAccess", unsafe {
         orbit_http_lan_peer(connection)
     });

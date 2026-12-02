@@ -43,6 +43,8 @@ unsafe extern "C" {
     fn orbit_transfer_set_retry_at_locked(job: *mut Job, at: Time);
     fn orbit_transfer_set_status_locked(job: *mut Job, status: *const c_char, error: *const c_char);
     fn orbit_transfer_set_connections_locked(job: *mut Job, connections: c_uint);
+    fn orbit_browser_job_release(job: *const Job) -> *const super::release::Release;
+    fn provider_connections(release: *const super::release::Release, torbox: bool) -> c_uint;
     fn orbit_transfer_notice_locked(job: *mut Job, output: *mut c_char, capacity: usize) -> bool;
     fn orbit_transfer_browser_start_locked(job: *mut Job) -> c_int;
     fn orbit_transfer_source_enabled_locked(job: *mut Job) -> bool;
@@ -86,17 +88,16 @@ impl JobRow {
 }
 
 impl Settings {
-    fn budget(&self, reserved: c_uint, torbox: bool) -> c_uint {
-        let configured = if self.connections == 0 {
-            self.default_connections
-        } else {
-            self.connections
-        };
+    /// `recommended` is the provider's (or TorBox's) connections per download.
+    fn budget(&self, reserved: c_uint, recommended: c_uint) -> c_uint {
         let share = (self.max_connections / self.concurrent.max(1)).max(1);
         let available = self.max_connections.saturating_sub(reserved).max(1);
-        let budget = configured.min(share).min(available);
-        if torbox { budget.min(8) } else { budget }
+        recommended.max(1).min(share).min(available)
     }
+}
+
+fn recommended(job: *mut Job, torbox: bool) -> c_uint {
+    unsafe { provider_connections(orbit_browser_job_release(job), torbox) }
 }
 
 fn reservations(exclude: *mut Job) -> (c_uint, c_uint) {
@@ -183,7 +184,7 @@ fn run(job: *mut Job) {
                         orbit_transfer_set_retry_locked(job, false);
                         orbit_transfer_set_connections_locked(
                             job,
-                            settings.budget(reserved, row.torbox),
+                            settings.budget(reserved, recommended(job, row.torbox)),
                         );
                     }
                     state(job, c"downloading", Some(c""));
@@ -301,7 +302,7 @@ fn worker() {
                 return false;
             }
             unsafe {
-                orbit_transfer_set_connections_locked(job, settings.budget(reserved, row.torbox))
+                orbit_transfer_set_connections_locked(job, settings.budget(reserved, recommended(job, row.torbox)))
             };
             state(job, c"downloading", Some(c""));
             if unsafe { state_save_locked() } != 0 {
@@ -369,14 +370,14 @@ mod tests {
     }
 
     #[test]
-    fn caps_worker_connections_by_free_slots_and_torbox() {
-        let mut settings = settings();
-        assert_eq!(settings.budget(0, false), 16);
-        assert_eq!(settings.budget(0, true), 8);
-        assert_eq!(settings.budget(60, false), 4);
-        assert_eq!(settings.budget(64, false), 1);
-        settings.connections = 0;
-        assert_eq!(settings.budget(0, false), 8);
+    fn caps_provider_connections_by_free_slots() {
+        let settings = settings();
+        assert_eq!(settings.budget(0, 8), 8);
+        assert_eq!(settings.budget(0, 32), 16);
+        assert_eq!(settings.budget(0, 4), 4);
+        assert_eq!(settings.budget(62, 8), 2);
+        assert_eq!(settings.budget(64, 8), 1);
+        assert_eq!(settings.budget(0, 0), 1);
     }
 
     #[test]

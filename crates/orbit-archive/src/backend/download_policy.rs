@@ -56,7 +56,6 @@ pub(super) unsafe fn patch(object: *const Json, policy: &mut Policy) -> bool {
         }
         let key = unsafe { CStr::from_ptr(item.key) };
         if key != c"concurrentDownloads"
-            && key != c"downloadConnections"
             && !FIELDS.iter().any(|(field, _)| *field == key)
         {
             return false;

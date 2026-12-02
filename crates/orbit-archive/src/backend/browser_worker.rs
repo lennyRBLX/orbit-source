@@ -535,7 +535,7 @@ fn download(work: Work, mut lock: OrbitLock) {
         }
         let return_to_browser = current.to_browser
             && current.active()
-            && unsafe { CStr::from_ptr(current.phase) } == c"queued";
+            && returns_home(unsafe { CStr::from_ptr(current.phase) });
         let port = if return_to_browser {
             unsafe { orbit_browser_worker_port() }
         } else {
@@ -580,11 +580,9 @@ fn download(work: Work, mut lock: OrbitLock) {
     download.finish(&Work::locked(), ok, routed);
 
     let current = Work::locked();
-    if !current.desktop
-        && current.to_browser
-        && current.active()
-        && unsafe { CStr::from_ptr(current.phase) } == c"queued"
-    {
+    let phase = unsafe { CStr::from_ptr(current.phase) };
+    if !current.desktop && current.to_browser && current.active() && returns_home(phase) {
+        let failed = phase == c"failed";
         let port = unsafe { orbit_browser_worker_port() };
         let game = if current.refresh.is_null() {
             text(&current.release().game_id)
@@ -595,7 +593,7 @@ fn download(work: Work, mut lock: OrbitLock) {
         drop(lock);
         let returned = unsafe { probe_browser_open(home.as_ptr()) };
         lock = OrbitLock::acquire();
-        if returned != 0 {
+        if returned != 0 && !failed {
             state(
                 c"queued",
                 /* i18n */
@@ -605,6 +603,20 @@ fn download(work: Work, mut lock: OrbitLock) {
     }
     lifecycle::finish_download_locked();
     drop(lock);
+}
+
+/// The browser goes back to Orbit once its download has an outcome the person
+/// should see: queued, or failed (no space, wrong file, provider refusal). A
+/// cancel started in Orbit leaves the browser where it is.
+fn returns_home(phase: &CStr) -> bool {
+    matches!(phase.to_bytes(), b"queued" | b"failed")
+}
+
+/// Where to send the browser once a download handoff ends, if anywhere.
+fn home_after_locked(current: &Work, game: &CStr) -> Option<CString> {
+    let phase = unsafe { CStr::from_ptr(current.phase) };
+    (!current.desktop && current.to_browser && current.active() && returns_home(phase))
+        .then(|| browser_return_url(unsafe { orbit_browser_worker_port() }, game, false))
 }
 
 fn run() {

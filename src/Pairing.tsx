@@ -148,9 +148,6 @@ export function Pairing({
               : t("Enter the six-digit code shown in Orbit on your PS5.")}
           </p>
           <div className="pairing-help">
-            <p>
-              {t("On this PS5")} · {t("App settings")} → {t("Devices")}
-            </p>
             {system?.pairNotificationAvailable && (
               <button
                 type="button"

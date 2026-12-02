@@ -154,9 +154,48 @@ unsafe extern "C" fn release_filename_matches(
     )
 }
 
+/// Whether two providers name the same file. Hosts often add or drop a
+/// bracketed site tag (`Game [PSPKG.com].pkg` against `Game.pkg`) or change
+/// separators; the extension and every other letter and digit must agree.
+pub(super) fn same_file_name(expected: &[u8], actual: &[u8]) -> bool {
+    fn split(name: &[u8]) -> Option<(&[u8], &[u8])> {
+        let dot = name.iter().rposition(|&b| b == b'.')?;
+        let extension = &name[dot + 1..];
+        (!extension.is_empty() && extension.iter().all(u8::is_ascii_alphanumeric))
+            .then(|| (&name[..dot], extension))
+    }
+    fn letters(stem: &[u8]) -> Vec<u8> {
+        let mut depth = 0usize;
+        let mut out = Vec::with_capacity(stem.len());
+        for &byte in stem {
+            match byte {
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 && byte.is_ascii_alphanumeric() => {
+                    out.push(byte.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    if expected == actual {
+        return true;
+    }
+    let (Some((left, left_ext)), Some((right, right_ext))) = (split(expected), split(actual))
+    else {
+        return false;
+    };
+    if !left_ext.eq_ignore_ascii_case(right_ext) {
+        return false;
+    }
+    let left = letters(left);
+    left.len() >= 4 && left == letters(right)
+}
+
 pub(super) fn filename_matches(r: &Release, name: &[u8]) -> bool {
     let filename = text(&r.filename).to_bytes();
-    filename == name
+    same_file_name(filename, name)
         || (r.remote_image_suffix_added
             && extension(filename)
                 .is_some_and(|ext| &filename[..filename.len() - ext.len()] == name))
@@ -357,4 +396,21 @@ unsafe extern "C" fn catalog_archive_route(
         size as i64,
         estimate,
     )
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::same_file_name;
+
+    #[test]
+    fn matches_the_same_file_across_providers() {
+        assert!(same_file_name(
+            b"GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes [PSPKG.com].pkg",
+            b"GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg"
+        ));
+        assert!(same_file_name(b"Game Name v1.00.pkg", b"Game.Name.v1.00.PKG"));
+        assert!(!same_file_name(b"Game v1.00.pkg", b"Game v1.01.pkg"));
+        assert!(!same_file_name(b"Game.pkg", b"Game.rar"));
+        assert!(!same_file_name(b"[PSPKG.com].pkg", b".pkg"));
+    }
 }

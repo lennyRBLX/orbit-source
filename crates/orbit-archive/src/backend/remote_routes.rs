@@ -4,6 +4,7 @@ use super::{
     json::{self, Json},
     release::{Release, set, text},
     remote_file::set_file_format,
+    remote_saved::same_file_name,
     remote_metadata::{
         allowed_size, cached, exact_mirror, mirror_size, missing, now, torbox_size, unsupported,
     },
@@ -165,7 +166,10 @@ fn accepts_file(selected: &Release, file: &Release) -> bool {
         return true;
     }
     let file_name = text(&file.filename);
-    if selected.size != 0 && selected.filename[0] != 0 && text(&selected.filename) != file_name {
+    if selected.size != 0
+        && selected.filename[0] != 0
+        && !same_file_name(text(&selected.filename).to_bytes(), file_name.to_bytes())
+    {
         return false;
     }
     let Some(known) = exact_mirror(selected.id()) else {
@@ -174,10 +178,12 @@ fn accepts_file(selected: &Release, file: &Release) -> bool {
     if known.size != file.size {
         return false;
     }
-    text(&known.filename) == file_name
+    same_file_name(text(&known.filename).to_bytes(), file_name.to_bytes())
         || other.filter(|_| !same_route).is_some_and(|other| {
             cached(other.id(), now())
-                .is_some_and(|(_, alternate)| text(&alternate.file.filename) == file_name)
+                .is_some_and(|(_, alternate)| {
+                    same_file_name(text(&alternate.file.filename).to_bytes(), file_name.to_bytes())
+                })
         })
 }
 
@@ -324,7 +330,8 @@ pub(super) unsafe extern "C" fn remote_torbox_route_locked(
     output: *mut Release,
 ) -> bool {
     let release = unsafe { &*release };
-    if release.remote_choice[0] != 0 {
+    // PSPKG choices and merged PSPKG sources carry their fallback hosts inline.
+    if release.remote_choice[0] != 0 || release.pspkg_mirrors[0] != 0 {
         if torbox_rank(release) != 0 {
             return unsafe { write_route(output, Some(release)) };
         }

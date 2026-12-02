@@ -183,6 +183,7 @@ unsafe extern "C" {
     fn orbit_queue_set_mirror(job: *mut c_void, id: *const c_char, first: bool, torbox: bool);
     fn orbit_queue_set_route(job: *mut c_void, missing: bool, browser: bool);
     fn orbit_queue_init_draft(job: *mut c_void, init: *const DraftInit);
+    fn orbit_queue_draft_stream(job: *mut c_void);
     fn orbit_queue_install_draft(
         draft: *mut c_void,
         slot: usize,
@@ -490,6 +491,11 @@ impl<'a> Creation<'a> {
             packed: (release.pending() || release.compression[0] != 0) && !config.extraction,
         };
         unsafe { orbit_queue_init_draft(job, &init) };
+        // Single PKG files for the internal drive install straight from their
+        // link: the installer's app.pkg is the only copy.
+        if crate::backend::package_stream::default_for(release, id, !self.replacement.is_null()) {
+            unsafe { orbit_queue_draft_stream(job) };
+        }
         self.check_destination(job, &drive, reply)?;
         Ok((slot, torbox))
     }
@@ -542,13 +548,17 @@ unsafe extern "C" fn job_create_delivery_locked(
     } else {
         unsafe { CStr::from_ptr(delivery) }
     };
-    if !matches!(requested.to_bytes(), b"" | b"direct" | b"torbox") {
+    if !matches!(requested.to_bytes(), b"" | b"auto" | b"direct" | b"torbox") {
         return reply.fail(400, DELIVERY);
     }
     let mut scratch = Release::empty();
     let release = unsafe { release_find_into_locked(id, &mut scratch) };
+    // HTTP resolves "auto" before taking the lock (it may ask TorBox). Here,
+    // with the lock held, automatic delivery uses TorBox only for files the
+    // catalogue already knows are cached.
     let torbox = requested == c"torbox"
-        || (requested.is_empty() && unsafe { debrid_default_locked(release) });
+        || (matches!(requested.to_bytes(), b"" | b"auto")
+            && unsafe { debrid_default_locked(release) });
     if unsafe { orbit_queue_stopping() } {
         return reply.fail(503, STOPPING);
     }

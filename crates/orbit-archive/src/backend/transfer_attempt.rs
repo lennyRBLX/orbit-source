@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::{
     download_policy::download_connections,
     fs,
+    package_stream::{self, Outcome},
     queue::range_boundary,
     release::{Release, set, text},
     remote_metadata::now,
@@ -37,7 +38,7 @@ pub(super) struct Frame {
     pub(super) fd: *const c_int,
     pub(super) offset: *const i64,
     pub(super) connections: *mut c_uint,
-    pub(super) stalled: *const bool,
+    pub(super) stalled: *mut bool,
     pub(super) limit: *mut i64,
     pub(super) debrid_retries: c_uint,
     pub(super) debrid_delay: c_uint,
@@ -118,6 +119,11 @@ unsafe extern "C" {
         capacity: usize,
     ) -> c_uint;
     fn storage_matches(job: *const Job) -> bool;
+    fn orbit_transfer_stream_install_locked(job: *const Job) -> bool;
+    fn orbit_job_clear_stream_install_locked(job: *mut Job);
+    fn package_platform_available(stream: bool) -> bool;
+    fn orbit_transfer_reset_partial_locked(job: *mut Job) -> c_int;
+    fn orbit_transfer_set_received_locked(job: *mut Job, bytes: i64);
     fn provider_browser_source(source: *const c_char) -> bool;
     fn curl_slist_append(list: *mut c_void, header: *const c_char) -> *mut c_void;
     fn curl_easy_strerror(result: c_uint) -> *const c_char;
@@ -346,7 +352,18 @@ impl Attempt {
             if !self.head() {
                 return None;
             }
-            let status = unsafe { (*self.frame.response).status };
+            let mut status = unsafe { (*self.frame.response).status };
+            if self.code == 0 && matches!(status, 400 | 401 | 403 | 405 | 501) {
+                // Signed storage URLs reject HEAD; ask for the first byte instead.
+                let mut code = 0;
+                let checked = super::transfer_probe::range_identity(self.transfer, &mut code);
+                if checked >= 0 {
+                    unsafe { (*self.frame.response).error[0] = 0 };
+                    return Some(checked);
+                }
+                self.code = code;
+                status = unsafe { (*self.frame.response).status };
+            }
             if self.code != 0 || status != 200 {
                 let message = format!(
                     "Source check failed (HTTP {status}, {}).",
@@ -584,6 +601,19 @@ impl Attempt {
         {
             return;
         }
+        let stream = {
+            let _lock = OrbitLock::acquire();
+            unsafe { orbit_transfer_stream_install_locked(self.job) }
+        };
+        // A link the PS5 cannot install from downloads as usual instead.
+        let early_torbox = if stream {
+            match self.stream(early_torbox) {
+                Some(resolved) => early_torbox || resolved,
+                None => return,
+            }
+        } else {
+            early_torbox
+        };
         let disk = unsafe {
             orbit_transfer_open_partial(
                 self.transfer,
@@ -645,6 +675,94 @@ impl Attempt {
                 &mut self.failed_source,
             )
         };
+    }
+
+    /// Install from the link: verify the source like a download, then answer the
+    /// PS5 installer's range requests from it. Nothing is written to the drive.
+    /// Returns `Some(torbox_resolved)` when the job should download normally:
+    /// ShadowMountPlus can't stream, or the source isn't one PKG read in parts.
+    fn stream(&mut self, early_torbox: bool) -> Option<bool> {
+        if !unsafe { package_platform_available(true) } {
+            return self.download_instead(false);
+        }
+        // Every attempt is a new installation from the first byte.
+        let reset = {
+            let _lock = OrbitLock::acquire();
+            unsafe { orbit_transfer_reset_partial_locked(self.job) }
+        };
+        if reset != 0 {
+            self.error(b"Could not persist source identity.");
+            return None;
+        }
+        let state = snapshot(self.job);
+        let resolved = state.torbox && !early_torbox;
+        if resolved && !self.torbox() {
+            return None;
+        }
+        let state = snapshot(self.job);
+        let gated = state.torbox
+            || unsafe { provider_browser_source((*self.frame.release).source.as_ptr()) };
+        let Some(direct) = self.preflight(&state, gated) else {
+            return None;
+        };
+        if !self.source_identity(&state) {
+            return None;
+        }
+        let ranges = self.direct_or_probe(gated, direct);
+        if ranges < 0 || self.has_error() {
+            return None;
+        }
+        let release = unsafe { &*self.frame.release };
+        if ranges == 0 || !package_stream::resolved_streamable(text(&release.filename), release.size)
+        {
+            return self.download_instead(resolved);
+        }
+        let name = text(&release.filename);
+        let name = if name.is_empty() {
+            c"package.pkg"
+        } else {
+            name
+        };
+        // The scheduler set the provider's recommended connections for this job.
+        let connections = snapshot(self.job).connections.max(1) as usize;
+        match package_stream::install(
+            self.transfer,
+            self.job,
+            name,
+            release.size,
+            self.headers,
+            connections,
+        ) {
+            Outcome::Installed => {
+                set(&mut self.note, package_stream::INSTALLED.to_bytes());
+                self.done = true;
+            }
+            Outcome::Stopped => {}
+            Outcome::Source(message) => {
+                self.failed_source = true;
+                self.error(&message);
+            }
+            Outcome::Interrupted(message) => {
+                // Nothing was saved, so the retry starts from the first byte
+                // on the same link, like a stalled download.
+                {
+                    let _lock = OrbitLock::acquire();
+                    unsafe { orbit_transfer_set_received_locked(self.job, 0) };
+                }
+                unsafe { self.frame.stalled.write(true) };
+                self.error(&message);
+            }
+            Outcome::Failed(message) => {
+                self.error(&message);
+            }
+        }
+        None
+    }
+
+    fn download_instead(&mut self, resolved: bool) -> Option<bool> {
+        let _lock = OrbitLock::acquire();
+        unsafe { orbit_job_clear_stream_install_locked(self.job) };
+        Some(resolved)
     }
 
     fn finish(&mut self) {

@@ -144,18 +144,20 @@ fn try_mirror(
         return result;
     }
     let mut viking_missing = false;
-    let verified = unsafe {
+    let checked = if unsafe {
         viking_resolve_download(locator, work.native, work.cancel, &mut viking_missing)
-            && orbit_browser_verify_community(
-                candidate,
-                locator,
-                locator.url.as_ptr(),
-                error_buf,
-                cap,
-            ) == 0
+    } {
+        unsafe {
+            orbit_browser_verify_community(candidate, locator, locator.url.as_ptr(), error_buf, cap)
+        }
+    } else {
+        -1
     };
-    if verified {
+    if checked == 0 {
         0
+    } else if checked == crate::backend::remote_probe::BANNED {
+        // Skip the provider page: the next mirror is tried instead.
+        checked
     } else if viking_missing {
         MISSING
     } else {
@@ -226,7 +228,10 @@ pub(super) fn community(download: &mut Download, work: &Work) -> Community {
             && unsafe { remote_mirror_file(primary, &candidate.0) }
             && (!same
                 || text(&primary.filename).is_empty()
-                || text(&primary.filename) == text(&candidate.0.filename))
+                || crate::backend::remote_saved::same_file_name(
+                    text(&primary.filename).to_bytes(),
+                    text(&candidate.0.filename).to_bytes(),
+                ))
         {
             file_from(primary, &candidate.0);
             let _lock = OrbitLock::acquire();
@@ -502,7 +507,7 @@ pub(super) fn pspkg_download(work: Work, lock: OrbitLock) {
             missing = false;
         }
     }
-    let _lock = OrbitLock::acquire();
+    let lock = OrbitLock::acquire();
     unsafe {
         orbit_browser_pspkg_finish_download_locked(&Handoff {
             route: &route.0,
@@ -517,7 +522,14 @@ pub(super) fn pspkg_download(work: Work, lock: OrbitLock) {
             ready_to_queue: ok,
         });
     }
+    // Back to Orbit once the result is known: queued, or failed with a reason
+    // (no space, wrong file) the person should read there.
+    let home = super::home_after_locked(&Work::locked(), text(&route.0.game_id));
     lifecycle::finish_pspkg_locked(true);
+    drop(lock);
+    if let Some(home) = home {
+        unsafe { super::probe_browser_open(home.as_ptr()) };
+    }
 }
 
 #[cfg(test)]

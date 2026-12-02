@@ -19,7 +19,7 @@ use super::{
     remote_probe::{archive_metadata, file_metadata, prove_response},
     remote_pspkg_listing::{orbit_remote_pspkg_field_labels, remote_pspkg_links},
     remote_status::{archive_login, challenge, interactive, missing},
-    remote_url::{browser_provider, external_page, remote_archive_url},
+    remote_url::{browser_provider, external_page, remote_archive_url, same_provider_page},
 };
 
 unsafe extern "C" {
@@ -219,7 +219,7 @@ pub(super) unsafe extern "C" fn remote_pspkg_provider_metadata(
         || page.truncated()
         || challenge(response)
         || matches!(info.status, Status::Missing | Status::ArchiveLogin)
-        || requested != browser_provider(text(&response.url).to_bytes())
+        || !same_provider_page(url.to_bytes(), text(&response.url).to_bytes())
     {
         return false;
     }

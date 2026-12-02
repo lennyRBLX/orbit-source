@@ -127,6 +127,10 @@ impl Installer {
         if unsafe { library_package_waiting() } {
             return;
         }
+        // A download installing from its link holds ShadowMountPlus's slot.
+        if crate::backend::package_stream::streaming() {
+            return;
+        }
         let receipt = text(record, c"id");
         let id = text(package, c"id");
         // Receipts saved by older versions can still name a computer stream.

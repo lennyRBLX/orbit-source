@@ -216,6 +216,8 @@ struct Capture<'a> {
     modified: *mut c_char,
     error: *mut c_char,
     cap: usize,
+    /// The provider banned this IP: stop waiting so another mirror is tried.
+    banned: bool,
 }
 
 impl Capture<'_> {
@@ -306,7 +308,7 @@ impl Capture<'_> {
             }
             return ok;
         }
-        if self.community.is_null() {
+        let result = if self.community.is_null() {
             unsafe {
                 orbit_browser_capture_validate(
                     &mut candidate.0,
@@ -314,7 +316,7 @@ impl Capture<'_> {
                     self.modified,
                     self.error,
                     self.cap,
-                ) == 0
+                )
             }
         } else {
             unsafe {
@@ -324,9 +326,11 @@ impl Capture<'_> {
                     candidate.0.url.as_ptr(),
                     self.error,
                     self.cap,
-                ) == 0
+                )
             }
-        }
+        };
+        self.banned = result == super::remote_probe::BANNED;
+        result == 0
     }
 
     fn scan(&mut self, control: &Control, validated: &mut bool) -> bool {
@@ -393,6 +397,9 @@ impl Capture<'_> {
                     set(&mut self.release.url, route.text().to_bytes());
                     return true;
                 }
+                if self.banned {
+                    return false;
+                }
                 super::browser_session::lifecycle::capture_state(c"waiting-link", WAITING);
                 let route = Rejected {
                     url: route,
@@ -452,6 +459,7 @@ unsafe extern "C" fn orbit_browser_capture(
         modified,
         error,
         cap,
+        banned: false,
     };
     if state.native_dialog && !await_dialog() {
         return capture.fail(DID_NOT_OPEN);

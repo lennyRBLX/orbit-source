@@ -22,7 +22,7 @@
 /* Connections per download: the setting's range (1–64), and its default. */
 #define ORBIT_MAX_RANGES 64
 #define ORBIT_DEFAULT_CONNECTIONS 8
-#define ORBIT_VERSION "1.9.7"
+#define ORBIT_VERSION "1.9.7-community.11"
 #define ORBIT_DIRECT_SOURCE "direct-url"
 typedef struct {
 #define RELEASE_TEXT(name, size) char name[size];
@@ -109,6 +109,8 @@ typedef struct {
      * place (empty: no wait). */
     bool auto_install;
     char install_after[24];
+    /* Install from the link: feed the PS5 installer range by range; no package file is saved. */
+    bool stream_install;
     bool archive_locked; /* Its last extraction stopped because no password opened the archive. */
     bool resume_after_restart; /* Paused by a restart Orbit started itself; queued again after. */
     bool history_removing;

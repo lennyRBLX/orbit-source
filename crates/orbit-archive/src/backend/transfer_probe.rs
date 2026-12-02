@@ -96,6 +96,22 @@ fn identity(owner: &mut Response, probe: &Response, length: i64) {
 }
 
 fn range_support(owner: *mut Transfer, conditions: *mut c_void, result: &mut c_uint) -> c_int {
+    range_check(owner, conditions, result, false)
+}
+
+/// A one-byte GET in place of HEAD. Presigned storage URLs (S3 and similar)
+/// are signed for GET only and answer HEAD with 403, so the file identity is
+/// read from the ranged response instead.
+pub(super) fn range_identity(owner: *mut Transfer, result: &mut c_uint) -> c_int {
+    range_check(owner, ptr::null_mut(), result, true)
+}
+
+fn range_check(
+    owner: *mut Transfer,
+    conditions: *mut c_void,
+    result: &mut c_uint,
+    record: bool,
+) -> c_int {
     let owner_state = unsafe { orbit_transfer_probe_state(owner) };
     let Some(probe) = Probe::new(owner, ptr::null_mut(), ptr::null(), Kind::Range) else {
         set(
@@ -120,14 +136,14 @@ fn range_support(owner: *mut Transfer, conditions: *mut c_void, result: &mut c_u
     let response = unsafe { &*state.response };
     let owner = unsafe { &mut *owner_state.response };
     if response.unsupported_range {
-        if owner_state.probe && owner_state.verified {
+        if record || (owner_state.probe && owner_state.verified) {
             identity(owner, response, response.length);
         }
         *result = 0;
         return 0;
     }
     if *result == 0 && response.accepted && state.written == 1 {
-        if owner_state.probe && owner_state.guarded {
+        if record || (owner_state.probe && owner_state.guarded) {
             identity(owner, response, response.total);
         }
         return 1;
@@ -197,6 +213,12 @@ unsafe extern "C" fn transfer_validate_capture(
     let checked = range_support(owner.ptr(), ptr::null_mut(), &mut result);
     let response = unsafe { &*owner.state().response };
     if checked != 1 {
+        if !unsafe { cancel.as_ref() }.is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::SeqCst))
+            && unsafe { super::remote_probe::remote_download_banned((*release).url.as_ptr(), cancel) }
+        {
+            buffer.fail(super::remote_probe::BANNED_TEXT.to_bytes());
+            return super::remote_probe::BANNED;
+        }
         let reason = text(&response.error);
         return buffer.fail(if reason.is_empty() {
             b"Provider did not return the expected file byte."

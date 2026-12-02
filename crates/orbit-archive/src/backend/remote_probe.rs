@@ -13,7 +13,7 @@ use super::{
     release::{Release, set, text},
     remote_fetch::{OwnedResponse, ProbeOptions as Request, Response},
     remote_file::{set_direct_file, set_file_format},
-    remote_handoff::orbit_remote_rootz_metadata,
+    remote_handoff::{orbit_remote_rootz_metadata, rootz_download},
     remote_html::{
         Html, filename as html_filename, page_link, page_metadata, safe_name, size_value,
     },
@@ -36,6 +36,10 @@ const REMOVED: &CStr = /* i18n */
     c"The source no longer has this file. Choose another download option if there is one.";
 const BAD_DIRECT: &CStr = /* i18n */ c"This URL did not return a downloadable PKG, FPKG, ZIP, 7z or RAR with a filename and size.";
 const UNSUPPORTED: &CStr = /* i18n */ c"This option uses an unsupported download format.";
+/// The provider's file server refuses this console's address for a while.
+pub(super) const BANNED: c_int = -3;
+pub(super) const BANNED_TEXT: &CStr = /* i18n */
+    c"The provider has temporarily banned this connection's IP address. Trying another download option.";
 const UNVERIFIED: &CStr = /* i18n */
     c"The provider did not return a verifiable PKG, FPKG, RAR or ZIP.";
 
@@ -384,13 +388,21 @@ unsafe extern "C" fn remote_download_verify(
     } else {
         Err(-1)
     };
+    // A file server that bans the address answers with a short page
+    // ("IP Banned for …") instead of the file.
+    let result = match result {
+        Err(-1) if banned(&probe, url, unsafe { cancel.as_ref() }) => Err(BANNED),
+        other => other,
+    };
     match result {
         Ok(file) => {
             unsafe { release.write(file) };
             0
         }
         Err(code) => {
-            let reason = if code == MISSING {
+            let reason = if code == BANNED {
+                BANNED_TEXT
+            } else if code == MISSING {
                 REMOVED
             } else if direct {
                 BAD_DIRECT
@@ -403,6 +415,38 @@ unsafe extern "C" fn remote_download_verify(
             code
         }
     }
+}
+
+fn ban_page(body: &[u8]) -> bool {
+    body.windows(9).any(|part| part.eq_ignore_ascii_case(b"ip banned"))
+}
+
+/// Whether the download URL answered with an IP-ban page. Reads the page
+/// again when the first request did not keep its body.
+fn banned(probe: &Probe, url: &CStr, cancel: Option<&AtomicBool>) -> bool {
+    match probe.body() {
+        Some(body) => ban_page(body.to_bytes()),
+        None => page_banned(url, cancel),
+    }
+}
+
+fn page_banned(url: &CStr, cancel: Option<&AtomicBool>) -> bool {
+    let request = Request {
+        collect_page: true,
+        range: true,
+        ..Request::default()
+    };
+    let page = Probe::fetch(url, request, cancel);
+    page.body().is_some_and(|body| ban_page(body.to_bytes()))
+}
+
+/// Classify a failed check of `url`: true when the provider banned this IP.
+#[unsafe(no_mangle)]
+pub(super) unsafe extern "C" fn remote_download_banned(
+    url: *const c_char,
+    cancel: *const AtomicBool,
+) -> bool {
+    page_banned(unsafe { CStr::from_ptr(url) }, unsafe { cancel.as_ref() })
 }
 
 #[unsafe(no_mangle)]
@@ -726,9 +770,34 @@ fn resolve(
         return -1;
     }
     let mut metadata = FileMetadata::EMPTY;
-    page.rootz(release, &mut metadata);
+    let rootz = page.body().and_then(|body| {
+        let response = page.0.response();
+        rootz_download(body, text(&response.url), cancel, release, &mut metadata)
+    });
     if metadata.status == Status::Missing {
         return MISSING;
+    }
+    if let Some(url) = rootz {
+        let request = Request {
+            collect_page: true,
+            range: true,
+            ..Request::default()
+        };
+        let response = Probe::fetch(&url, request, cancel);
+        let info = response.info(false);
+        if info.missing {
+            return MISSING;
+        }
+        return match info
+            .ok
+            .then(|| prove(release, &info.file, &url, text(&metadata.filename)))
+        {
+            Some(Ok(file)) => {
+                *release = file;
+                0
+            }
+            _ => -1,
+        };
     }
     let effective = unsafe { CStr::from_ptr(info.file.effective_url) };
     let provider = browser_provider(effective.to_bytes());
@@ -1018,6 +1087,13 @@ extern "C" fn remote_metadata_status(status: Status) -> *const c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_ip_ban_pages() {
+        assert!(ban_page(b"<html><body>IP Banned for 2 hours</body></html>"));
+        assert!(ban_page(b"ip banned for 30m"));
+        assert!(!ban_page(b"Banned files are removed"));
+    }
 
     fn info() -> Info {
         Info {

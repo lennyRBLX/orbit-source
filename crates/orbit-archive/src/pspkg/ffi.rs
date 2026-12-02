@@ -3,6 +3,8 @@ use std::ptr;
 
 use super::*;
 
+// Plain native data: arrays and scalars only, safe to copy.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct PspkgLink {
     pub(crate) edition_id: [c_char; 13],

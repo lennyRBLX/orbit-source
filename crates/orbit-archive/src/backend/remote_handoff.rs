@@ -1,10 +1,10 @@
 //! Scoped provider exchanges for Rootz metadata and PSPKG verification.
 use std::{
-    ffi::{CStr, CString, c_char, c_int, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_long, c_void},
     ptr,
     sync::atomic::AtomicBool,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::pspkg::{PspkgLink, link_ids, page_identity, resolve_form};
@@ -226,6 +226,7 @@ fn rootz_metadata(
     cancel: Option<&AtomicBool>,
     release: &Release,
     metadata: &mut FileMetadata,
+    download: Option<&mut Option<CString>>,
 ) -> Option<()> {
     let id = parse_fields::<128>(body, ID_KEYS)
         .map(|id| text(&id).to_owned())
@@ -296,8 +297,40 @@ fn rootz_metadata(
         metadata.filename[0] = 0;
     } else if reply.ok && unsafe { json::cJSON_IsTrue(member(data, c"downloadAllowed")) } != 0 {
         merge_rootz(data, release, metadata);
+        // The page's Download button opens the proxy route for the stored file.
+        // Password-protected files need a token from the provider page instead.
+        if let Some(download) = download
+            && unsafe { json::cJSON_IsTrue(member(data, c"passwordProtected")) } == 0
+        {
+            let file = unsafe { json::text(data, c"fileId") };
+            let file = if safe_identifier(file.to_bytes(), b"-_") {
+                file
+            } else {
+                id.as_c_str()
+            };
+            let route = [b"/api/files/proxy-download/".as_slice(), file.to_bytes()].concat();
+            *download = CString::new(route)
+                .ok()
+                .and_then(|route| resolved_url(page, &route, 2048));
+        }
     }
     Some(())
+}
+
+/// Reads Rootz metadata and the file route its Download button opens.
+pub(super) fn rootz_download(
+    body: &CStr,
+    page: &CStr,
+    cancel: Option<&AtomicBool>,
+    release: &Release,
+    metadata: &mut FileMetadata,
+) -> Option<CString> {
+    if !rootz(page) {
+        return None;
+    }
+    let mut download = None;
+    rootz_metadata(body, page, cancel, release, metadata, Some(&mut download));
+    download
 }
 
 #[unsafe(no_mangle)]
@@ -316,6 +349,7 @@ pub(super) unsafe extern "C" fn orbit_remote_rootz_metadata(
             cancel,
             unsafe { &*release },
             unsafe { &mut *metadata },
+            None,
         );
     }
 }
@@ -382,48 +416,113 @@ struct Handoff<'a> {
     capacity: usize,
 }
 
-unsafe fn verified(handoff: &Handoff<'_>) -> Option<&'static CStr> {
-    if handoff.session.is_null() || handoff.user < 0 || !same_user(handoff.user) {
-        return None;
-    }
-    let page = unsafe { CStr::from_ptr(handoff.page) };
-    let url = unsafe { CStr::from_ptr(handoff.url) };
-    let edition = unsafe { CStr::from_ptr(handoff.edition) };
-    let address = endpoint(page, url, edition)?;
-    let options = |referer, post, sensitive| FetchOptions {
+/// Why a verified download.php exchange produced no provider URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unresolved {
+    /// Not a verified exchange (no session or not this listing): use the public route.
+    Public,
+    /// PSPKG asked to slow down or the exchange failed in transit: try again.
+    Retry,
+    /// The link no longer exists on PSPKG.
+    Missing,
+    /// PSPKG answered but did not resolve it; the browser can still finish it.
+    Browser,
+}
+
+fn busy(status: c_long) -> bool {
+    matches!(status, 0 | 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// A download.php page opened with the verified session: its resolve form and
+/// the moment PSPKG accepts the resolve call (it enforces the page countdown).
+pub(super) struct Pending {
+    address: CString,
+    form: Secret<160>,
+    ready: Instant,
+}
+
+fn session_options<'a>(
+    handoff: &Handoff<'a>,
+    referer: &'a CStr,
+    post: Option<&'a CStr>,
+    sensitive: bool,
+) -> FetchOptions<'a, 'a> {
+    FetchOptions {
         cancel: handoff.cancel,
         page_token: None,
         session: handoff.session,
         post,
         referer: Some(referer),
         sensitive,
-    };
+    }
+}
+
+/// Opens download.php as the browser does: a navigation from the listing page.
+unsafe fn open(handoff: &Handoff<'_>) -> Result<Pending, Unresolved> {
+    if handoff.session.is_null() || handoff.user < 0 || !same_user(handoff.user) {
+        return Err(Unresolved::Public);
+    }
+    let page = unsafe { CStr::from_ptr(handoff.page) };
+    let url = unsafe { CStr::from_ptr(handoff.url) };
+    let edition = unsafe { CStr::from_ptr(handoff.edition) };
+    let address = endpoint(page, url, edition).ok_or(Unresolved::Public)?;
+    let reply = unsafe { OwnedResponse::fetch(&address, session_options(handoff, page, None, true)) };
+    if reply.challenge() {
+        return Err(Unresolved::Browser);
+    }
+    // download.php sends a session it no longer considers verified back to the
+    // listing page with a redirect; that needs the browser, not a retry.
+    if (300..400).contains(&reply.status()) {
+        return Err(Unresolved::Browser);
+    }
+    if !reply.ok || reply.truncated() {
+        return Err(if matches!(reply.status(), 404 | 410) {
+            Unresolved::Missing
+        } else if busy(reply.status()) {
+            Unresolved::Retry
+        } else {
+            Unresolved::Browser
+        });
+    }
+    let body = reply.body().ok_or(Unresolved::Retry)?;
+    let (mut value, delay) = resolve_form(body.to_bytes()).ok_or(Unresolved::Browser)?;
     let mut form = Secret::<160>::EMPTY;
-    let mut delay = {
-        let reply = unsafe { OwnedResponse::fetch(&address, options(page, None, true)) };
-        if !reply.ok || reply.truncated() || reply.challenge() {
-            return None;
+    form.replace(value.as_bytes());
+    unsafe { OPENSSL_cleanse(value.as_mut_ptr().cast(), value.len()) };
+    Ok(Pending {
+        address,
+        form,
+        ready: Instant::now() + Duration::from_millis(u64::from(delay)),
+    })
+}
+
+/// Sends the page's resolve call once its countdown has elapsed.
+unsafe fn finish(handoff: &Handoff<'_>, pending: Pending) -> Result<&'static CStr, Unresolved> {
+    while Instant::now() < pending.ready {
+        if cancelled(handoff.cancel) {
+            return Err(Unresolved::Public);
         }
-        let (mut value, delay) = resolve_form(reply.body()?.to_bytes())?;
-        form.replace(value.as_bytes());
-        unsafe { OPENSSL_cleanse(value.as_mut_ptr().cast(), value.len()) };
-        delay
-    };
-    while delay != 0 && !cancelled(handoff.cancel) {
-        let step = delay.min(100);
-        thread::sleep(Duration::from_millis(u64::from(step)));
-        delay -= step;
+        thread::sleep(Duration::from_millis(100));
     }
     if cancelled(handoff.cancel) || !same_user(handoff.user) {
-        return None;
+        return Err(Unresolved::Public);
     }
-    let reply =
-        unsafe { OwnedResponse::fetch(&address, options(&address, Some(form.text()), false)) };
-    drop(form);
-    if !reply.ok || !reply.json() || reply.truncated() || reply.challenge() {
-        return None;
+    let Pending { address, form, .. } = pending;
+    let reply = unsafe {
+        OwnedResponse::fetch(&address, session_options(handoff, &address, Some(form.text()), false))
+    };
+    if reply.challenge() {
+        return Err(Unresolved::Browser);
     }
-    let body = reply.body()?;
+    if !reply.ok || !reply.json() || reply.truncated() {
+        return Err(if busy(reply.status()) {
+            Unresolved::Retry
+        } else {
+            // A 403 after the countdown: the listing verification has expired.
+            Unresolved::Browser
+        });
+    }
+    let body = reply.body().ok_or(Unresolved::Retry)?;
     let result = Request(unsafe {
         json::cJSON_ParseWithLengthOpts(
             body.as_ptr(),
@@ -434,9 +533,99 @@ unsafe fn verified(handoff: &Handoff<'_>) -> Option<&'static CStr> {
     });
     let target = result.text(c"url");
     if target.is_empty() || unsafe { json::cJSON_IsTrue(result.field(c"success")) } == 0 {
-        return None;
+        // The page treats `not_verified` as an expired Turnstile gate (verify the
+        // listing again) and any other failure as an elapsed wait: restart the
+        // exchange with a fresh page and token.
+        let error = result.text(c"error").to_bytes();
+        return Err(match error {
+            b"not_verified" => Unresolved::Browser,
+            b"not_found" | b"missing" | b"deleted" | b"removed" => Unresolved::Missing,
+            _ => Unresolved::Retry,
+        });
     }
-    Some(unsafe { classify_target(target, handoff.output, handoff.capacity) })
+    Ok(unsafe { classify_target(target, handoff.output, handoff.capacity) })
+}
+
+unsafe fn verified(handoff: &Handoff<'_>) -> Result<&'static CStr, Unresolved> {
+    let pending = unsafe { open(handoff) }?;
+    unsafe { finish(handoff, pending) }
+}
+
+/// One download.php route to resolve with the verified PSPKG session.
+pub(super) struct Route<'a> {
+    pub(super) link: &'a PspkgLink,
+    pub(super) output: &'a mut [c_char],
+    pub(super) result: Option<Result<&'static CStr, Unresolved>>,
+}
+
+/// Resolves several download.php routes within one listing verification.
+/// PSPKG's gate lasts about two minutes and each route has its own countdown,
+/// so the pages are opened back to back, the countdown is awaited once, and
+/// then every resolve call is sent. Routes PSPKG asked to retry are repeated.
+pub(super) unsafe fn verified_batch(
+    page: &CStr,
+    routes: &mut [Route<'_>],
+    session: *mut c_void,
+    user: c_int,
+    cancel: Option<&AtomicBool>,
+) {
+    const ATTEMPTS: usize = 3;
+    for attempt in 0..ATTEMPTS {
+        let mut pending = Vec::new();
+        for (index, route) in routes.iter_mut().enumerate() {
+            if !matches!(route.result, None | Some(Err(Unresolved::Retry))) {
+                continue;
+            }
+            if cancelled(cancel) {
+                return;
+            }
+            if !route.link.intermediate {
+                route.result = Some(Err(Unresolved::Public));
+                continue;
+            }
+            route.output[0] = 0;
+            let handoff = Handoff {
+                page: page.as_ptr(),
+                url: route.link.url.as_ptr(),
+                edition: route.link.edition_id.as_ptr(),
+                session,
+                user,
+                cancel,
+                output: route.output.as_mut_ptr(),
+                capacity: route.output.len(),
+            };
+            match unsafe { open(&handoff) } {
+                Ok(opened) => pending.push((index, opened)),
+                Err(reason) => route.result = Some(Err(reason)),
+            }
+        }
+        for (index, opened) in pending {
+            let route = &mut routes[index];
+            let handoff = Handoff {
+                page: page.as_ptr(),
+                url: route.link.url.as_ptr(),
+                edition: route.link.edition_id.as_ptr(),
+                session,
+                user,
+                cancel,
+                output: route.output.as_mut_ptr(),
+                capacity: route.output.len(),
+            };
+            route.result = Some(unsafe { finish(&handoff, opened) });
+        }
+        if !routes.iter().any(|route| matches!(route.result, Some(Err(Unresolved::Retry))))
+            || attempt + 1 == ATTEMPTS
+        {
+            break;
+        }
+        let pause = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < pause {
+            if cancelled(cancel) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -464,6 +653,7 @@ unsafe extern "C" fn remote_pspkg_verified_provider(
     };
     unsafe { verified(&handoff) }.map_or(ptr::null(), CStr::as_ptr)
 }
+
 
 #[cfg(test)]
 mod tests {

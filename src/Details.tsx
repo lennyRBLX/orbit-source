@@ -5,7 +5,7 @@ import { GameInsights } from "./GameInsights";
 import { GameDetailFacts, GameDetailThumbnail, GamePreviews, GameRatings } from "./GameDetailsMedia";
 import { mergeInsights } from "./insights";
 import { AddonInfo } from "./AddonInfo";
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Icon } from "./components";
 import { openFreeSpace } from "./FreeSpace";
 import { GameSheet, type SheetView } from "./GameSheet";
@@ -39,7 +39,7 @@ import { Glyph } from "./interfaces/Glyph";
 import { PnGroup, PnTile } from "./interfaces/PanoramaParts";
 import { menuKeys } from "./interfaces/menuKeys";
 import type { BrowseFilters } from "./catalog/qualify";
-import { downloadArchiveLabel, downloadFormatLabel, downloadSections, isCurrentDownloadVersion, preferredRelease, pspkgDownloadOptions, rememberChoice, sortDownloadLinks } from "./downloadChoice";
+import { downloadArchiveLabel, downloadFormatLabel, downloadSections, isCurrentDownloadVersion, preferredRelease, pspkgDownloadOptions, rememberChoice, sortDownloadLinks, sourceKeywords, sourceProviders } from "./downloadChoice";
 import {
   CinemaEverything,
   CrossbarEverything,
@@ -96,7 +96,7 @@ export function Details({
   download: (
     id: string,
     storage: string,
-    delivery?: "direct" | "torbox",
+    delivery?: "auto" | "direct" | "torbox",
   ) => Promise<void>;
   openQueue: (id?: string) => void;
   browser: BrowserSession | null;
@@ -120,6 +120,7 @@ export function Details({
     [error, setError] = useState("");
   const [downloadAgain, setDownloadAgain] = useState(false);
   const [suggestedDrive, setSuggestedDrive] = useState<{ releaseId: string; driveId: string }>();
+  const [drop, setDrop] = useState<"source" | "storage" | null>(null);
   const [sheet, setSheet] = useState<SheetView | null>(
     initialSelection ? "downloads" : null,
   );
@@ -256,13 +257,20 @@ export function Details({
   ];
   const availableReleases = options.filter((r) => !r.providerMissing ||
     (r.torboxCached && torboxAvailable(debrid.status, r)));
-  const releases = sortDownloadLinks(availableReleases, (option) => torboxAvailable(debrid.status, option));
+  const releases = sortDownloadLinks(availableReleases, (option) => torboxAvailable(debrid.status, option),
+    !!debrid.status?.connected);
   const sections = downloadSections(releases);
   const sectionTitle = (kind: typeof sections[number]["kind"]) =>
     kind === "addon" ? t("Add-ons") : kind === "unknown" ? t("Unknown") : sections.length > 1 ? t("Game") : "";
-  const optionFile = (option: Release) => !option.pspkgListingId ? option.filename :
+  const optionFile = (option: Release) => !option.pspkgListingId ? option.filename || option.filenameHint || "" :
     [...new Set([option.pspkgGroup, option.filename || option.pspkgLabel, !option.filename && option.edition])]
       .filter(Boolean).join(" · ");
+  // Version, edition, DLC, backport and firmware labels; the version is
+  // already shown on its own when Orbit knows it.
+  const optionKeywords = (option: Release) => {
+    const version = releaseVersion(option).toLowerCase();
+    return sourceKeywords(option).filter((keyword) => keyword.toLowerCase() !== version).join(" · ");
+  };
   const cacheLabel = (option: Release, prefix = "") =>
     option.torboxCached && torboxAvailable(debrid.status, option) ? prefix + t("Cached") : "";
   // Preserve the game and its library actions when every download option is missing.
@@ -289,6 +297,10 @@ export function Details({
   const canTorbox = torboxAvailable(debrid.status, release) && (!release.providerMissing || !!release.torboxCached);
   const delivery = canTorbox && (release.providerMissing || deliveryChoice !== "direct") ? "torbox" : "direct";
   const torbox = !isPspkg && delivery === "torbox";
+  // Without an explicit pick, Orbit decides: TorBox cached, else ask TorBox to
+  // cache and download from the provider, else the provider directly. The
+  // backend opens the provider browser itself when a provider needs it.
+  const autoDelivery = deliveryChoice === null && !release.providerMissing && !release.pspkgListingId;
   const externalPage = !torbox && release.pspkgExternalUrl;
   const selectedContent = release.pspkgContentKind === "addon" ? t("Add-ons") : "";
   const displaySize = (option: Release) => releaseSize(option,
@@ -382,10 +394,10 @@ export function Details({
     });
   }
   function startDirect() {
-    if (short && !externalPage) freeSpace((id) => void start(id));
-    else void start();
+    if (short && !externalPage) freeSpace((id) => void start(id, "direct"));
+    else void start(undefined, "direct");
   }
-  async function start(driveId = drive?.id) {
+  async function start(driveId = drive?.id, chosen?: "direct") {
     if (downloadRefreshing || !selectedOptionAvailable) return;
     if (externalPage) {
       window.location.assign(externalPage);
@@ -399,7 +411,7 @@ export function Details({
         await downloadPspkgLink(release.pspkgListingId, release.id, driveId, delivery);
         setSheet(null);
       } else {
-        await download(release.id, driveId, delivery);
+        await download(release.id, driveId, chosen ?? (autoDelivery ? "auto" : delivery));
         openQueue();
       }
     } catch (e) {
@@ -480,7 +492,7 @@ export function Details({
       viewLibrary();
     else if (!downloadRefreshing && selectedOptionAvailable && (!release.providerMissing || canTorbox)) {
       rememberChoice(release);
-      const run = (id?: string) => void (useBrowser && delivery === "direct" && !release.pspkgListingId ? verifyProvider(id) : start(id));
+      const run = (id?: string) => void (useBrowser && delivery === "direct" && !autoDelivery && !release.pspkgListingId ? verifyProvider(id) : start(id));
       if (short && !externalPage) freeSpace(run);
       else run();
     }
@@ -537,7 +549,10 @@ export function Details({
   };
   const showPspkg = !game.addonId && !!listingId;
   const fetchDisabled = downloadRefreshing || pending || !!browser?.active || !browser?.available;
-  const fetchLabel = fetched.length ? t("Refresh PSPKG links") : t("Fetch PSPKG");
+  // Saved PSPKG sources (they list their providers) or links fetched this session.
+  const pspkgKnown = fetched.length > 0 || (pspkgHere?.pspkgLinks?.length ?? 0) > 0 ||
+    !!community?.releases.some(r => gamePlatform(r) === downloadPlatform && (r.providers?.length ?? 0) > 0);
+  const fetchLabel = pspkgKnown ? t("Refresh PSPKG") : t("Fetch PSPKG");
   const fetchButton = showPspkg && (
     <button className={iface === "cinema" ? "cn-button" : "pspkg-fetch"} type="button"
       disabled={fetchDisabled} onClick={() => void fetchLinks()}>
@@ -563,7 +578,6 @@ export function Details({
   const pspkgContext = !game.addonId && (
     <>
       {iface !== "store" && listingSelect}
-      {fetchStatus && <p role="status">{fetchStatus}</p>}
     </>
   );
   const instructions = (
@@ -638,6 +652,97 @@ export function Details({
       </div>
     </dl>
   );
+  // Source and Save to open as vertical lists under their rows.
+  const sourceList = (
+    <>
+    {showPlatformChoice && showPspkg && (
+      <>
+        {listingSelect && <div className="hub-action-group">{listingSelect}</div>}
+        {fetchStatus && <p role="status">{fetchStatus}</p>}
+      </>
+    )}
+    {sections.map(({kind, options}) => (
+      <Fragment key={kind}>
+        {sectionTitle(kind) && <h3 className="sheet-choice-heading">{sectionTitle(kind)}</h3>}
+        {options.map((option) => {
+          const presence = releaseState(option, jobs, library);
+          return (
+            <button
+              key={option.id}
+              className="sheet-choice release-option"
+              aria-pressed={release.id === option.id}
+              data-initial-focus={release.id === option.id || undefined}
+              disabled={pending || browser?.active}
+              onClick={() => { setDrop(null); chooseRelease(option.id); }}
+            >
+              <span className="sheet-choice-check">
+                {release.id === option.id && <Icon name="check" />}
+              </span>
+              <span>
+                <strong>
+                  {sourceProviders(option)} · {downloadFormatLabel(option)}
+                </strong>
+                {optionFile(option) && <small>{optionFile(option)}</small>}
+                {optionKeywords(option) && <small>{optionKeywords(option)}</small>}
+                <small>
+                  {latestLabel(option)}
+                  {option.titleId}
+                  {releaseVersion(option) &&
+                    ` · ${t("version {version}", { version: releaseVersion(option) })}`}
+                </small>
+                <small>
+                  {displaySize(option)}
+                  {cacheLabel(option, " · ")}
+                  {presence && ` · ${t(presence.label)}`}
+                </small>
+                {firmwareLabel(option) && (
+                  <small className={option.firmwareIssue ? "firmware-note warn" : "firmware-note"}>{firmwareLabel(option)}</small>
+                )}
+              </span>
+            </button>
+          );
+        })}
+      </Fragment>
+    ))}
+    </>
+  );
+  const storageList = (
+    <>
+    {drives.length ? (
+      drives.map((option) => (
+        <button
+          key={option.id}
+          className="sheet-choice"
+          aria-pressed={drive?.id === option.id}
+          data-initial-focus={drive?.id === option.id || undefined}
+          disabled={pending || browser?.active}
+          onClick={() => {
+            setDestination(option.id);
+            setDrop(null);
+            if (sheet === "storage") setSheet("downloads");
+          }}
+        >
+          <span className="sheet-choice-check">
+            {drive?.id === option.id && <Icon name="check" />}
+          </span>
+          <span>
+            <strong>{placeName(option.label)}</strong>
+            <small>
+              {t("{size} free", { size: bytes(option.freeBytes) })}
+            </small>
+            <small>
+              {t("Saves to {path}", { path: option.path })}
+            </small>
+          </span>
+        </button>
+      ))
+    ) : (
+      <p className="sheet-note">
+        {t("Connect a writable drive to your PS5.")}
+      </p>
+    )}
+    </>
+  );
   const downloadSettings = (
     <div className="sheet-settings" data-platform-choice={showPlatformChoice || undefined}>
       {showPlatformChoice && (
@@ -659,8 +764,9 @@ export function Details({
         className="sheet-setting"
         data-setting="source"
         data-initial-focus
+        aria-expanded={drop === "source"}
         disabled={pending || browser?.active}
-        onClick={() => setSheet("source")}
+        onClick={() => setDrop(drop === "source" ? null : "source")}
       >
         <span className="sheet-setting-icon">
           <Icon name="sources" />
@@ -668,7 +774,7 @@ export function Details({
         <span>
           <small>{t("Source")}</small>
           <strong>
-            {[selectedContent, releaseProvider(release), downloadFormatLabel(release)].filter(Boolean).join(" · ")}
+            {[selectedContent, sourceProviders(release), downloadFormatLabel(release)].filter(Boolean).join(" · ")}
           </strong>
           <small>
             {version && `${t("version {version}", { version })} · `}
@@ -677,30 +783,16 @@ export function Details({
         </span>
         <Icon name="chevron" />
       </button>
+      {drop === "source" && <FloatingMenu anchor="source">{sourceList}</FloatingMenu>}
       {showDownload && (
         <>
-          {!isPspkg && <button
-            className="sheet-setting"
-            data-setting="delivery"
-            disabled={pending || browser?.active}
-            onClick={() => setSheet("delivery")}
-          >
-            <span className="sheet-setting-icon">
-              <Icon name="download" />
-            </span>
-            <span>
-              <small>{t("Download using")}</small>
-              <strong>{methodLabel}</strong>
-              {!torbox && canTorbox && <small>{t("TorBox available")}</small>}
-            </span>
-            <Icon name="chevron" />
-          </button>}
           {system?.paired && (
             <button
               className="sheet-setting"
               data-setting="storage"
+              aria-expanded={drop === "storage"}
               disabled={pending || browser?.active}
-              onClick={() => setSheet("storage")}
+              onClick={() => setDrop(drop === "storage" ? null : "storage")}
             >
               <span className="sheet-setting-icon">
                 <Icon name="usb" />
@@ -721,6 +813,7 @@ export function Details({
               <Icon name="chevron" />
             </button>
           )}
+          {drop === "storage" && <FloatingMenu anchor="storage">{storageList}</FloatingMenu>}
         </>
       )}
     </div>
@@ -928,8 +1021,7 @@ export function Details({
       ...(showPlatformChoice
         ? [valueRow("platform", "layers", t("Platform"), downloadPlatform.toUpperCase(), !pending && !browser?.active)]
         : []),
-      valueRow("version", "layers", t("Version"), [selectedContent, releaseProvider(release), downloadFormatLabel(release)].filter(Boolean).join(" · "), !pending && !browser?.active),
-      ...(showDownload && !isPspkg ? [valueRow("using", "cloud", t("Download using"), methodLabel, !pending && !browser?.active)] : []),
+      valueRow("version", "layers", t("Version"), [selectedContent, sourceProviders(release), downloadFormatLabel(release)].filter(Boolean).join(" · "), !pending && !browser?.active),
       ...(showDownload && system?.paired
         ? [valueRow("save", "drive", t("Save to"), drive ? placeName(drive.label) : t("Select storage"), !pending && !browser?.active)]
         : []),
@@ -979,10 +1071,11 @@ export function Details({
             key: option.id,
             heading: index === 0 && sectionTitle(kind),
             on: release.id === option.id,
-            title: `${releaseProvider(option)} · ${downloadFormatLabel(option)}`,
+            title: `${sourceProviders(option)} · ${downloadFormatLabel(option)}`,
             sub: <>{latestLabel(option)}{[
               displaySize(option),
               optionFile(option),
+              optionKeywords(option),
               cacheLabel(option),
               releaseVersion(option) && t("version {version}", { version: releaseVersion(option) }),
               option.region,
@@ -1212,44 +1305,6 @@ export function Details({
             )}
           </PnGroup>
           {offerEverything && panoramaEverything && <PanoramaEverything m={everything} />}
-          {showDownload && !isPspkg && (
-            <PnGroup title={t("Download using")}>
-              <PnTile
-                size="wide"
-                tone="dark"
-                glyph="cloud"
-                title={t("{provider} directly", { provider: releaseProvider(release) })}
-                check={!torbox}
-                current={!torbox}
-                disabled={pending || browser?.active || release.providerMissing}
-                onClick={() => setDelivery("direct")}
-              />
-              {!debrid.status?.connected && !torbox ? (
-                <PnTile
-                  size="wide"
-                  tone="dark"
-                  glyph="link"
-                  title={t("Set up TorBox")}
-                  sub={t("Connect your TorBox account in App settings.")}
-                  disabled={pending || browser?.active}
-                  onClick={() => configureDebrid(() => void debrid.refresh())}
-                />
-              ) : (
-                <PnTile
-                  size="wide"
-                  tone="dark"
-                  glyph="link"
-                  kicker={canTorbox && !torbox ? t("TorBox available") : undefined}
-                  title="TorBox"
-                  sub={methodNote}
-                  check={torbox}
-                  current={torbox}
-                  disabled={pending || browser?.active || !canTorbox}
-                  onClick={() => setDelivery("torbox")}
-                />
-              )}
-            </PnGroup>
-          )}
           {showDownload && system?.paired && (
             <PnGroup title={t("Save to")}>
               {drives.length ? (
@@ -1298,10 +1353,10 @@ export function Details({
                     key={option.id}
                     size="wide"
                     tone="dark"
-                    kicker={releaseProvider(option)}
+                    kicker={sourceProviders(option)}
                     title={`${downloadFormatLabel(option)} · ${displaySize(option)}`}
                     sub={<>{latestLabel(option)}{[cacheLabel(option), releaseVersion(option) && t("version {version}", { version: releaseVersion(option) }), option.region,
-                      optionFile(option), presence && t(presence.label), firmwareLabel(option)]
+                      optionFile(option), optionKeywords(option), presence && t(presence.label), firmwareLabel(option)]
                       .filter(Boolean)
                       .join(" · ")}</>}
                     check={release.id === option.id}
@@ -1535,9 +1590,10 @@ export function Details({
                               disabled={pending || browser?.active}
                               onClick={() => setReleaseId(option.id)}
                             >
-                              <small>{releaseProvider(option)}</small>
+                              <small>{sourceProviders(option)}</small>
                               <strong>{downloadFormatLabel(option)}</strong>
                               {optionFile(option) && <small>{optionFile(option)}</small>}
+                              {optionKeywords(option) && <small>{optionKeywords(option)}</small>}
                               <small>
                                 {latestLabel(option)}
                                 {displaySize(option)}
@@ -1566,47 +1622,6 @@ export function Details({
                   <GameInsights insights={insights} showMetacritic={false} />
             <AddonInfo item={release} library={library} />
                   {release.notes && <p className="cn-note">{release.notes}</p>}
-                  {showDownload && !isPspkg && (
-                    <>
-                      <p className="cn-section-label">{t("Download using")}</p>
-                      <div className="cn-cards cn-choices">
-                        <button
-                          className="cn-choice"
-                          aria-pressed={!torbox}
-                          disabled={pending || browser?.active || release.providerMissing}
-                          onClick={() => setDelivery("direct")}
-                        >
-                          <strong>{t("{provider} directly", { provider: releaseProvider(release) })}</strong>
-                          {!torbox && <Glyph name="check" size={16} stroke={2.4} />}
-                        </button>
-                        {!debrid.status?.connected && !torbox ? (
-                          <button
-                            className="cn-choice"
-                            disabled={pending || browser?.active}
-                            onClick={() =>
-                              configureDebrid(() => {
-                                void debrid.refresh();
-                              })
-                            }
-                          >
-                            <strong>{t("Set up TorBox")}</strong>
-                            <small>{t("Connect your TorBox account in App settings.")}</small>
-                          </button>
-                        ) : (
-                          <button
-                            className="cn-choice"
-                            aria-pressed={torbox}
-                            disabled={pending || browser?.active || !canTorbox}
-                            onClick={() => setDelivery("torbox")}
-                          >
-                            <strong>TorBox</strong>
-                            <small>{methodNote}</small>
-                            {torbox && <Glyph name="check" size={16} stroke={2.4} />}
-                          </button>
-                        )}
-                      </div>
-                    </>
-                  )}
                   {showDownload && system?.paired && (
                     <>
                       <p className="cn-section-label">{t("Save to")}</p>
@@ -1835,54 +1850,7 @@ export function Details({
                     ? t("Choose a source and format for this game.")
                     : t("Available from your enabled sources.")}
                 </p>
-                {showPlatformChoice && showPspkg && (
-                  <>
-                    {listingSelect && <div className="hub-action-group">{listingSelect}</div>}
-                    {fetchStatus && <p role="status">{fetchStatus}</p>}
-                  </>
-                )}
-                {sections.map(({kind, options}) => (
-                  <Fragment key={kind}>
-                    {sectionTitle(kind) && <h3 className="sheet-choice-heading">{sectionTitle(kind)}</h3>}
-                    {options.map((option) => {
-                      const presence = releaseState(option, jobs, library);
-                      return (
-                        <button
-                          key={option.id}
-                          className="sheet-choice release-option"
-                          aria-pressed={release.id === option.id}
-                          data-initial-focus={release.id === option.id || undefined}
-                          disabled={pending || browser?.active}
-                          onClick={() => chooseRelease(option.id)}
-                        >
-                          <span className="sheet-choice-check">
-                            {release.id === option.id && <Icon name="check" />}
-                          </span>
-                          <span>
-                            <strong>
-                              {releaseProvider(option)} · {downloadFormatLabel(option)}
-                            </strong>
-                            {optionFile(option) && <small>{optionFile(option)}</small>}
-                            <small>
-                              {latestLabel(option)}
-                              {option.titleId}
-                              {releaseVersion(option) &&
-                                ` · ${t("version {version}", { version: releaseVersion(option) })}`}
-                            </small>
-                            <small>
-                              {displaySize(option)}
-                              {cacheLabel(option, " · ")}
-                              {presence && ` · ${t(presence.label)}`}
-                            </small>
-                            {firmwareLabel(option) && (
-                              <small className={option.firmwareIssue ? "firmware-note warn" : "firmware-note"}>{firmwareLabel(option)}</small>
-                            )}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </Fragment>
-                ))}
+                {sourceList}
               </div>
             ) : sheet === "delivery" ? (
               <div className="sheet-choices">
@@ -1948,38 +1916,7 @@ export function Details({
               </div>
             ) : sheet === "storage" ? (
               <div className="sheet-choices">
-                {drives.length ? (
-                  drives.map((option) => (
-                    <button
-                      key={option.id}
-                      className="sheet-choice"
-                      aria-pressed={drive?.id === option.id}
-                      data-initial-focus={drive?.id === option.id || undefined}
-                      disabled={pending || browser?.active}
-                      onClick={() => {
-                        setDestination(option.id);
-                        setSheet("downloads");
-                      }}
-                    >
-                      <span className="sheet-choice-check">
-                        {drive?.id === option.id && <Icon name="check" />}
-                      </span>
-                      <span>
-                        <strong>{placeName(option.label)}</strong>
-                        <small>
-                          {t("{size} free", { size: bytes(option.freeBytes) })}
-                        </small>
-                        <small>
-                          {t("Saves to {path}", { path: option.path })}
-                        </small>
-                      </span>
-                    </button>
-                  ))
-                ) : (
-                  <p className="sheet-note">
-                    {t("Connect a writable drive to your PS5.")}
-                  </p>
-                )}
+                {storageList}
                 {storageBudget}
                 {drive && (
                   <meter
@@ -2020,7 +1957,6 @@ export function Details({
                   </p>
                 )}
 
-                {showDownload && useBrowser && !isPspkg && instructions}
                 {showDownload &&
                   (torbox || (debrid.status?.connected && !canTorbox)) && (
                     <p className="sheet-note">{methodNote}</p>
@@ -2144,4 +2080,38 @@ export function Details({
       )}
     </section>
   );
+}
+
+/** A choice list floating beside the download options panel, level with the
+ * row that opened it. On a narrow screen it floats just below that row. */
+function FloatingMenu({ anchor, children }: { anchor: string; children: ReactNode }) {
+  const menu = useRef<HTMLDivElement>(null);
+  const [style, setStyle] = useState<CSSProperties>({ visibility: "hidden" });
+  useLayoutEffect(() => {
+    const place = () => {
+      const row = document.querySelector<HTMLElement>(`.game-sheet [data-setting="${anchor}"]`);
+      const panel = row?.closest<HTMLElement>(".game-sheet");
+      if (!row || !panel) return;
+      const gap = 12;
+      const r = row.getBoundingClientRect();
+      const p = panel.getBoundingClientRect();
+      const height = menu.current?.offsetHeight ?? 0;
+      const room = window.innerWidth - p.right - gap * 2;
+      if (room >= 256) {
+        const maxHeight = window.innerHeight - gap * 2;
+        const top = Math.max(gap, Math.min(r.top, window.innerHeight - gap - Math.min(height, maxHeight)));
+        setStyle({ left: p.right + gap, top, width: Math.min(416, room), maxHeight });
+      } else {
+        setStyle({ left: r.left, top: r.bottom + 6, width: r.width, maxHeight: Math.max(160, window.innerHeight - r.bottom - gap * 2) });
+      }
+    };
+    place();
+    const frame = requestAnimationFrame(place);
+    window.addEventListener("resize", place);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", place);
+    };
+  }, [anchor]);
+  return <div ref={menu} className="sheet-dropdown sheet-floating" role="listbox" style={style}>{children}</div>;
 }

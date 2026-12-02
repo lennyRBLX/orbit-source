@@ -575,7 +575,7 @@ unsafe extern "C" fn orbit_transfer_frame(transfer: *mut Transfer) -> Frame {
         fd: &t.fd,
         offset: &t.offset,
         connections: &mut t.connections,
-        stalled: &t.stalled,
+        stalled: &raw mut t.stalled,
         limit: &mut t.limit,
         debrid_retries: t.policy.retries(),
         debrid_delay: t.policy.delay(),

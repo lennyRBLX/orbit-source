@@ -303,7 +303,7 @@ pub fn package(review: bool) -> Result<()> {
         "payloads.json",
         json!({"name":"Orbit Store","payloads":[{
             "name":"Orbit Store (Beta)","filename":"orbit_store.elf",
-            "url":format!("https://github.com/saawant12/orbit-store-ps5/releases/download/v{version}/orbit_store.elf"),
+            "url":format!("https://github.com/lennyRBLX/orbit-store-ps5/releases/download/v{version}/orbit_store.elf"),
             "description":"A modern PS5 download manager with resumable downloads and phone controls.",
             "version":format!("v{version}"),"category":"Utilities","checksum":hash
         }]}),

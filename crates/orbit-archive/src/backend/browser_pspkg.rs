@@ -227,6 +227,7 @@ pub(super) unsafe extern "C" fn orbit_browser_pspkg_finish_choices_locked(
         let release = unsafe { &*release };
         let links = unsafe { slice::from_raw_parts(links, count) };
         let (status, usable) = available_choices(links);
+        super::pspkg_sources::register(release, links);
         lifecycle::store_pspkg_choices_locked(links, Some(release.id()));
         cache_status(status);
         state(

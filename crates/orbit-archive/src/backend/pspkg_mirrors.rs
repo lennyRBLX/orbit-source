@@ -13,7 +13,7 @@ use super::{
 const CAPACITY: usize = 2048;
 
 // Route kind followed by a four-digit byte length and the complete URL.
-fn encode(route: (bool, &CStr), buffer: &mut Vec<u8>) -> bool {
+pub(super) fn encode(route: (bool, &CStr), buffer: &mut Vec<u8>) -> bool {
     let (page, url) = route;
     if buffer.len() + url.count_bytes() + 5 >= CAPACITY {
         return false;
@@ -38,8 +38,7 @@ fn decode(remaining: &mut &[u8]) -> Option<(bool, CString)> {
     let (url, tail) = data.split_at_checked(size)?;
     let address = CString::new(url).ok()?;
     let allowed = if page {
-        let provider = browser_provider(url);
-        url.len() < 256 && !matches!(provider.to_bytes(), b"" | b"pspkg")
+        page_fallback(url)
     } else {
         let mut locator = Release::empty();
         set(&mut locator.source, b"pspkg");
@@ -52,17 +51,31 @@ fn decode(remaining: &mut &[u8]) -> Option<(bool, CString)> {
     Some((page, address))
 }
 
+/// Whether a provider page can be an ordered fallback route.
+pub(super) fn page_fallback(url: &[u8]) -> bool {
+    url.len() < 256 && !matches!(browser_provider(url).to_bytes(), b"" | b"pspkg")
+}
+
+/// A provider page discovered on a PSPKG page and listed as a catalogue source.
+/// Its fallbacks are the same file on other hosts (same PSPKG section, or the
+/// same file name and size), so the size may still be the providers' estimate.
+fn discovered(release: &Release) -> bool {
+    text(&release.remote_catalog_id) == c"protobuf"
+        && release.remote_choice[0] == 0
+        && release.remote_provider_page[0] == 0
+        && (release.size > 0 || release.display_size > 0)
+}
+
 pub(super) fn valid(release: &Release) -> bool {
     let encoded = text(&release.pspkg_mirrors);
     if encoded.is_empty() {
         return release.pspkg_mirrors[0] == 0;
     }
-    if !release.remote_page
-        || pspkg_platform(text(&release.remote_catalog_id)).is_none()
-        || release.remote_choice[0] == 0
-        || release.size <= 0
-        || release.filename[0] == 0
-    {
+    let listed = pspkg_platform(text(&release.remote_catalog_id)).is_some()
+        && release.remote_choice[0] != 0
+        && release.size > 0
+        && release.filename[0] != 0;
+    if !release.remote_page || !(listed || discovered(release)) {
         return false;
     }
     let mut buffer = encoded.to_bytes();
@@ -75,7 +88,12 @@ pub(super) fn valid(release: &Release) -> bool {
 }
 
 fn mirror_key(release: &Release) -> Option<&str> {
-    let key = text(&release.remote_choice).to_bytes().get(..14)?;
+    let key = if release.remote_choice[0] != 0 {
+        text(&release.remote_choice).to_bytes().get(..14)?
+    } else {
+        // Discovered sources have no PSPKG choice; their catalogue ID is a hash.
+        release.id().to_bytes().strip_prefix(b"rs-pb-")?.get(..14)?
+    };
     std::str::from_utf8(key).ok()
 }
 
@@ -96,6 +114,9 @@ pub(super) fn routes<'a>(release: &'a Release, after: &CStr) -> impl Iterator<It
     };
     let mut buffer = text(&release.pspkg_mirrors).to_bytes();
     let key = mirror_key(release);
+    // A discovered source opens its provider page directly; a PSPKG listing keeps
+    // its PSPKG page and names the provider page separately.
+    let direct_page = discovered(release);
     let mut number = 0;
     std::iter::from_fn(move || {
         loop {
@@ -112,7 +133,9 @@ pub(super) fn routes<'a>(release: &'a Release, after: &CStr) -> impl Iterator<It
             mirror.pspkg_mirrors[0] = 0;
             mirror.url[0] = 0;
             mirror.remote_provider_page[0] = 0;
-            if page {
+            if page && direct_page {
+                set(&mut mirror.browser_url, address.to_bytes());
+            } else if page {
                 set(&mut mirror.remote_provider_page, address.to_bytes());
             } else {
                 set(&mut mirror.url, address.to_bytes());

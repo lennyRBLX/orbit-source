@@ -506,10 +506,12 @@ impl ProviderCurl {
         };
         let mut headers = Headers(ptr::null_mut());
         if options.post.is_some() {
-            headers.append(c"Content-Type: application/x-www-form-urlencoded; charset=UTF-8")?;
-            headers.append(c"Accept: application/json")?;
             if pspkg {
+                // download.php's resolve call, as the page's own fetch() sends it.
                 for header in [
+                    c"Content-Type: application/x-www-form-urlencoded",
+                    c"Accept: */*",
+                    c"Accept-Language: en-US,en;q=0.9",
                     c"Origin: https://pspkg.com",
                     c"Sec-Fetch-Site: same-origin",
                     c"Sec-Fetch-Mode: cors",
@@ -517,15 +519,33 @@ impl ProviderCurl {
                 ] {
                     headers.append(header)?;
                 }
+            } else {
+                headers.append(c"Content-Type: application/x-www-form-urlencoded; charset=UTF-8")?;
+                headers.append(c"Accept: application/json")?;
+            }
+        } else if pspkg {
+            // PSPKG pages, download.php included, are opened as browser navigations;
+            // PSPKG sends scripted (non-navigation) loads back to the listing.
+            for header in [
+                c"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                c"Accept-Language: en-US,en;q=0.9",
+                c"Sec-Fetch-Site: same-origin",
+                c"Sec-Fetch-Mode: navigate",
+                c"Sec-Fetch-Dest: document",
+            ] {
+                headers.append(header)?;
             }
         } else if let Some(token) = options.headers {
             headers.append(token)?;
         }
         let curl = Self { handle, headers };
         let handle = curl.ptr();
-        if pspkg {
-            unsafe { enable_cookie_engine(handle) };
-        }
+        // Keep cookies across this request's own redirects. Some providers set
+        // the file on the page and redirect to a shared route (FileKeeper sends
+        // /<code> to /download with a file_code cookie); without the cookie that
+        // route answers 404. An owned handle is new for each request, so nothing
+        // carries over between requests; a PSPKG session keeps its cookies.
+        unsafe { enable_cookie_engine(handle) };
         for (option, value) in [
             (Opt::Url, options.url),
             (Opt::Protocols, options.protocols),
@@ -1243,6 +1263,31 @@ impl Easy {
 
     pub(super) fn timeout(&self, seconds: c_long) {
         long(self.0.as_ptr(), Opt::Timeout, seconds);
+    }
+
+    /// Send the body to `write` instead of the job's file writer. Headers are
+    /// discarded and `progress` replaces the job's progress accounting.
+    pub(super) fn capture(
+        &self,
+        write: DataCallback,
+        progress: ProgressCallback,
+        context: *mut c_void,
+    ) {
+        let handle = self.0.as_ptr();
+        unsafe {
+            curl_easy_setopt(handle, Opt::HeaderFunction, ptr::null::<c_void>());
+            curl_easy_setopt(handle, Opt::WriteFunction, write);
+            curl_easy_setopt(handle, Opt::ProgressFunction, progress);
+        }
+        pointer(handle, Opt::HeaderData, ptr::null_mut());
+        pointer(handle, Opt::WriteData, context);
+        pointer(handle, Opt::ProgressData, context);
+    }
+
+    pub(super) fn response_code(&self) -> c_long {
+        let mut status: c_long = 0;
+        unsafe { curl_easy_getinfo(self.0.as_ptr(), RESPONSE_CODE, &mut status as *mut c_long) };
+        status
     }
 
     pub(super) fn perform(&self) -> c_uint {

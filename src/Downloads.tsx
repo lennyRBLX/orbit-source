@@ -513,17 +513,19 @@ export function Downloads({
                     ["queued", "downloading"].includes(j.status) && (
                       <p className="fine">{t(j.deliveryPhase)}</p>
                     )}
-                  {j.error && <p className="job-error">{t(j.error)}</p>}
+                  {j.error && (
+                    <p className={j.streamInstall && j.status === "complete" ? "fine" : "job-error"}>{t(j.error)}</p>
+                  )}
                   {j.removingFiles && <p role="status">{t("Deleting downloaded files…")}</p>}
                   {j.removalError && <p className="job-error" role="alert">{t(j.removalError)}</p>}
-                  {j.status === "cancelled" && j.received > 0 && (
+                  {j.status === "cancelled" && j.received > 0 && !j.streamInstall && (
                     <p className="fine">
                       {t(
                         "Partial file kept. Resume it, or delete the partial file before removing this entry.",
                       )}
                     </p>
                   )}
-                  {j.status === "complete" && j.path && (
+                  {j.status === "complete" && j.path && !j.streamInstall && (
                     <p className="download-location">
                       <span>{t("Location")}</span>
                       <code dir="ltr">{j.path}</code>
@@ -531,7 +533,7 @@ export function Downloads({
                   )}
                   <InstallationSummary job={j} />
                   <div className="queue-actions">
-                    {j.status === "complete" && <button disabled={!!busy} onClick={() => void run(j, "packages")}>{installationLabel(j)}</button>}
+                    {j.status === "complete" && !j.streamInstall && <button disabled={!!busy} onClick={() => void run(j, "packages")}>{installationLabel(j)}</button>}
                     {j.canEnterArchivePassword && <button disabled={!!busy || !drive} onClick={() => {
                       setArchivePassword(""); setError(""); setPasswordJob(j);
                     }}>{t("Enter archive password")}</button>}

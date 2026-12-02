@@ -29,7 +29,7 @@ use super::{
 };
 
 const LATEST_RELEASE: &CStr =
-    c"https://api.github.com/repos/saawant12/orbit-store-ps5/releases/latest";
+    c"https://api.github.com/repos/lennyRBLX/orbit-store-ps5/releases/latest";
 const FIRST_CHECK_DELAY: time_t = 10 * 60;
 const AUTO_CHECK_INTERVAL: time_t = 6 * 60 * 60;
 const MAX_RELEASE_METADATA: usize = 1024 * 1024;
@@ -214,8 +214,8 @@ fn version_parts(bytes: &[u8]) -> Option<[u32; 5]> {
             if let Some(beta) = suffix.strip_prefix(b"beta.") {
                 (0, version_part(beta)?)
             } else {
-                version_part(suffix.strip_prefix(b"community.")?)?;
-                (1, 0)
+                // Community Fork builds count up after their upstream release.
+                (1, version_part(suffix.strip_prefix(b"community.")?)?)
             }
         }
     };
@@ -294,7 +294,9 @@ fn official_version(feed: &Request) -> Result<[c_char; 64], Vec<u8>> {
     let version = feed.text(c"tag_name").to_bytes();
     if unsafe { json::cJSON_IsFalse(feed.field(c"draft")) } == 0
         || unsafe { json::cJSON_IsFalse(feed.field(c"prerelease")) } == 0
-        || version.contains(&b'-')
+        // A stable upstream tag (v1.9.7) or a Community Fork build
+        // (v1.9.7-community.10); prerelease tags are not offered.
+        || (version.contains(&b'-') && !version.windows(11).any(|part| part == b"-community."))
         || version_parts(version).is_none()
     {
         return Err(INVALID_RELEASE.to_bytes().to_vec());
@@ -728,7 +730,10 @@ mod tests {
 
     #[test]
     fn releases_compare_by_upstream_version_and_prerelease_stage() {
-        assert_eq!(compare_version(c"1.9.7-community.30", c"v1.9.7"), 0);
+        assert_eq!(compare_version(c"1.9.7-community.30", c"v1.9.7"), 1);
+        assert_eq!(compare_version(c"1.9.7-community.11", c"v1.9.7-community.10"), 1);
+        assert_eq!(compare_version(c"1.9.7-community.10", c"1.9.7-community.10"), 0);
+        assert_eq!(compare_version(c"1.9.8", c"1.9.7-community.99"), 1);
         assert_eq!(compare_version(c"1.9.7-beta.3", c"1.9.7-beta.2"), 1);
         assert_eq!(compare_version(c"1.9.7-beta.30", c"1.9.7-community.1"), -1);
         assert_eq!(compare_version(c"1.10.0", c"1.9.99"), 1);

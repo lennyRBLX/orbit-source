@@ -17,9 +17,7 @@
 #include "bundle.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <ifaddrs.h>
 #include <microhttpd.h>
-#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,7 +80,7 @@ static bool lan_ipv4(uint32_t address) {
 }
 
 bool orbit_http_lan_peer(struct MHD_Connection *c) {
-    /* Match the accepted socket's interface, using the actual peer and netmask. */
+    /* Any private-network peer reaching a private address of the console; no pairing. */
     const union MHD_ConnectionInfo *client =
         MHD_get_connection_info(c, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
     if (!client || !client->client_addr || client->client_addr->sa_family != AF_INET)
@@ -97,25 +95,7 @@ bool orbit_http_lan_peer(struct MHD_Connection *c) {
     if (!socket || getsockname(socket->connect_fd, (struct sockaddr *)&local, &size) != 0 ||
         local.sin_family != AF_INET || !lan_ipv4(ntohl(local.sin_addr.s_addr)))
         return false;
-
-    struct ifaddrs *interfaces;
-    if (getifaddrs(&interfaces) != 0) return false;
-    bool direct = false;
-    for (const struct ifaddrs *iface = interfaces; iface; iface = iface->ifa_next) {
-        if (!(iface->ifa_flags & IFF_UP) || (iface->ifa_flags & IFF_POINTOPOINT) ||
-            !iface->ifa_addr || !iface->ifa_netmask || iface->ifa_addr->sa_family != AF_INET)
-            continue;
-        const struct sockaddr_in *address = (const struct sockaddr_in *)iface->ifa_addr;
-        const struct sockaddr_in *netmask = (const struct sockaddr_in *)iface->ifa_netmask;
-        if (address->sin_addr.s_addr != local.sin_addr.s_addr) continue;
-        uint32_t mask = ntohl(netmask->sin_addr.s_addr);
-        if (mask && (peer & mask) == (ntohl(address->sin_addr.s_addr) & mask)) {
-            direct = true;
-            break;
-        }
-    }
-    freeifaddrs(interfaces);
-    return direct;
+    return true;
 }
 typedef struct {
     char (*tokens)[65];

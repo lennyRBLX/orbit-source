@@ -28,7 +28,7 @@ import { UpdateNotice } from "./UpdateNotice";
 import { AnnouncementNotice } from "./AnnouncementNotice";
 import { Loader } from "./Loader";
 import { DownloadRetrySettings } from "./DownloadRetrySettings";
-import { DownloadConnections, DownloadLimit } from "./DownloadLimit";
+import { DownloadLimit } from "./DownloadLimit";
 import { NotificationSettings } from "./NotificationSetting";
 import { DefaultDrive } from "./DefaultDrive";
 import { ArchiveSetting } from "./ArchiveSetting";
@@ -238,7 +238,10 @@ export default function App() {
   else if (!gameId && lastGame) setLastGame(undefined);
   const selectedGame = currentGame ?? (lastGame?.id === gameId ? lastGame.game : undefined);
   const titleAvailable = !!currentGame && orbit.ready && orbit.catalogueCurrent;
-  const titleDetails = useTitleDetails(gameId, selectedGame, orbit.system, titleAvailable);
+  const pspkgSources = useMemo(() =>
+    (orbit.browser?.pspkgLinks ?? []).flatMap(link => link.releaseId ? [link.releaseId] : []).join(","),
+  [orbit.browser?.pspkgLinks]);
+  const titleDetails = useTitleDetails(gameId, selectedGame, orbit.system, titleAvailable, pspkgSources);
   const game = useMemo(() => {
     if (!selectedGame || !titleDetails.data) return selectedGame;
     const { releases: _releases, pspkg: _pspkg, pspkgIndexed: _indexed, insights: _insights, textLogo, releaseDate, ...metadata } =
@@ -829,9 +832,6 @@ export default function App() {
   const downloadsPanel = <>
     <p className="fine">{t("On this PS5")}</p>
           {orbit.system && <DownloadLimit value={orbit.system.concurrentDownloads ?? 1} refresh={() => orbit.refresh()} />}
-          {typeof orbit.system?.downloadConnections === "number" && (
-            <DownloadConnections value={orbit.system.downloadConnections} refresh={() => orbit.refresh()} />
-          )}
           {orbit.system && <DownloadRetrySettings settings={orbit.system} refresh={() => orbit.refresh()} />}
           <PowerSetting system={orbit.system} jobs={orbit.jobs} refresh={() => orbit.refresh()} />
   </>;

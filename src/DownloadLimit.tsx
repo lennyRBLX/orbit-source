@@ -44,10 +44,3 @@ export function DownloadLimit({ value, refresh }: { value: number; refresh: () =
     title={t("Simultaneous downloads")} help={t("Choose 1–8 games. One by default. Games share the same connection and total speed; more games do not add bandwidth. Lowering the limit lets current downloads finish.")}
     less={t("Decrease download limit")} more={t("Increase download limit")} invalid={t("Choose a whole number from 1 to 8.")} />;
 }
-// Connections per download (issue #86): how many ranges a new download is split into.
-export function DownloadConnections({ value, refresh }: { value: number; refresh: () => Promise<unknown> }) {
-  return <NumberSetting field="downloadConnections" value={value} min={1} max={64} refresh={refresh}
-    title={t("Connections per download")}
-    help={t("Choose 1–64. Eight by default. Active downloads share up to 64 connections. TorBox uses at most eight per game. More connections help only when the source allows them.")}
-    less={t("Decrease connections")} more={t("Increase connections")} invalid={t("Choose 1 to 64 connections per download.")} />;
-}

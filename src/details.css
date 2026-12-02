@@ -1395,3 +1395,63 @@ html[data-motion="reduced"] .everything-mark {
 .game-preview-gallery .icon-button:focus-visible {
   background: #424242;
 }
+
+/* Download options: a narrower, centred panel in one column. Source and
+   Save to open as vertical lists under their rows. */
+.scrim.game-sheet-scrim-downloads {
+  align-items: center;
+  padding-bottom: 0;
+}
+.modal.game-sheet-downloads {
+  width: min(40rem, 100%);
+  height: auto;
+  max-height: calc(100vh - 4rem);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  column-gap: 0;
+}
+.game-sheet-downloads > .sheet-settings,
+.game-sheet-downloads > .sheet-settings[data-platform-choice] {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  max-height: 52vh;
+  overflow: auto;
+}
+.game-sheet-downloads .sheet-scroll {
+  grid-column: 1;
+  grid-row: 3;
+}
+.game-sheet-downloads .sheet-confirm {
+  grid-column: 1;
+  grid-row: 4;
+}
+.modal.game-sheet-downloads .sheet-hints {
+  grid-row: 5;
+}
+.game-sheet .sheet-dropdown {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.4rem;
+  max-height: 18rem;
+  overflow: auto;
+  padding: 0.1rem 0 0.4rem;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.game-sheet .sheet-dropdown .sheet-choice-heading {
+  margin: 0.3rem 0 0;
+  font-size: 0.9rem;
+}
+.game-sheet .sheet-setting[aria-expanded="true"] > svg:last-child {
+  transform: rotate(90deg);
+}
+.game-sheet .sheet-floating {
+  position: fixed;
+  z-index: 30;
+  max-height: none;
+  padding: 0.6rem;
+  border: 1px solid #ffffff25;
+  border-radius: 0.9rem;
+  background: linear-gradient(145deg, #2a2a2afc, #141414fc 75%);
+  box-shadow: 0 1rem 3rem #0009;
+}

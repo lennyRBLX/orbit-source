@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn state_save_locked() -> c_int;
     fn orbit_backend_test_mode() -> bool;
     pub(super) fn orbit_http_lan_peer(connection: *mut c_void) -> bool;
+    fn orbit_http_local_peer(connection: *mut c_void) -> bool;
 }
 
 struct Secret(Token);
@@ -132,7 +133,12 @@ unsafe extern "C" fn orbit_http_check_bearer(header: *const c_char) -> bool {
 
 #[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn orbit_http_authorized(connection: *mut c_void) -> bool {
-    unsafe { orbit_http_has_bearer(connection) || orbit_http_lan_peer(connection) }
+    // No pairing: the console itself and every device on the local network get full access.
+    unsafe {
+        orbit_http_local_peer(connection)
+            || orbit_http_lan_peer(connection)
+            || orbit_http_has_bearer(connection)
+    }
 }
 
 pub(super) unsafe fn orbit_http_has_bearer(connection: *mut c_void) -> bool {

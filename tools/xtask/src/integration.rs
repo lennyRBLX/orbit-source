@@ -501,9 +501,10 @@ fn check_http_request_boundary(service: &Service) -> Result<()> {
     };
 
     let anonymous = request().send()?;
+    // Without pairing, a tokenless console request gets the full link-body limit.
     ensure!(
-        anonymous.status() == 413,
-        "an unauthenticated request exceeded its body limit"
+        anonymous.status() != 413,
+        "a tokenless console request was held to the unauthenticated body limit"
     );
     let cross_origin = request()
         .bearer_auth(&service.token)
@@ -542,7 +543,8 @@ fn check_http_request_boundary(service: &Service) -> Result<()> {
     );
 
     let unknown = format!("{}/api/v1/unknown-fixture", service.url);
-    ensure!(service.client.get(&unknown).send()?.status() == 401);
+    // No pairing: the console (loopback) reaches every route without a token.
+    ensure!(service.client.get(&unknown).send()?.status() == 404);
     ensure!(
         service
             .client
@@ -1139,7 +1141,7 @@ fn links_in(root: &Path) -> Result<()> {
         .client
         .get(format!("{}/api/v1/community-metadata", service.url))
         .send()?;
-    ensure!(unauthorized.status() == 401);
+    ensure!(unauthorized.status() != 401);
     let details = service.call(
         &format!("/community-title?release={}", str_at(&release, "id")?),
         None,
@@ -1165,13 +1167,13 @@ fn links_in(root: &Path) -> Result<()> {
         );
     }
     ensure!(service.call("/system?activity=1", None)?["activity"].get("bundle").is_none());
-    let public = service
+    let tokenless = service
         .client
         .get(format!("{}/api/v1/system?activity=bundle", service.url))
         .send()?
         .error_for_status()?
         .json::<Value>()?;
-    ensure!(public.get("activity").is_none());
+    ensure!(tokenless["paired"] == true && tokenless.get("activity").is_some());
     let provider_page = format!("{origin}/pspkg-provider/vikingfile.com/f/TESTTOKEN");
     service.call(
         "/links",
@@ -1185,7 +1187,7 @@ fn links_in(root: &Path) -> Result<()> {
         .client
         .get(format!("{}/api/v1/community-titles?ids={release_id}", service.url))
         .send()?;
-    ensure!(unpaired_titles.status() == 401);
+    ensure!(unpaired_titles.status() == 200);
     let choices = details["releases"]
         .as_array()
         .context("no release choices")?;

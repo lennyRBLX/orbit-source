@@ -261,6 +261,9 @@ fn choice_json(index: usize, links: &[PspkgLink], version: &CStr) -> Object {
         &CString::new((index + 1).to_string()).expect("decimal ID"),
     );
     object.optional(c"optionId", text(&link.option_id));
+    if let Some(source) = super::pspkg_sources::id_for(link) {
+        object.text(c"releaseId", text(&source));
+    }
     if link.external_page && link.option_id[0] != 0 {
         object.text(c"externalUrl", text(&link.url));
     }
@@ -293,7 +296,18 @@ fn choice_json(index: usize, links: &[PspkgLink], version: &CStr) -> Object {
     );
     object.text(c"format", text(&link.format));
     object.text(c"compression", text(&link.compression));
-    object.text(c"reason", text(&link.reason));
+    let login = link.archive_requires_login && !unsafe { archive_account_signed_in() };
+    object.text(
+        c"reason",
+        if login && link.reason[0] == 0 {
+            c"archive-login-required"
+        } else {
+            text(&link.reason)
+        },
+    );
+    if link.mirror_of != 0 {
+        object.number(c"mirrorOf", f64::from(link.mirror_of));
+    }
     let mirrors = links
         .iter()
         .filter(|candidate| usize::from(candidate.mirror_of) == index + 1);
@@ -330,16 +344,8 @@ fn status_choices(object: &Object, view: &RawView) {
         }
         let links = view.choices();
         for (index, version) in ordered_choices(links) {
-            let link = &links[index];
-            if link.mirror_of != 0
-                || matches!(
-                    text(&link.reason).to_bytes(),
-                    b"missing-page" | b"provider-unavailable" | b"archive-login-required"
-                )
-                || (link.archive_requires_login && !archive_account_signed_in())
-            {
-                continue;
-            }
+            // Every choice is reported with its reason so a link PSPKG listed
+            // never silently disappears; the client offers only usable ones.
             let choice = choice_json(index, links, text(&version));
             if choice.0.is_null() {
                 break;

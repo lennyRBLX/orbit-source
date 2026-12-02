@@ -75,6 +75,8 @@ void orbit_queue_set_mirror(Job *job, const char *id, bool first, bool torbox) {
     if (torbox) job->mirror_torbox = true;
 }
 
+void orbit_queue_draft_stream(Job *job) { job->stream_install = true; }
+
 void orbit_queue_set_route(Job *job, bool missing, bool browser) {
     if (missing) job->direct_missing = true;
     job->browser_pending = browser;

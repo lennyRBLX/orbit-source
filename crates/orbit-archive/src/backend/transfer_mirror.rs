@@ -237,7 +237,10 @@ pub(super) unsafe extern "C" fn orbit_transfer_prepare_mirror(
         || !unsafe { remote_mirror_file(release, &candidate) }
         || (unsafe { *selected.mirror } == 0
             && release.filename[0] != 0
-            && text(&release.filename) != text(&candidate.filename))
+            && !super::remote_saved::same_file_name(
+                text(&release.filename).to_bytes(),
+                text(&candidate.filename).to_bytes(),
+            ))
     {
         unsafe {
             direct_missing.write(checked == DOWNLOAD_MISSING);

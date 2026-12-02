@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn orbit_queue_action_count() -> usize;
     fn orbit_queue_action_at(index: usize) -> *mut c_void;
     fn cJSON_GetArrayItem(array: *const Json, index: c_int) -> *mut Json;
+    fn orbit_transfer_stream_install_locked(job: *const c_void) -> bool;
 }
 
 fn install_checked(record: *mut Json) {
@@ -79,7 +80,7 @@ unsafe extern "C" fn packages_auto_install(origin: *const c_char, after: *const 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dependency {
+pub(crate) enum Dependency {
     Ready,
     Waiting,
     Blocked,
@@ -123,6 +124,60 @@ fn message(before: &[u8], title: &CStr, after: &[u8]) -> CString {
     CString::new(message).expect("message contains no NUL")
 }
 
+/// Where the item `after` stands for a chained installation. Both locks must be held.
+fn chain_verdict(receipts: *mut Json, after: &CStr, title: &mut [c_char; 512]) -> Dependency {
+    let job = unsafe { job_find(after.as_ptr()) };
+    if let Some(prior) = record_by_origin(receipts, after) {
+        unsafe {
+            copy_text(
+                title.as_mut_ptr(),
+                title.len(),
+                text(prior, c"title").to_bytes(),
+            )
+        };
+        receipt_dependency(prior)
+    } else if !job.is_null() {
+        let facts = unsafe { orbit_package_job_receipt(job) };
+        unsafe { release_download_title(facts.release, title.as_mut_ptr(), title.len()) };
+        let status = unsafe { CStr::from_ptr(facts.status) };
+        let streamed = unsafe { orbit_transfer_stream_install_locked(job) };
+        match status.to_bytes() {
+            b"cancelled" | b"error" | b"failed" => Dependency::Blocked,
+            // A package installed from its link leaves no receipt behind.
+            b"complete" if streamed => Dependency::Ready,
+            _ => Dependency::Waiting,
+        }
+    } else {
+        Dependency::Ready
+    }
+}
+
+/// Where the chained item `after` stands, with its title.
+pub(crate) fn dependency(after: &CStr) -> (Dependency, CString) {
+    let _orbit = OrbitLock::acquire();
+    let lock = Lock::acquire();
+    let state = lock.state();
+    let mut title = [0; 512];
+    let verdict = if state.receipts.is_null() {
+        Dependency::Ready
+    } else {
+        chain_verdict(state.receipts, after, &mut title)
+    };
+    (verdict, release_text(&title).to_owned())
+}
+
+/// Whether the package installer has a submission in ShadowMountPlus's slot.
+pub(crate) fn packages_installing() -> bool {
+    let lock = Lock::acquire();
+    let state = lock.state();
+    !state.receipts.is_null()
+        && records(state.receipts).any(|record| {
+            array(record, c"packages").any(|package| {
+                text(package, c"state") == c"installing"
+            })
+        })
+}
+
 fn advance_chains() {
     let _orbit = OrbitLock::acquire();
     let lock = Lock::acquire();
@@ -136,27 +191,7 @@ fn advance_chains() {
             continue;
         }
         let mut title = [0; 512];
-        let job = unsafe { job_find(after.as_ptr()) };
-        let verdict = if let Some(prior) = record_by_origin(state.receipts, after) {
-            unsafe {
-                copy_text(
-                    title.as_mut_ptr(),
-                    title.len(),
-                    text(prior, c"title").to_bytes(),
-                )
-            };
-            receipt_dependency(prior)
-        } else if !job.is_null() {
-            let facts = unsafe { orbit_package_job_receipt(job) };
-            unsafe { release_download_title(facts.release, title.as_mut_ptr(), title.len()) };
-            if unsafe { CStr::from_ptr(facts.status) } == c"cancelled" {
-                Dependency::Blocked
-            } else {
-                Dependency::Waiting
-            }
-        } else {
-            Dependency::Ready
-        };
+        let verdict = chain_verdict(state.receipts, after, &mut title);
         let title = release_text(&title);
         match verdict {
             Dependency::Ready => {

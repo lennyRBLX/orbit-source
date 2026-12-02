@@ -226,7 +226,7 @@ impl Finish {
         verify
     }
 
-    fn switch(&self, state: &State, source: &[u8], verified_missing: bool) -> bool {
+    fn switch(&self, state: &State, verified_missing: bool) -> bool {
         let route = unsafe { &*self.route };
         if self.missing && (!verified_missing || !route.remote_page) {
             unsafe { remote_mark_missing_locked(route) };
@@ -256,10 +256,11 @@ impl Finish {
             return true;
         }
         let status = unsafe { (*self.response).status };
-        source == b"remote"
-            && (self.failed_source
-                || self.missing
-                || matches!(status, 401 | 403 | 404 | 410 | 429 | 503))
+        // Any source merged from several providers (catalogue mirrors grouped
+        // by file, PSPKG mirrors) moves on when its link dies. The job's saved
+        // listing decides whether there is another route, not the resolved
+        // file, whose source names the provider it came from.
+        (self.failed_source || self.missing || matches!(status, 401 | 403 | 404 | 410 | 429 | 503))
             && unsafe { job_advance_mirror_locked(self.job) }
     }
 
@@ -297,8 +298,7 @@ impl Finish {
             orbit_transfer_reset_debrid_watch_locked(self.job, !self.waiting || state.interrupted())
         };
         let release = unsafe { &*self.effective };
-        let source = text(&release.source).to_bytes();
-        let switched = self.switch(&state, source, verified_missing);
+        let switched = self.switch(&state, verified_missing);
         let at = now();
         let status = unsafe { (*self.response).status };
         if !switched && matches!(status, 429 | 503) {
@@ -339,9 +339,10 @@ impl Finish {
             self.set_status(c"queued", c"");
             unsafe { state.retry_at.write((*self.response).retry_at) };
         } else if !switched && !self.retry(&state, at, status) {
+            // Out of retries on this link: a merged source tries its next one,
+            // including after a link that stopped sending data.
             let try_mirror = !state.torbox
-                && source == b"remote"
-                && (status >= 400 || orbit_transfer_retryable(status, self.code));
+                && (status >= 400 || orbit_transfer_retryable(status, self.code) || self.stalled);
             if !(try_mirror && unsafe { job_advance_mirror_locked(self.job) }) {
                 let error = self.error();
                 self.set_status(
@@ -402,9 +403,9 @@ pub(super) unsafe extern "C" fn orbit_transfer_finish(finish: *mut Finish) {
                     notice.as_mut_ptr(),
                     notice.len(),
                 );
-                if !finish.done {
-                    super::queue::drop_unstarted_no_space_locked(finish.job.cast());
-                }
+            }
+            if !finish.done {
+                super::queue::drop_unstarted_locked(finish.job.cast());
             }
             orbit_state_wake_workers_locked();
         }

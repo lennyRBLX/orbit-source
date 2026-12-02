@@ -8,8 +8,8 @@ use libc::time_t;
 
 use super::{
     debrid_account::{
-        KEY_CAP, debrid_link_covered_locked, now, orbit_debrid_account_locked,
-        orbit_debrid_copy_key_locked,
+        KEY_CAP, debrid_cache_revision_locked, debrid_link_covered_locked, now,
+        orbit_debrid_account_locked, orbit_debrid_copy_key_locked,
     },
     debrid_transport::{Api as Query, halted, hash, size_allowed as valid_size, stall_limit},
     debrid_web::{Handoff, Node},
@@ -18,6 +18,7 @@ use super::{
     json,
     private_state::Secret,
     release::{Release, text},
+    remote_metadata::torbox_size,
     remote_routes::remote_torbox_route_locked,
     remote_saved::provider_torbox_url,
     state_lock::OrbitLock,
@@ -90,6 +91,7 @@ unsafe extern "C" {
     fn orbit_debrid_mark_fallback_locked(job: *mut c_void, status: *const c_char);
     fn source_enabled_locked(release: *const c_void) -> bool;
     fn remote_torbox_size_locked(release: *const Release) -> i64;
+    fn release_find_into_locked(id: *const c_char, output: *mut Release) -> *const Release;
     fn state_save_locked() -> c_int;
 }
 
@@ -109,13 +111,171 @@ fn account_matches(job: *const c_void, account: &[c_char]) -> bool {
     unsafe { CStr::from_ptr(orbit_debrid_job_account(job)) == text(account) }
 }
 
+/// Queue entry points that cannot wait for a TorBox lookup (bundles, a bare
+/// `job_create_locked`) use TorBox only when the catalogue already knows the
+/// file is cached. Uncached files go straight to the provider.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn debrid_default_locked(release: *const Release) -> bool {
     let account = orbit_debrid_account_locked();
+    let mut route = Release::empty();
     !release.is_null()
+        && account.has_key
         && !account.busy
         && account.fresh
-        && unsafe { remote_torbox_route_locked(release, &mut Release::empty()) }
+        && unsafe { remote_torbox_route_locked(release, &mut route) }
+        && known_cached(&route)
+}
+
+fn known_cached(route: &Release) -> bool {
+    debrid_link_covered_locked(route) && torbox_size(route).is_some_and(valid_size)
+}
+
+/// What an automatic download does, in TorBox-first order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AutoDelivery {
+    /// No TorBox key, or TorBox cannot fetch this file: use the provider.
+    Direct,
+    /// TorBox already holds the file: download through TorBox.
+    Cached,
+    /// TorBox can fetch the host but has no copy yet: ask it to cache the
+    /// file, then download from the provider without waiting.
+    CacheThenDirect,
+}
+
+/// `size` is the cached size when TorBox reported one. A cached file below
+/// TorBox's size floor cannot be delivered, so it is treated as unsupported.
+pub(super) fn choose_auto(key: bool, covered: bool, cached: Option<i64>) -> AutoDelivery {
+    match (key && covered, cached) {
+        (false, _) => AutoDelivery::Direct,
+        (true, Some(size)) if valid_size(size) => AutoDelivery::Cached,
+        (true, Some(_)) => AutoDelivery::Direct,
+        (true, None) => AutoDelivery::CacheThenDirect,
+    }
+}
+
+pub(super) struct AutoPlan {
+    pub(super) choice: AutoDelivery,
+    route: Option<Box<Release>>,
+}
+
+impl AutoPlan {
+    const DIRECT: Self = Self {
+        choice: AutoDelivery::Direct,
+        route: None,
+    };
+
+    /// The explicit delivery the queue receives for this plan.
+    pub(super) fn delivery(&self) -> &'static CStr {
+        match self.choice {
+            AutoDelivery::Cached => c"torbox",
+            AutoDelivery::Direct | AutoDelivery::CacheThenDirect => c"direct",
+        }
+    }
+
+    /// Ask TorBox to start caching in the background. The direct download
+    /// never waits for it; a later download can then use the cached copy.
+    pub(super) fn request_cache(self) {
+        if self.choice != AutoDelivery::CacheThenDirect {
+            return;
+        }
+        if let Some(route) = self.route {
+            let _ = std::thread::Builder::new()
+                .name("torbox-cache".into())
+                .spawn(move || request_cache(&route));
+        }
+    }
+}
+
+/// Decide how an automatic download starts. Must be called without the
+/// Orbit lock: the cache check talks to TorBox.
+pub(super) fn plan_auto(release_id: &CStr) -> AutoPlan {
+    let mut route = Box::new(Release::empty());
+    let (covered, known, revision) = {
+        let _lock = OrbitLock::acquire();
+        let account = orbit_debrid_account_locked();
+        if !account.has_key {
+            return AutoPlan::DIRECT;
+        }
+        let mut scratch = Release::empty();
+        let release = unsafe { release_find_into_locked(release_id.as_ptr(), &mut scratch) };
+        if release.is_null()
+            || account.busy
+            || !account.fresh
+            || !unsafe { remote_torbox_route_locked(release, &mut *route) }
+        {
+            return AutoPlan::DIRECT;
+        }
+        (
+            source_enabled(&route) && debrid_link_covered_locked(&*route),
+            torbox_size(&route),
+            debrid_cache_revision_locked(&*route),
+        )
+    };
+    let cached = if covered && known.is_none() && revision != 0 {
+        super::debrid_web::metadata(&route, revision, true).0
+    } else {
+        known
+    };
+    AutoPlan {
+        choice: choose_auto(true, covered, cached),
+        route: Some(route),
+    }
+}
+
+const CACHE_WAIT_LIMIT: time_t = 180;
+
+fn request_cache(route: &Release) {
+    let mut key = Secret::<KEY_CAP>::EMPTY;
+    let mut canonical = [0; 2048];
+    let (previous, url) = loop {
+        let wait = {
+            let _lock = OrbitLock::acquire();
+            if !debrid_link_covered_locked(route)
+                || !unsafe { orbit_debrid_copy_key_locked(key.0.as_mut_ptr().cast()) }
+            {
+                return;
+            }
+            let clock = unsafe { orbit_debrid_submission_clock_locked() };
+            let time = now();
+            if time >= clock.next {
+                unsafe {
+                    orbit_debrid_set_next_create_locked(time.saturating_add(CREATE_INTERVAL))
+                };
+                let url = unsafe { provider_torbox_url(route, canonical.as_mut_ptr()) };
+                break (clock.next, url);
+            }
+            clock.next - time
+        };
+        // Share TorBox's create pacing with queued TorBox jobs. A request
+        // that would wait too long is dropped; the direct download continues.
+        if wait > CACHE_WAIT_LIMIT || halted(ptr::null_mut()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(wait.max(1) as u64));
+    };
+    // The canonical URL lives in `canonical` or in `route`, both still borrowed.
+    let url = unsafe { CStr::from_ptr(url) };
+    if url.is_empty() {
+        return;
+    }
+    let Some(curl) = Easy::unconfigured() else {
+        return;
+    };
+    let mut retry = 0;
+    let mut error = [0; 256];
+    let _ = Query {
+        curl: curl.ptr(),
+        key: key.text(),
+        job: ptr::null_mut(),
+        retry: &mut retry,
+        error: error.as_mut_ptr(),
+        cap: error.len(),
+    }
+    .call(c"/webdl/createwebdownload", Some(url));
+    if retry != 0 {
+        let _lock = OrbitLock::acquire();
+        unsafe { orbit_debrid_set_next_create_locked(previous.max(retry)) };
+    }
 }
 
 fn size_allowed(release: &Release) -> bool {
@@ -761,4 +921,52 @@ unsafe extern "C" fn debrid_resolve(
         *retry = (*retry).max(now().saturating_add(POLL_INTERVAL));
     }
     outcome as c_int
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LARGE: i64 = 40_000_000_000;
+
+    fn delivery(choice: AutoDelivery) -> &'static CStr {
+        AutoPlan {
+            choice,
+            route: None,
+        }
+        .delivery()
+    }
+
+    #[test]
+    fn auto_delivery_without_a_key_skips_torbox() {
+        assert_eq!(choose_auto(false, true, Some(LARGE)), AutoDelivery::Direct);
+        assert_eq!(choose_auto(false, true, None), AutoDelivery::Direct);
+        assert_eq!(choose_auto(false, false, None), AutoDelivery::Direct);
+    }
+
+    #[test]
+    fn auto_delivery_uses_the_torbox_cache_first() {
+        assert_eq!(choose_auto(true, true, Some(LARGE)), AutoDelivery::Cached);
+        // Unknown cached size is still a usable cached copy.
+        assert_eq!(choose_auto(true, true, Some(0)), AutoDelivery::Cached);
+        assert_eq!(delivery(AutoDelivery::Cached), c"torbox");
+    }
+
+    #[test]
+    fn auto_delivery_caches_supported_hosts_then_downloads_directly() {
+        assert_eq!(choose_auto(true, true, None), AutoDelivery::CacheThenDirect);
+        assert_eq!(delivery(AutoDelivery::CacheThenDirect), c"direct");
+    }
+
+    #[test]
+    fn auto_delivery_goes_direct_when_torbox_cannot_handle_the_file() {
+        assert_eq!(choose_auto(true, false, None), AutoDelivery::Direct);
+        assert_eq!(choose_auto(true, false, Some(LARGE)), AutoDelivery::Direct);
+        // TorBox refuses cached files under its size floor.
+        assert_eq!(
+            choose_auto(true, true, Some(1_000_000)),
+            AutoDelivery::Direct
+        );
+        assert_eq!(delivery(AutoDelivery::Direct), c"direct");
+    }
 }

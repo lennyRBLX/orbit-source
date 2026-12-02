@@ -105,11 +105,6 @@ impl Settings {
                 c"concurrentDownloads".as_ptr(),
                 self.concurrent.into(),
             );
-            json::cJSON_AddNumberToObject(
-                body,
-                c"downloadConnections".as_ptr(),
-                self.connections.into(),
-            );
             download_policy_json(body, &self.policy);
         }
     }
@@ -142,9 +137,6 @@ impl Settings {
             Section::Downloads => {
                 let concurrent = count(request.field(c"concurrentDownloads"), self.concurrent_max)
                     .map_err(|()| c"Choose a whole number from 1 to 8.")?;
-                let connections =
-                    count(request.field(c"downloadConnections"), self.connections_max)
-                        .map_err(|()| c"Choose 1 to 64 connections per download.")?;
                 if unsafe { json::cJSON_IsObject(request.0) } == 0
                     || unsafe { request.0.as_ref() }.is_none_or(|object| object.child.is_null())
                     || !unsafe { patch(request.0, &mut self.policy) }
@@ -152,7 +144,6 @@ impl Settings {
                     return Err(c"Use retries 0–10, delay 1–300 seconds, timeout 15–600 seconds and minimum speed 1–1024 KiB/s.");
                 }
                 self.concurrent = concurrent.unwrap_or(self.concurrent);
-                self.connections = connections.unwrap_or(self.connections);
             }
             Section::Notifications => {
                 let mut console = request.field(c"console");

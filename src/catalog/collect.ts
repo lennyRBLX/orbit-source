@@ -146,6 +146,8 @@ export async function fetchTitleDetails(id: string, scope: string) {
 
 export function useTitleDetails(
   gameId: string | null, game: Game | undefined, system: System | null, available: boolean,
+  /** Changes when PSPKG discovery lists new provider sources for the game. */
+  sourceRevision = "",
 ) {
   const anchorKey = useMemo(() => {
     if (!game || !system?.paired) return "";
@@ -217,7 +219,7 @@ export function useTitleDetails(
     }
     void load(1000);
     return () => { live = false; clearTimeout(timer); };
-  }, [anchorKey, available, gameId, key, publication, scope, session]);
+  }, [anchorKey, available, gameId, key, publication, scope, session, sourceRevision]);
   const sameGame = !!key && snapshot?.gameId === gameId && snapshot.session === session;
   const current = sameGame && snapshot.key === key;
   return {

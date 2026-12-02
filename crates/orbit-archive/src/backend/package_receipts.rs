@@ -32,7 +32,7 @@ mod tree;
 mod worker;
 
 #[path = "package_installation.rs"]
-mod installation;
+pub(super) mod installation;
 
 const DATABASE: &CStr = c"installations.json";
 const TEMPORARY: &CStr = c"installations.tmp";

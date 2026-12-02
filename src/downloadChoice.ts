@@ -1,4 +1,4 @@
-import { formatLabel, formatVersion, releaseVersion, torboxSizeAllowed, type Game, type PspkgChoice, type PspkgContentKind, type Release } from "./types";
+import { formatLabel, formatVersion, releaseProvider, releaseVersion, torboxSizeAllowed, type Game, type PspkgChoice, type PspkgContentKind, type Release } from "./types";
 import { filtersOptions, releaseFormat, releaseHasTorboxHost, releaseMatches, type BrowseFilters } from "./catalog/qualify";
 import { gamePlatform, type PlayStationPlatform } from "./platform";
 
@@ -79,7 +79,9 @@ export function downloadFormatLabel(link: Pick<Release, "filename" | "format" | 
 export function pspkgDownloadOptions(game: Game, listingId: string, links: readonly PspkgChoice[],
   platform: PlayStationPlatform = gamePlatform(game), gameId = game.id): Release[] {
   return links.flatMap((link) => {
-    if (!link.optionId || (link.reason && link.reason !== "verify-required")) return [];
+    if (!link.optionId || link.mirrorOf || (link.reason && link.reason !== "verify-required")) return [];
+    // A resolved provider URL is listed with the game's other sources instead.
+    if (link.releaseId) return [];
     if (link.externalUrl && !/^https:\/\//i.test(link.externalUrl)) return [];
     const extension = filenameExtension(link.filename);
     const compression = archiveCompression(extension) ?? archiveCompression("." + link.compression.toLowerCase());
@@ -123,9 +125,12 @@ function formatRank(format: string) {
   }
 }
 
+// torboxConfigured: with a TorBox key, sources group as TorBox cached ->
+// available -> unavailable first; the usual ranking applies inside each group.
 export function sortDownloadLinks<T extends Release | PspkgChoice>(
   links: readonly T[],
   torboxAvailable: (link: T) => boolean | undefined,
+  torboxConfigured = false,
 ): T[] {
   return links.map((link) => {
     const catalogue = "sourceId" in link;
@@ -138,8 +143,59 @@ export function sortDownloadLinks<T extends Release | PspkgChoice>(
       torbox: torboxRank(torboxAvailable(link), link.torboxCached),
       format: formatRank(format),
     };
-  }).sort((a, b) => Number(!a.link.titleId?.trim()) - Number(!b.link.titleId?.trim()) ||
+  }).sort((a, b) => (torboxConfigured ? a.torbox - b.torbox : 0) ||
+    Number(!a.link.titleId?.trim()) - Number(!b.link.titleId?.trim()) ||
     Number(!a.version) - Number(!b.version) ||
     versionOrder.compare(b.version, a.version) ||
     a.torbox - b.torbox || a.format - b.format).map(({ link }) => link);
+}
+
+const PROVIDER_NAMES: Record<string, string> = {
+  "vikingfile.com": "VikingFile", "vik1ngfile.site": "VikingFile", "vik1ngf1le.online": "VikingFile",
+  "akirabox.com": "AkiraBox", "akirabox.to": "AkiraBox", "datanodes.to": "DataNodes", "datanodes.co": "DataNodes",
+  "1fichier.com": "1fichier", "filekeeper.net": "FileKeeper", "datavaults.co": "DataVaults", "rootz.so": "Rootz",
+  "buzzheavier.com": "BuzzHeavier", "gofile.io": "Gofile", "sharer.sh": "sharer.sh", "ffdl.cybar.to": "ffdl",
+};
+export const providerName = (host: string) => PROVIDER_NAMES[host.toLowerCase()] ?? host;
+
+// The hosts a merged source falls back through, or the single provider.
+export function sourceProviders(release: Release) {
+  const names = [...new Set((release.providers ?? []).map(providerName))];
+  return names.length > 1 ? names.join(", ") : names[0] ?? releaseProvider(release);
+}
+
+// Version, edition words, DLC, backport and firmware ranges, as the backend
+// lists them for merged PSPKG sources. Other sources derive them from their
+// file name and edition.
+export function sourceKeywords(release: Pick<Release, "keywords" | "filename" | "filenameHint" | "edition">): string[] {
+  if (release.keywords) return release.keywords;
+  return extractKeywords([release.filename, release.filenameHint, release.edition ?? undefined]);
+}
+
+export function extractKeywords(texts: readonly (string | undefined)[]): string[] {
+  const parts = texts.filter((text): text is string => !!text);
+  const found: string[] = [];
+  const add = (value: string) => {
+    if (!found.some((known) => known.toLowerCase() === value.toLowerCase())) found.push(value);
+  };
+  for (const text of parts) {
+    for (const match of text.matchAll(/(?<![A-Za-z0-9.])[vV]?(\d{1,2}(?:\.\d{2,3})+)(?![A-Za-z0-9]|\.\d)/g)) add("v" + match[1]);
+  }
+  const words = new Set(parts.flatMap((text) => text.toLowerCase().split(/[^a-z0-9]+/)));
+  for (const [names, label] of [[["ultimate"], "Ultimate"], [["deluxe"], "Deluxe"], [["special"], "Special"],
+    [["edition"], "Edition"], [["dlc", "dlcs"], "DLC"], [["backport", "backported"], "Backport"]] as const) {
+    if (names.some((name) => words.has(name))) add(label);
+  }
+  const ranges: string[] = [];
+  for (const text of parts) {
+    for (const match of text.matchAll(/(?<!\d)(\d{1,2})\.xx(?:\s*(?:-|~|to\s)\s*(\d{1,2})\.xx|(\+))?/gi)) {
+      const range = match[2] ? `${match[1]}.xx-${match[2]}.xx` : `${match[1]}.xx${match[3] ?? ""}`;
+      if (!ranges.includes(range)) ranges.push(range);
+    }
+  }
+  for (const range of ranges) {
+    if (!/[-+]/.test(range) && ranges.some((other) => other !== range && other.startsWith(range))) continue;
+    add(range);
+  }
+  return found;
 }

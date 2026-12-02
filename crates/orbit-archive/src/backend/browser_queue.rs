@@ -207,14 +207,14 @@ pub(super) fn finish_locked(
         };
         set_status(job, status, Some(message));
         state(c"failed", message);
-        if unsafe { super::super::super::queue::drop_unstarted_no_space_locked(job) } {
-            // The row was removed and saved; only wake the queue.
-            unsafe { orbit_state_wake_workers_locked() };
-            return;
-        }
     } else {
         set_status(job, status, None);
         state(c"cancelled", /* i18n */ c"Verification cancelled");
+    }
+    if unsafe { super::super::super::queue::drop_unstarted_locked(job) } {
+        // The row was removed and saved; only wake the queue.
+        unsafe { orbit_state_wake_workers_locked() };
+        return;
     }
     save_and_wake();
 }

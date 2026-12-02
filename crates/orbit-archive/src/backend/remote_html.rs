@@ -890,6 +890,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn named_datavaults_and_sharer_pages_give_their_file_name() {
+        let page = c"<html><head><title>Download PPSA03190 exfat</title></head><body><form><input type=\"hidden\" name=\"id\" value=\"031dx2d6gmvo\"><input type=\"hidden\" name=\"fname\" value=\"PPSA03190.exfat\"></form></body></html>";
+        let url = c"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat";
+        let mut file = Release::empty();
+        file.remote_page = true;
+        let datavaults = browser_provider(url.to_bytes()) == c"datavaults";
+        assert!(datavaults);
+        let (name, _) = filename(&Html(page), &file, datavaults).unwrap();
+        assert_eq!(name.as_c_str(), c"PPSA03190.exfat");
+        let sharer = c"<html><head><title>13_DLCs_Scene[PSPKG.com].zip</title></head><body><dl><dt>File size</dt><dd><span>5.3 MB</span></dd></dl></body></html>";
+        let (name, _) = filename(&Html(sharer), &file, false).unwrap();
+        assert_eq!(name.as_c_str(), c"13_DLCs_Scene[PSPKG.com].zip");
+    }
+
+    #[test]
     fn structured_sizes_are_exact_and_text_units_are_estimates() {
         assert!(size_value(b"43123456789", true).unwrap().exact);
         let size = size_value(b"42.25 GiB", false).unwrap();

@@ -52,6 +52,10 @@ export interface Release extends AddonIdentity, ReleaseDay, RegionMetadata {
   torboxSizeBytes?: number;
   torboxPending?: boolean;
   mirrorCount?: number;
+  /** Provider hosts of one merged source, in the order Download tries them. */
+  providers?: string[];
+  /** Short labels for the file: version, edition, DLC, backport, firmware. */
+  keywords?: string[];
   providerMetadata?: boolean;
   providerMissing?: boolean;
   catalogueOnly?: boolean;
@@ -241,6 +245,8 @@ export interface Job extends AddonIdentity {
   keepPacked?: boolean;
   // Get everything: installs by itself, after installAfter's job when set.
   autoInstall?: boolean;
+  // Installs on the PS5 straight from its link; no file is saved.
+  streamInstall?: boolean;
   installAfter?: string;
 }
 export interface LibraryBuild {
@@ -414,7 +420,6 @@ export interface System {
   power?: { available: boolean; enabled: boolean; armed: boolean; jobId: string; error: string; seconds: number; state: "off" | "waiting" | "countdown" | "stopping" };
   ntfyEnabled?: boolean;
   concurrentDownloads?: number;
-  downloadConnections?: number;
   downloadRetries?: number;
   downloadRetryDelay?: number;
   downloadStallTimeout?: number;
@@ -479,6 +484,10 @@ export type PspkgContentKind = "game" | "addon" | "unknown";
 export interface PspkgChoice {
   id: string;
   optionId?: string;
+  /** The catalogue source Orbit listed for this choice's resolved provider URL. */
+  releaseId?: string;
+  /** Set when this choice is a mirror of the numbered choice; it is offered through that one. */
+  mirrorOf?: number;
   contentKind?: PspkgContentKind;
   externalUrl?: string;
   gameName?: string;

@@ -91,6 +91,26 @@ fn form_fields_and_wait_limits() {
 }
 
 #[test]
+fn download_php_resolve_form_matches_the_live_page() {
+    // download.php as served on 2026-12-01: the token at the top of the
+    // script, the countdown declared inside the Continue button handler.
+    let page = r#"<script>
+  (function() {
+    var CSRF_TOKEN   = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    var LINK_ID      = 86980;
+    btnContinue.addEventListener('click', function() {
+      var TOTAL = 5;
+      var sec = TOTAL;
+    });
+  })();
+</script>"#;
+    let (form, wait) = resolve_form(page.as_bytes()).expect("resolve form");
+    assert_eq!(form, "csrf=0f1e2d3c4b5a69788796a5b4c3d2e1f0&dl_action=resolve");
+    assert_eq!(wait, 6500);
+    assert!(resolve_form(b"<html><title>Download - Game</title></html>").is_none());
+}
+
+#[test]
 fn versions_and_patches() {
     for (edition, file, normalized, display) in [
         ("", "Cyberpunk 2077 02.120 PPSA04029.rar", "2.12", "02.120"),

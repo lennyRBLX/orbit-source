@@ -48,18 +48,39 @@ pub(super) fn browser_agent() -> Option<CString> {
     AGENT.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// The User-Agent for a request to `url`: the browser's for PSPKG pages,
-/// whose challenge clearance belongs to it, otherwise Orbit's own.
+/// Whether `url` is on PSPKG's own origin: listing pages and download.php.
+pub(super) fn pspkg_origin(url: &[u8]) -> bool {
+    url.strip_prefix(b"https://")
+        .and_then(|rest| rest.split(|&byte| matches!(byte, b'/' | b'?' | b'#')).next())
+        .is_some_and(|host| host.eq_ignore_ascii_case(b"pspkg.com") || host.eq_ignore_ascii_case(b"www.pspkg.com"))
+}
+
+/// The User-Agent for a request to `url`: the browser's for anything on
+/// PSPKG's origin (listing pages and download.php alike), whose Cloudflare
+/// clearance belongs to it, otherwise Orbit's own.
 pub(super) fn agent_for<'a>(url: &CStr, browser: &'a Option<CString>, orbit: &'a CStr) -> &'a CStr {
+    let pspkg = pspkg_origin(url.to_bytes())
+        || super::remote_url::browser_provider(url.to_bytes()) == c"pspkg";
     match browser {
-        Some(agent) if super::remote_url::browser_provider(url.to_bytes()) == c"pspkg" => agent,
+        Some(agent) if pspkg => agent,
         _ => orbit,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::console_browser;
+    use super::{console_browser, pspkg_origin};
+
+    #[test]
+    fn download_php_is_on_pspkg_origin() {
+        assert!(pspkg_origin(
+            b"https://pspkg.com/ps5/download.php?game_id=14552&edition_id=29465&link_id=86980&browser_type=other"
+        ));
+        assert!(pspkg_origin(b"https://pspkg.com/ps5/download-grand-theft-auto-vi-14552.html"));
+        assert!(!pspkg_origin(b"https://pspkg.com.example.net/ps5/download.php"));
+        assert!(!pspkg_origin(b"https://vikingfile.com/f/gLNced2xaa"));
+        assert!(!pspkg_origin(b"http://pspkg.com/ps5/download.php"));
+    }
 
     #[test]
     fn accepts_only_printable_console_browser_agents() {

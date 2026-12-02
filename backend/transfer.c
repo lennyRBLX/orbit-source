@@ -314,8 +314,27 @@ void orbit_transfer_reset_debrid_watch_locked(Job *j, bool reset) {
 
 void orbit_transfer_complete_locked(Job *j) {
     power_download_completed();
+    /* A link installation leaves no file behind to record or install. */
+    if (j->stream_install) return;
     packages_completed(j, j->id, j->output[0] ? j->output : j->filename, true);
 }
+
+bool orbit_transfer_stream_install_locked(const Job *j) { return j->stream_install; }
+
+/* The installer is fed from the link; install_after still orders a chain. */
+void orbit_job_set_stream_install_locked(Job *j) {
+    j->stream_install = true;
+    j->auto_install = false;
+    state_save_locked();
+}
+
+/* Keep a package file instead: the job becomes a normal download. */
+void orbit_job_clear_stream_install_locked(Job *j) {
+    j->stream_install = false;
+    state_save_locked();
+}
+
+const char *orbit_transfer_install_after_locked(const Job *j) { return j->install_after; }
 
 void orbit_transfer_finish_notice_locked(Job *j, bool done, char *notice, size_t cap) {
     if (notify_wanted_locked(done ? NOTIFY_DOWNLOAD_FINISHED : NOTIFY_DOWNLOAD_FAILED))

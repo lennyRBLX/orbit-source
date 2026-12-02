@@ -145,7 +145,7 @@ export function Updates({ onStopped }: { onStopped: () => void }) {
               <div>
                 <dt>{t("Latest release")}</dt>
                 <dd>
-                  <a href="https://github.com/saawant12/orbit-store-ps5/releases/latest" target="_blank" rel="noreferrer">
+                  <a href="https://github.com/lennyRBLX/orbit-store-ps5/releases/latest" target="_blank" rel="noreferrer">
                     {status.latestVersion} · GitHub
                   </a>
                 </dd>

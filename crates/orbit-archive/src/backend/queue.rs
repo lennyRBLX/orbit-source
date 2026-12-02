@@ -371,33 +371,40 @@ unsafe extern "C" {
     fn orbit_queue_failure(job: *const c_void) -> Failure;
 }
 
-/// Messages for a file that cannot fit on its drive before any byte is written.
-fn no_space_error(message: &[u8]) -> bool {
-    const NEEDLES: [&[u8]; 3] = [
-        b"Not enough free space to finish this download",
-        b"Not enough space after unfinished downloads",
-        b"Not enough free space after queued downloads",
-    ];
-    NEEDLES
-        .iter()
-        .any(|needle| message.windows(needle.len()).any(|window| window == *needle))
-}
-
-/// Removes a failed download that never wrote data because its drive is full.
-/// Nothing is lost: there is no partial file, and keeping the row would only
-/// block its filename. The caller holds orbit.mutex.
-pub(super) unsafe fn drop_unstarted_no_space_locked(job: *mut c_void) -> bool {
-    if job.is_null() {
+/// Removes a download that failed or was cancelled before it wrote anything:
+/// no bytes received and no partial file on its drive. Nothing is lost, and
+/// keeping the row would only block its filename, reserve space and clutter
+/// Downloads and the history of its source. The caller holds orbit.mutex.
+pub(super) unsafe fn drop_unstarted_locked(job: *mut c_void) -> bool {
+    if job.is_null() || unsafe { orbit_queue_stopping() } {
         return false;
     }
     let failure = unsafe { orbit_queue_failure(job) };
     let status = unsafe { CStr::from_ptr(failure.status) }.to_bytes();
-    let error = unsafe { CStr::from_ptr(failure.error) }.to_bytes();
-    status == b"error"
+    let view = unsafe { orbit_queue_action_job(job) };
+    matches!(status, b"error" | b"cancelled")
         && failure.received <= 0
-        && no_space_error(error)
+        && !view.replacement
+        && !view.awaiting_replacement
+        && !view.history_removing
+        && !view.retry_worker
+        && !view.browser_pending
         && unsafe { job_unstarted_locked(job) }
         && unsafe { forget_job(job) }
+}
+
+/// Clears every failed or cancelled download that never received a byte.
+pub(super) unsafe fn prune_unstarted_locked() {
+    let mut index = 0;
+    while index < unsafe { orbit_queue_action_count() } {
+        let mut order = 0;
+        let present = !unsafe { orbit_state_job_row(index, &mut order) }.is_null();
+        // A forgotten slot is emptied in place, so the index stays valid.
+        if present {
+            unsafe { drop_unstarted_locked(orbit_queue_action_at(index)) };
+        }
+        index += 1;
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -552,6 +559,11 @@ pub(super) unsafe extern "C" fn job_action_locked(
                 }
                 orbit_queue_write_cancel(job, true, remove_files);
             }
+            // Cancelled before any byte arrived: nothing to keep.
+            if !active && unsafe { drop_unstarted_locked(job) } {
+                unsafe { orbit_state_wake_workers_locked() };
+                return 200;
+            }
         }
         _ => return reply.fail(404, c"Unknown queue action."),
     }
@@ -625,6 +637,7 @@ unsafe extern "C" {
 /// Orbit's mutex pins each slot while its public fields are serialized.
 #[unsafe(no_mangle)]
 extern "C" fn jobs_json_locked() -> *mut Json {
+    unsafe { prune_unstarted_locked() };
     let mut ordered = Vec::new();
     for index in 0..unsafe { orbit_queue_action_count() } {
         let mut order = 0;

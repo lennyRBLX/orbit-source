@@ -37,7 +37,6 @@ export const settingsGroups: { label: string; sections: { id: SettingsSection; l
     { id: "downloads", label: /* i18n */ "Downloads", glyph: "down" },
     { id: "storage", label: /* i18n */ "Storage & cleanup", glyph: "drive" },
     { id: "accounts", label: /* i18n */ "Accounts", glyph: "cloud" },
-    { id: "pair", label: /* i18n */ "Devices", glyph: "link" },
     { id: "appearance", label: /* i18n */ "Appearance", glyph: "palette" },
     { id: "notifications", label: /* i18n */ "Notifications", glyph: "bell" },
     { id: "catalogue", label: /* i18n */ "Game catalogue", glyph: "refresh" },

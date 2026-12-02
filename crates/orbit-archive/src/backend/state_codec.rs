@@ -226,6 +226,7 @@ impl StateJob {
             });
         }
         out.bools(&[(c"autoInstall", self.auto_install)]);
+        out.when_true(&[(c"streamInstall", self.stream_install)]);
         out.texts(&[
             (c"installAfter", text(&self.install_after)),
             (c"titleId", text(&release.title_id)),

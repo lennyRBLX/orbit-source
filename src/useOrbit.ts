@@ -237,7 +237,10 @@ export function useOrbit(quietView: boolean) {
   const download = async (
     releaseId: string,
     storageId: string,
-    delivery?: "direct" | "torbox",
+    // "auto" (or no value) lets Orbit choose: TorBox when it already has the
+    // file cached, otherwise the provider directly (asking TorBox to cache
+    // the file in the background when it can). "direct"/"torbox" force one.
+    delivery: "auto" | "direct" | "torbox" = "auto",
   ) => {
     await api("/downloads", { releaseId, storageId, delivery });
     await polling.current;
