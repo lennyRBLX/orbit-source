@@ -304,6 +304,11 @@ TransferFinishState orbit_transfer_finish_state_locked(Job *j) {
 
 void orbit_transfer_set_received_locked(Job *j, int64_t bytes) { j->received = bytes; }
 
+int64_t orbit_transfer_received_locked(const Job *j) { return j->received; }
+
+/* The next retry starts the count again. */
+void orbit_transfer_reset_attempts_locked(Job *j) { j->attempts = 0; }
+
 void orbit_transfer_reset_debrid_watch_locked(Job *j, bool reset) {
     j->speed = 0;
     if (reset) {

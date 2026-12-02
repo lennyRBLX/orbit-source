@@ -50,12 +50,48 @@ bool orbit_power_test_mode(void) {
 #ifndef ORBIT_DESKTOP
 static pthread_once_t platform_once = PTHREAD_ONCE_INIT;
 static int (*request_shutdown)(int);
+static int (*power_tick_native)(void);
+static int (*reset_power_down)(void);
+static int (*enter_power_lock)(void);
+static int (*leave_power_lock)(void);
 
 static void load_platform(void) {
     void *module = dlopen("libSceSystemService.sprx", RTLD_NOW | RTLD_LOCAL);
-    if (module) request_shutdown = (int (*)(int))dlsym(module, "sceShellCoreUtilRequestShutdown");
+    if (!module) return;
+    request_shutdown = (int (*)(int))dlsym(module, "sceShellCoreUtilRequestShutdown");
+    power_tick_native = (int (*)(void))dlsym(module, "sceSystemServicePowerTick");
+    reset_power_down = (int (*)(void))dlsym(module, "sceShellCoreUtilResetAutoPowerDownTimer");
+    enter_power_lock = (int (*)(void))dlsym(module, "sceShellCoreUtilEnterPowerLockSection");
+    leave_power_lock = (int (*)(void))dlsym(module, "sceShellCoreUtilLeavePowerLockSection");
 }
+
+static bool power_locked;
 #endif
+
+/* While a download or installation runs, keep the PS5 out of sleep and rest
+   mode: the system's idle and auto power-down timers are reset, and a power
+   lock section is held, as the system's own downloader does. Rest mode
+   suspends Orbit and makes ShadowMountPlus abandon the installation. Called
+   once a second from the service loop. */
+void orbit_power_keep_awake(bool busy) {
+#ifdef ORBIT_DESKTOP
+    (void)busy;
+#else
+    static unsigned ticks;
+    pthread_once(&platform_once, load_platform);
+    if (busy) {
+        if (ticks++ % 10 == 0) {
+            if (power_tick_native) power_tick_native();
+            if (reset_power_down) reset_power_down();
+        }
+        if (!power_locked && enter_power_lock && enter_power_lock() >= 0) power_locked = true;
+    } else {
+        ticks = 0;
+        if (power_locked && leave_power_lock) leave_power_lock();
+        power_locked = false;
+    }
+#endif
+}
 
 bool orbit_power_platform_available(void) {
 #ifdef ORBIT_DESKTOP

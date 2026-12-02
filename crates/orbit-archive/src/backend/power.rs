@@ -41,6 +41,8 @@ struct NativeJob {
 }
 
 unsafe extern "C" {
+    fn orbit_power_keep_awake(busy: bool);
+    fn job_active(job: *const c_void) -> bool;
     fn orbit_power_read_locked() -> NativeSettings;
     fn orbit_power_job_locked(job: *const c_void) -> NativeJob;
     fn orbit_power_set_preference_locked(enabled: bool, selected: *const c_char);
@@ -535,9 +537,22 @@ fn tick_locked(orbit: &OrbitLock, schedule: &mut Schedule, before: u64, busy: bo
     schedule.countdown(ready, monotonic_seconds(), grace)
 }
 
+/// A download, link installation or package installation is running.
+fn transfers_active() -> bool {
+    if super::package_stream::streaming()
+        || super::package_receipts::installation::packages_installing()
+    {
+        return true;
+    }
+    let _orbit = OrbitLock::acquire();
+    super::queue_storage::jobs().any(|job| unsafe { job_active(job) })
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn power_tick() {
-    if !power_available() || unsafe { orbit_is_stopping() } {
+    let stopping = unsafe { orbit_is_stopping() };
+    unsafe { orbit_power_keep_awake(!stopping && transfers_active()) };
+    if !power_available() || stopping {
         return;
     }
     let before = schedule().request_epoch;

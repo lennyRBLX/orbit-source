@@ -10,5 +10,6 @@ void power_installation_failed(void);
 bool power_request_begin(void);
 void power_request_end(void);
 void power_tick(void);
+void orbit_power_keep_awake(bool busy);
 void power_finish(void);
 #endif

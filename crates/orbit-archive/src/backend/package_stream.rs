@@ -42,6 +42,9 @@ const POLL_EVERY: Duration = Duration::from_secs(1);
 /// ShadowMountPlus fails a job after 15 minutes without progress; give up a
 /// little later so its own reason is the one reported.
 const SILENCE: Duration = Duration::from_secs(16 * 60);
+/// Unanswered status polls in a row, one a second, before a finishing
+/// installation is given up (ShadowMountPlus allows 30 seconds of the same).
+const FINISH_UNANSWERED: u32 = 45;
 /// Failed fetches of one block, once down to a single connection, before the
 /// installation stops. Each waits longer (`backoff`), about two minutes in all.
 const FETCH_ATTEMPTS: u32 = 8;
@@ -1374,16 +1377,32 @@ fn settle(id: i64, name: &CStr, progress: &mut Progress, ended: bool) -> Option<
         Verdict::Installed => Some(Outcome::Installed),
         Verdict::Failed => Some(installer_failed(progress)),
         Verdict::Running if ended => {
-            // Completion can trail the last chunk; give the installer time to finish.
-            for _ in 0..150 {
-                std::thread::sleep(Duration::from_millis(200));
+            // The installer keeps writing and finalizing after the last chunk,
+            // which takes minutes for a large package. The job completes (and
+            // a shutdown after it may begin) only once ShadowMountPlus reports
+            // the installation complete. Give up only when it stops making
+            // progress or stops answering.
+            let mut last = (progress.received, Instant::now());
+            let mut unanswered = 0;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
                 if unsafe { package_platform_poll(id, true, name.as_ptr(), progress) } != 0 {
-                    break;
+                    unanswered += 1;
+                    if unanswered >= FINISH_UNANSWERED {
+                        break;
+                    }
+                    continue;
                 }
+                unanswered = 0;
                 match verdict(text(&progress.state)) {
                     Verdict::Installed => return Some(Outcome::Installed),
                     Verdict::Failed => return Some(installer_failed(progress)),
                     Verdict::Running => {}
+                }
+                if progress.received != last.0 {
+                    last = (progress.received, Instant::now());
+                } else if last.1.elapsed() >= SILENCE {
+                    break;
                 }
             }
             Some(Outcome::Failed(ENDED.to_bytes().to_vec()))

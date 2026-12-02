@@ -29,6 +29,10 @@ type Transfer = c_void;
 const WRITE_ERROR: c_uint = 23;
 const PARALLEL_MIN: i64 = 32 * 1024 * 1024;
 const MAX_SIZE: i64 = 9_007_199_254_740_991;
+/// Bytes an interrupted link installation must have reached for its retry
+/// not to count against the retry limit. Large enough that a provider which
+/// always cuts downloads at the same small size still runs out of retries.
+const RESTART_PROGRESS: i64 = 4 * 1024 * 1024 * 1024;
 
 #[repr(C)]
 pub(super) struct Frame {
@@ -124,6 +128,8 @@ unsafe extern "C" {
     fn package_platform_available(stream: bool) -> bool;
     fn orbit_transfer_reset_partial_locked(job: *mut Job) -> c_int;
     fn orbit_transfer_set_received_locked(job: *mut Job, bytes: i64);
+    fn orbit_transfer_received_locked(job: *const Job) -> i64;
+    fn orbit_transfer_reset_attempts_locked(job: *mut Job);
     fn provider_browser_source(source: *const c_char) -> bool;
     fn curl_slist_append(list: *mut c_void, header: *const c_char) -> *mut c_void;
     fn curl_easy_strerror(result: c_uint) -> *const c_char;
@@ -744,9 +750,15 @@ impl Attempt {
             }
             Outcome::Interrupted(message) => {
                 // Nothing was saved, so the retry starts from the first byte
-                // on the same link, like a stalled download.
+                // on the same link, like a stalled download. A run that got
+                // somewhere was not a failing link: its retry does not count
+                // against the retry limit, so a long installation interrupted
+                // several times over many hours keeps retrying.
                 {
                     let _lock = OrbitLock::acquire();
+                    if unsafe { orbit_transfer_received_locked(self.job) } >= RESTART_PROGRESS {
+                        unsafe { orbit_transfer_reset_attempts_locked(self.job) };
+                    }
                     unsafe { orbit_transfer_set_received_locked(self.job, 0) };
                 }
                 unsafe { self.frame.stalled.write(true) };
