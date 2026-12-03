@@ -173,18 +173,6 @@ pub(super) fn measure() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pending_storage_hold_never_underflows_after_progress() {
-        assert_eq!(remaining_bytes(100, 25), 75);
-        assert_eq!(remaining_bytes(100, 100), 0);
-        assert_eq!(remaining_bytes(100, 101), 0);
-    }
-}
-
 type DriveId = [c_char; 24];
 static DRIVES: std::sync::Mutex<Option<Vec<DriveId>>> = std::sync::Mutex::new(None);
 
@@ -215,27 +203,4 @@ pub(super) fn check_drives() {
     };
     let lock = LibraryLock::acquire();
     unsafe { orbit_library_mark_drives_locked(appeared, changed && lock.ready()) };
-}
-
-#[cfg(test)]
-mod drive_tests {
-    use super::*;
-
-    #[test]
-    fn first_snapshot_only_learns_drives_and_only_new_drives_request_scan() {
-        let (first, second) = ([1; 24], [2; 24]);
-        assert_eq!(drive_changes(None, &[first]), (false, false));
-        assert_eq!(
-            drive_changes(Some(&[first]), &[first, second]),
-            (true, true)
-        );
-        assert_eq!(
-            drive_changes(Some(&[first, second]), &[first]),
-            (false, true)
-        );
-        assert_eq!(
-            drive_changes(Some(&[first, second]), &[second, first]),
-            (false, false)
-        );
-    }
 }

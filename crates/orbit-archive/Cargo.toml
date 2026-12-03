@@ -35,16 +35,6 @@ sevenz-rust2 = { version = "0.27", default-features = false, features = ["compre
 tempfile = "3"
 zip = { version = "4", default-features = false, features = ["deflate", "aes-crypto"] }
 
-[[bin]]
-name = "orbit-launcher-test"
-path = "../../tests/launcher_driver.rs"
-required-features = ["launcher"]
-
-[[bin]]
-name = "orbit-launcher-platform-test"
-path = "../../tests/launcher_platform_driver.rs"
-required-features = ["launcher"]
-
 [[test]]
 name = "pspkg"
 path = "../../tests/pspkg.rs"

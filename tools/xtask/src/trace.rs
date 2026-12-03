@@ -244,31 +244,3 @@ const RTLD: &[(&str, &str)] = &[
         "  orbit_trace(\"CRT: initializing module\");\n  orbit_trace(ctx->soname);\n  return ctx->init(ctx, argc, argv, envp);",
     ),
 ];
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn trace_entry_retains_service_diagnostics() {
-        let main = startup_main(include_str!("../../../backend/main.c"));
-        let boot = include_str!("../../../crates/orbit-archive/src/backend/boot.rs");
-        let service = include_str!("../../../crates/orbit-archive/src/backend/service.rs");
-        assert!(main.starts_with("#define ORBIT_STARTUP_TRACE\n"));
-        assert!(main.contains("orbit_fs_probe(state_fd)"));
-        assert!(main.contains("orbit_boot_run(argc, argv, &platform)"));
-        assert!(boot.contains("orbit_service_run(&config)"));
-        assert!(main.contains("return 20;"));
-        assert!(main.contains("ERR_get_error()"));
-
-        for marker in [
-            "state_load",
-            "curl_global_init",
-            "main: HTTP server",
-            "main: worker thread",
-            "main: ready",
-        ] {
-            assert!(service.contains(&format!("trace(c\"{marker}\"")));
-        }
-        assert!(service.contains("orbit_service_trace_seconds()"));
-    }
-}

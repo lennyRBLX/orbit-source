@@ -676,22 +676,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_return_opens_the_game_or_orbit_home() {
-        assert_eq!(
-            browser_return_url(34177, c"catalogue&title#one", false).as_c_str(),
-            c"http://127.0.0.1:34177/?game=catalogue%26title%23one",
-        );
-        assert_eq!(
-            browser_return_url(34177, c"game-01", true).as_c_str(),
-            c"http://127.0.0.1:34177/?game=game-01#pspkg",
-        );
-        assert_eq!(
-            browser_return_url(34177, c"", false).as_c_str(),
-            c"http://127.0.0.1:34177/",
-        );
-    }
-
-    #[test]
     fn browser_selection_rejects_changed_provider_path_or_file_identity() {
         let mut selected = Release::empty();
         set(

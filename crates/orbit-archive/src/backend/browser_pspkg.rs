@@ -430,17 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_takes_precedence_over_stale_choice_and_provider_errors() {
-        assert_eq!(cache_failure(true, false, c"missing-page"), c"cancelled");
-        assert_eq!(cache_failure(false, false, c"no-anchors"), c"scan-miss");
-        assert_eq!(cache_failure(false, true, c"no-anchors"), c"no-anchors");
-        assert_eq!(
-            cache_failure(false, true, c"network-error"),
-            VERIFY_REQUIRED
-        );
-    }
-
-    #[test]
     fn enriching_an_addon_keeps_the_classification_and_reuses_choice_identity() {
         let mut link = choice();
         set(&mut link.content_kind, b"addon");

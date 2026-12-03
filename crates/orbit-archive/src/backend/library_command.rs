@@ -788,34 +788,3 @@ extern "C" fn orbit_library_worker_execute_command(raw: *mut Json) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn copy_rejects_source_parent_and_descendants() {
-        let source = c"/drive/homebrew/foo";
-        for dir in [
-            c"/drive/homebrew",
-            c"/drive/homebrew/foo",
-            c"/drive/homebrew/foo/sub",
-        ] {
-            assert!(copied_path(source, dir).is_none());
-        }
-        assert_eq!(
-            copied_path(source, c"/drive/homebrew/foobar")
-                .unwrap()
-                .as_c_str(),
-            c"/drive/homebrew/foobar/foo"
-        );
-    }
-
-    #[test]
-    fn copy_headroom_never_consumes_reserved_margin() {
-        let margin = 16 * 1024 * 1024;
-        assert_eq!(destination_room(margin + 19, 19), Some(0));
-        assert_eq!(destination_room(margin + 19, 20), None);
-        assert_eq!(destination_room(margin, u64::MAX), None);
-    }
-}

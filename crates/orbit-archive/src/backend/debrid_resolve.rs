@@ -938,35 +938,35 @@ mod tests {
     }
 
     #[test]
-    fn auto_delivery_without_a_key_skips_torbox() {
-        assert_eq!(choose_auto(false, true, Some(LARGE)), AutoDelivery::Direct);
-        assert_eq!(choose_auto(false, true, None), AutoDelivery::Direct);
-        assert_eq!(choose_auto(false, false, None), AutoDelivery::Direct);
-    }
-
-    #[test]
-    fn auto_delivery_uses_the_torbox_cache_first() {
-        assert_eq!(choose_auto(true, true, Some(LARGE)), AutoDelivery::Cached);
-        // Unknown cached size is still a usable cached copy.
-        assert_eq!(choose_auto(true, true, Some(0)), AutoDelivery::Cached);
-        assert_eq!(delivery(AutoDelivery::Cached), c"torbox");
-    }
-
-    #[test]
-    fn auto_delivery_caches_supported_hosts_then_downloads_directly() {
-        assert_eq!(choose_auto(true, true, None), AutoDelivery::CacheThenDirect);
-        assert_eq!(delivery(AutoDelivery::CacheThenDirect), c"direct");
-    }
-
-    #[test]
-    fn auto_delivery_goes_direct_when_torbox_cannot_handle_the_file() {
-        assert_eq!(choose_auto(true, false, None), AutoDelivery::Direct);
-        assert_eq!(choose_auto(true, false, Some(LARGE)), AutoDelivery::Direct);
-        // TorBox refuses cached files under its size floor.
-        assert_eq!(
-            choose_auto(true, true, Some(1_000_000)),
-            AutoDelivery::Direct
-        );
-        assert_eq!(delivery(AutoDelivery::Direct), c"direct");
+    fn auto_delivery_uses_the_torbox_cache_or_downloads_directly() {
+        // auto delivery uses the torbox cache first
+        {
+            assert_eq!(choose_auto(true, true, Some(LARGE)), AutoDelivery::Cached);
+            // Unknown cached size is still a usable cached copy.
+            assert_eq!(choose_auto(true, true, Some(0)), AutoDelivery::Cached);
+            assert_eq!(delivery(AutoDelivery::Cached), c"torbox");
+        }
+        // auto delivery caches supported hosts then downloads directly
+        {
+            assert_eq!(choose_auto(true, true, None), AutoDelivery::CacheThenDirect);
+            assert_eq!(delivery(AutoDelivery::CacheThenDirect), c"direct");
+        }
+        // auto delivery goes direct when torbox cannot handle the file
+        {
+            assert_eq!(choose_auto(true, false, None), AutoDelivery::Direct);
+            assert_eq!(choose_auto(true, false, Some(LARGE)), AutoDelivery::Direct);
+            // TorBox refuses cached files under its size floor.
+            assert_eq!(
+                choose_auto(true, true, Some(1_000_000)),
+                AutoDelivery::Direct
+            );
+            assert_eq!(delivery(AutoDelivery::Direct), c"direct");
+        }
+        // auto delivery without a key skips torbox
+        {
+            assert_eq!(choose_auto(false, true, Some(LARGE)), AutoDelivery::Direct);
+            assert_eq!(choose_auto(false, true, None), AutoDelivery::Direct);
+            assert_eq!(choose_auto(false, false, None), AutoDelivery::Direct);
+        }
     }
 }

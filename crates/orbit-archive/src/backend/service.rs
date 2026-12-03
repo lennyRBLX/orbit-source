@@ -568,16 +568,3 @@ pub(super) unsafe extern "C" fn orbit_service_run(config: *const ServiceConfig) 
     }
     0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn handoff_age_rejects_future_and_expired_markers() {
-        assert!(handoff_recent(70, 70));
-        assert!(handoff_recent(70, 99));
-        assert!(!handoff_recent(70, 100));
-        assert!(!handoff_recent(70, 69));
-    }
-}

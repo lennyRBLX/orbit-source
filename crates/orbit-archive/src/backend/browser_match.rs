@@ -146,37 +146,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_a_complete_route_in_ascii_and_unaligned_utf16() {
-        let expected = c"https://file.test/O'Brien.zip?expiration=42&token=abc";
-        let input = br#""https:\/\/file.test\/O'Brien.zip?expiration=42&amp;token=abc""#;
-        let matches =
-            |bytes: &[u8]| match_prefix(bytes, b"https://", Some(41), &|url| url == expected);
-        assert_eq!(matches(input).unwrap().text(), expected);
-        let mut wide = vec![0xff];
-        wide.extend(input.iter().flat_map(|&b| [b, 0]));
-        assert_eq!(matches(&wide).unwrap().text(), expected);
-        assert!(matches(&input[..input.len() - 1]).is_none());
-    }
-
-    #[test]
-    fn rejects_expired_and_doubly_escaped_routes() {
-        let accepts = |_: &CStr| true;
-        for input in [
-            b" https://file.test/a?expiration=41 ".as_slice(),
-            b" https://file.test/a?expiration=42&amp;amp;t=1 ",
-            b" https://file.test/a?expiration=42junk ",
-            b" xhttps://file.test/a?expiration=42 ",
-        ] {
-            assert!(match_prefix(input, b"https://", Some(41), &accepts).is_none());
+    fn matches_complete_routes_and_rejects_expired_or_escaped_ones() {
+        // matches a complete route in ascii and unaligned utf16
+        {
+            let expected = c"https://file.test/O'Brien.zip?expiration=42&token=abc";
+            let input = br#""https:\/\/file.test\/O'Brien.zip?expiration=42&amp;token=abc""#;
+            let matches =
+                |bytes: &[u8]| match_prefix(bytes, b"https://", Some(41), &|url| url == expected);
+            assert_eq!(matches(input).unwrap().text(), expected);
+            let mut wide = vec![0xff];
+            wide.extend(input.iter().flat_map(|&b| [b, 0]));
+            assert_eq!(matches(&wide).unwrap().text(), expected);
+            assert!(matches(&input[..input.len() - 1]).is_none());
         }
-        assert!(
-            match_prefix(
-                b" https://file.test/a?expiration=42 ",
-                b"https://",
-                Some(41),
-                &accepts
-            )
-            .is_some()
-        );
+        // rejects expired and doubly escaped routes
+        {
+            let accepts = |_: &CStr| true;
+            for input in [
+                b" https://file.test/a?expiration=41 ".as_slice(),
+                b" https://file.test/a?expiration=42&amp;amp;t=1 ",
+                b" https://file.test/a?expiration=42junk ",
+                b" xhttps://file.test/a?expiration=42 ",
+            ] {
+                assert!(match_prefix(input, b"https://", Some(41), &accepts).is_none());
+            }
+            assert!(
+                match_prefix(
+                    b" https://file.test/a?expiration=42 ",
+                    b"https://",
+                    Some(41),
+                    &accepts
+                )
+                .is_some()
+            );
+        }
     }
 }

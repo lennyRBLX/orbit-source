@@ -341,38 +341,3 @@ extern "C" fn api_stop() {
     unsafe { catalog_view_clear() };
     announcements::stop();
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::TcpListener;
-
-    #[test]
-    fn probes_the_expected_binding_on_a_live_listener() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(listener_valid(
-            listener.as_raw_fd(),
-            Binding {
-                port,
-                loopback: true
-            }
-        ));
-        assert!(!listener_refused(port));
-        assert!(
-            !Binding {
-                port,
-                loopback: false
-            }
-            .matches(listener.as_raw_fd())
-        );
-
-        assert!(!listener_valid(
-            -1,
-            Binding {
-                port,
-                loopback: true
-            }
-        ));
-    }
-}

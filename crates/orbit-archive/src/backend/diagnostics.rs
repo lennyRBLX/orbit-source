@@ -397,6 +397,13 @@ extern "C" fn diagnostics_stage(phase: *const c_char, status: *const c_char, res
     }
 }
 
+/// Record how long one step of a link installation took, in milliseconds.
+/// Must not be called with the Orbit state lock held.
+pub(super) fn stage_ms(phase: &CStr, ok: bool, started: std::time::Instant) {
+    let ms = c_int::try_from(started.elapsed().as_millis()).unwrap_or(c_int::MAX);
+    diagnostics_stage(phase.as_ptr(), if ok { c"ok" } else { c"error" }.as_ptr(), ms);
+}
+
 const PHASES: &[&CStr] = &[
     c"startup",
     c"catalogue-cache",
@@ -436,6 +443,10 @@ const PHASES: &[&CStr] = &[
     c"transfer-end",
     c"extract-start",
     c"drive-recognised",
+    c"stream-probe",
+    c"stream-turn",
+    c"stream-submit",
+    c"stream-first-range",
 ];
 
 const PROVIDERS: &[&CStr] = &[

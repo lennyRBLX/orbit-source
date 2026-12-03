@@ -341,40 +341,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_file_title_ends_on_a_utf8_boundary() {
-        let mut release = Release::empty();
-        let stem = "a".repeat(release.title.len() - 2);
-        let name = std::ffi::CString::new(format!("{stem}é.pkg")).unwrap();
+    fn direct_files_get_utf8_titles_image_suffixes_and_provider_labels() {
+        // direct file title ends on a utf8 boundary
+        {
+            let mut release = Release::empty();
+            let stem = "a".repeat(release.title.len() - 2);
+            let name = std::ffi::CString::new(format!("{stem}é.pkg")).unwrap();
 
-        set_direct_file(&mut release, &name).unwrap();
+            set_direct_file(&mut release, &name).unwrap();
 
-        assert_eq!(text(&release.filename), name.as_c_str());
-        assert_eq!(text(&release.title).to_bytes(), stem.as_bytes());
-    }
-
-    #[test]
-    fn expected_image_suffix_and_provider_labels() {
-        let file = classify_file(c"opaque", 160, true, Some(b".exfat"), c"exFAT").unwrap();
-        assert_eq!(file.appended, Some(b".exfat".as_slice()));
-        assert_eq!(file.format, c"exFAT");
-        assert!(matches!(
-            classify_file(c"image.7Z.001", 160, true, None, c""),
-            Err(FileError::Multipart)
-        ));
-        assert!(matches!(
-            classify_file(c"image.part12.RAR", 160, false, None, c""),
-            Err(FileError::Multipart)
-        ));
-        assert!(matches!(
-            classify_file(c"image.iso", 160, true, Some(b".exfat"), c""),
-            Err(FileError::Excluded)
-        ));
-        assert!(matches!(
-            classify_file(c"../outside.pkg", 160, true, None, c""),
-            Err(FileError::Invalid)
-        ));
-        assert_eq!(label_format(b"UFS2 / archive"), c"FFPKG");
-        assert_eq!(multipart_number(b"Game Volume # 2"), Some(14));
-        assert_eq!(multipart_number(b"counterpart3"), None);
+            assert_eq!(text(&release.filename), name.as_c_str());
+            assert_eq!(text(&release.title).to_bytes(), stem.as_bytes());
+        }
+        // expected image suffix and provider labels
+        {
+            let file = classify_file(c"opaque", 160, true, Some(b".exfat"), c"exFAT").unwrap();
+            assert_eq!(file.appended, Some(b".exfat".as_slice()));
+            assert_eq!(file.format, c"exFAT");
+            assert!(matches!(
+                classify_file(c"image.7Z.001", 160, true, None, c""),
+                Err(FileError::Multipart)
+            ));
+            assert!(matches!(
+                classify_file(c"image.part12.RAR", 160, false, None, c""),
+                Err(FileError::Multipart)
+            ));
+            assert!(matches!(
+                classify_file(c"image.iso", 160, true, Some(b".exfat"), c""),
+                Err(FileError::Excluded)
+            ));
+            assert!(matches!(
+                classify_file(c"../outside.pkg", 160, true, None, c""),
+                Err(FileError::Invalid)
+            ));
+            assert_eq!(label_format(b"UFS2 / archive"), c"FFPKG");
+            assert_eq!(multipart_number(b"Game Volume # 2"), Some(14));
+            assert_eq!(multipart_number(b"counterpart3"), None);
+        }
     }
 }

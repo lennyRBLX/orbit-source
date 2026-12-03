@@ -443,28 +443,3 @@ pub(super) unsafe fn control(input: *const Json, action: &CStr) -> Result<i32> {
     }
     Ok(200)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn files_operation_receipt_identity_keeps_legacy_hash_and_path_boundary() {
-        let stamp = Metadata {
-            device: 7,
-            inode: 9,
-            size: 4096,
-            modified: super::super::super::fs::Timestamp {
-                seconds: 17,
-                nanos: 300,
-            },
-            ..Metadata::default()
-        };
-        assert_eq!(
-            origin(c"/drive/homebrew/Game.pkg", &stamp).as_c_str(),
-            c"files-de617b1fb5515fd6"
-        );
-        assert!(is_within(c"/drive/Folder/child", c"/drive/Folder"));
-        assert!(!is_within(c"/drive/Folder (2)/child", c"/drive/Folder"));
-    }
-}

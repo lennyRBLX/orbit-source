@@ -729,62 +729,63 @@ mod tests {
     }
 
     #[test]
-    fn stages_and_publishes_only_the_nested_game_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = File::open(temp.path()).unwrap();
-        let archive = zip_entries(
-            Some("example"),
-            &[
-                ("Wrapper/Game/eboot.bin", b"boot"),
-                ("Wrapper/Game/sce_sys/param.json", b"param"),
-            ],
-        );
-        std::fs::write(temp.path().join("game.zip"), archive).unwrap();
-        let mut request = request(&dir, 9);
-        request.password = c"example".as_ptr();
-        assert_eq!(inspect(&request).unwrap(), (9, "Game folder"));
-        assert_eq!(extract(&request).unwrap(), c"Game");
-        assert_eq!(
-            std::fs::read(temp.path().join("Game/eboot.bin")).unwrap(),
-            b"boot"
-        );
-        assert!(!temp.path().join(".orbit-extract-fixture").exists());
-        assert!(temp.path().join("game.zip").exists());
-    }
-
-    #[test]
-    fn does_not_replace_existing_tree_and_discards_failed_staging() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = File::open(temp.path()).unwrap();
-        std::fs::create_dir(temp.path().join("Installed")).unwrap();
-        std::fs::write(temp.path().join("Installed/keep"), b"existing").unwrap();
-        let archive = zip_entries(None, &[("first", b"1"), ("second", b"2")]);
-        std::fs::write(temp.path().join("game.zip"), archive).unwrap();
-        let request = request(&dir, 2);
-        assert!(
-            matches!(extract(&request), Err(Failure::Output(message)) if message.contains("already exists"))
-        );
-        assert_eq!(
-            std::fs::read(temp.path().join("Installed/keep")).unwrap(),
-            b"existing"
-        );
-        assert!(!temp.path().join(".orbit-extract-fixture").exists());
-    }
-
-    #[test]
-    fn cleanup_never_follows_a_staged_symlink() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = File::open(temp.path()).unwrap();
-        let stage = temp.path().join(".orbit-extract-fixture");
-        std::fs::create_dir(&stage).unwrap();
-        std::fs::create_dir(temp.path().join("outside")).unwrap();
-        std::fs::write(temp.path().join("outside/keep"), b"outside").unwrap();
-        symlink(temp.path().join("outside"), stage.join("link")).unwrap();
-        remove_tree(dir.as_raw_fd(), c".orbit-extract-fixture", 0).unwrap();
-        assert!(!stage.exists());
-        assert_eq!(
-            std::fs::read(temp.path().join("outside/keep")).unwrap(),
-            b"outside"
-        );
+    fn extraction_publishes_only_the_game_root_and_discards_failed_staging() {
+        // stages and publishes only the nested game root
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = File::open(temp.path()).unwrap();
+            let archive = zip_entries(
+                Some("example"),
+                &[
+                    ("Wrapper/Game/eboot.bin", b"boot"),
+                    ("Wrapper/Game/sce_sys/param.json", b"param"),
+                ],
+            );
+            std::fs::write(temp.path().join("game.zip"), archive).unwrap();
+            let mut request = request(&dir, 9);
+            request.password = c"example".as_ptr();
+            assert_eq!(inspect(&request).unwrap(), (9, "Game folder"));
+            assert_eq!(extract(&request).unwrap(), c"Game");
+            assert_eq!(
+                std::fs::read(temp.path().join("Game/eboot.bin")).unwrap(),
+                b"boot"
+            );
+            assert!(!temp.path().join(".orbit-extract-fixture").exists());
+            assert!(temp.path().join("game.zip").exists());
+        }
+        // does not replace existing tree and discards failed staging
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = File::open(temp.path()).unwrap();
+            std::fs::create_dir(temp.path().join("Installed")).unwrap();
+            std::fs::write(temp.path().join("Installed/keep"), b"existing").unwrap();
+            let archive = zip_entries(None, &[("first", b"1"), ("second", b"2")]);
+            std::fs::write(temp.path().join("game.zip"), archive).unwrap();
+            let request = request(&dir, 2);
+            assert!(
+                matches!(extract(&request), Err(Failure::Output(message)) if message.contains("already exists"))
+            );
+            assert_eq!(
+                std::fs::read(temp.path().join("Installed/keep")).unwrap(),
+                b"existing"
+            );
+            assert!(!temp.path().join(".orbit-extract-fixture").exists());
+        }
+        // cleanup never follows a staged symlink
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = File::open(temp.path()).unwrap();
+            let stage = temp.path().join(".orbit-extract-fixture");
+            std::fs::create_dir(&stage).unwrap();
+            std::fs::create_dir(temp.path().join("outside")).unwrap();
+            std::fs::write(temp.path().join("outside/keep"), b"outside").unwrap();
+            symlink(temp.path().join("outside"), stage.join("link")).unwrap();
+            remove_tree(dir.as_raw_fd(), c".orbit-extract-fixture", 0).unwrap();
+            assert!(!stage.exists());
+            assert_eq!(
+                std::fs::read(temp.path().join("outside/keep")).unwrap(),
+                b"outside"
+            );
+        }
     }
 }

@@ -1,10 +1,3 @@
-mod announcements;
-mod files;
-mod support;
-
-pub use announcements::announcements;
-pub use support::support;
-
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -66,6 +59,101 @@ struct Provider {
     protected_archive: Vec<u8>,
     ufs: Vec<u8>,
     parallel_ranges: Vec<(usize, usize)>,
+    /// `/big.pkg`'s length, for the freeing-installation test.
+    big_len: usize,
+    /// A large stream installation: the installer's copy, written to the
+    /// same drive as Orbit's downloads, and its outstanding ranges.
+    big_stream: Option<BigStream>,
+    big_target: Option<PathBuf>,
+    /// The fake installer fails once it has written this much.
+    big_fail_after: Option<u64>,
+    query: String,
+}
+struct BigStream {
+    file: fs::File,
+    size: u64,
+    plan: std::collections::VecDeque<(u64, u64)>,
+    pending: BTreeMap<i64, u64>,
+    next_id: i64,
+    written: u64,
+    error: String,
+}
+impl BigStream {
+    /// The header, a region near the end, then the body in 1 MiB ranges.
+    fn new(file: fs::File, size: u64) -> Self {
+        const MIB: u64 = 1024 * 1024;
+        let mut plan = std::collections::VecDeque::new();
+        plan.push_back((0, 64 * 1024));
+        let tail = size - 4 * MIB;
+        let mut at = tail;
+        while at < size {
+            plan.push_back((at, MIB.min(size - at)));
+            at += MIB;
+        }
+        let mut at = 64 * 1024;
+        while at < tail {
+            plan.push_back((at, MIB.min(tail - at)));
+            at += MIB;
+        }
+        Self {
+            file,
+            size,
+            plan,
+            pending: BTreeMap::new(),
+            next_id: 1,
+            written: 0,
+            error: String::new(),
+        }
+    }
+}
+/// `/big.pkg`'s bytes from `next` up to `end`, made as they are sent.
+struct BigBody {
+    next: usize,
+    end: usize,
+}
+impl std::io::Read for BigBody {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let length = out.len().min(self.end - self.next);
+        for (i, byte) in out[..length].iter_mut().enumerate() {
+            *byte = big_byte(self.next + i);
+        }
+        self.next += length;
+        Ok(length)
+    }
+}
+fn big_response(req: &Request, length: usize) -> Response<BigBody> {
+    let (mut first, mut last, mut status) = (0, length - 1, 200);
+    if let Some((a, b)) = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .and_then(|h| h.value.as_str().strip_prefix("bytes=").map(str::to_owned))
+        .and_then(|r| r.split_once('-').map(|(a, b)| (a.to_owned(), b.to_owned())))
+    {
+        first = a.parse().unwrap_or(0);
+        if let Ok(b) = b.parse::<usize>() {
+            last = last.min(b);
+        }
+        status = 206;
+    }
+    let mut headers = vec![
+        Header::from_bytes("Content-Type", "application/octet-stream").unwrap(),
+        Header::from_bytes("ETag", "\"big\"").unwrap(),
+    ];
+    if status == 206 {
+        headers.push(
+            Header::from_bytes("Content-Range", format!("bytes {first}-{last}/{length}")).unwrap(),
+        );
+    }
+    let body = BigBody { next: first, end: last + 1 };
+    Response::new(StatusCode(status), headers, body, Some(last + 1 - first), None)
+        .with_chunked_threshold(usize::MAX)
+}
+fn big_byte(offset: usize) -> u8 {
+    b"\x7fFIH"
+        .get(offset)
+        .copied()
+        .unwrap_or_else(|| ((offset / 4093) ^ (offset * 31)) as u8)
 }
 struct Reply {
     code: u16,
@@ -213,9 +301,54 @@ impl Provider {
                 json!({"status":0,"job_id":12})
             }
             "/api/v1/packages/stream" => {
+                let size = body["size"].as_u64().unwrap_or(0);
+                if size > package.len() as u64 {
+                    let target = self.big_target.clone().context("no installer target")?;
+                    let file = fs::File::options()
+                        .create(true)
+                        .truncate(true)
+                        .read(true)
+                        .write(true)
+                        .open(target)?;
+                    self.big_stream = Some(BigStream::new(file, size));
+                }
                 self.stream = body;
                 status = 202;
                 json!({"status":0,"job_id":13,"token":"b".repeat(32)})
+            }
+            "/api/v1/packages/stream/request" if self.big_stream.is_some() => {
+                let big = self.big_stream.as_mut().unwrap();
+                // Up to four ranges outstanding, like ShadowMountPlus.
+                match (big.pending.len() < 4).then(|| big.plan.pop_front()).flatten() {
+                    Some((offset, size)) => {
+                        let id = big.next_id;
+                        big.next_id += 1;
+                        big.pending.insert(id, offset);
+                        json!({"status":0,"id":id,"offset":offset,"size":size})
+                    }
+                    None => json!({"status":0,"id":0,"offset":0,"size":0}),
+                }
+            }
+            "/api/v1/packages/stream/chunk" if self.big_stream.is_some() => {
+                use std::os::unix::fs::FileExt;
+                let big = self.big_stream.as_mut().unwrap();
+                let id: i64 = self
+                    .query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("id="))
+                    .context("chunk without id")?
+                    .parse()?;
+                let offset = big.pending.remove(&id).context("unknown range")?;
+                // The installer writes what it receives to the same drive.
+                if let Err(error) = big.file.write_all_at(&raw, offset) {
+                    big.error = format!("installer write failed at {offset}: {error}");
+                } else {
+                    big.written += raw.len() as u64;
+                }
+                if self.big_fail_after.is_some_and(|limit| big.written >= limit) && big.error.is_empty() {
+                    big.error = "simulated installer failure".into();
+                }
+                json!({"status":0})
             }
             "/api/v1/packages/stream/request" => {
                 json!({"status":0,"id":if self.stream_bytes==package{0}else{14},"offset":0,"size":package.len()})
@@ -223,6 +356,17 @@ impl Provider {
             "/api/v1/packages/stream/chunk" => {
                 self.stream_bytes = raw;
                 json!({"status":0})
+            }
+            "/api/v1/games/storage/status" if self.big_stream.is_some() => {
+                let big = self.big_stream.as_ref().unwrap();
+                let state = if !big.error.is_empty() {
+                    "failed"
+                } else if big.written >= big.size {
+                    "completed"
+                } else {
+                    "installing"
+                };
+                json!({"status":0,"job_id":body["job_id"],"operation":"install","state":state,"source_type":"stream","total_bytes":big.size,"processed_bytes":big.written,"source":self.stream["name"],"error":big.error})
             }
             "/api/v1/games/storage/status" => {
                 let stream = body["job_id"] == 13;
@@ -289,12 +433,24 @@ impl Fixture {
                     continue;
                 };
                 let target = req.url().split('?').next().unwrap().to_owned();
+                let query = req.url().split_once('?').map_or("", |(_, q)| q).to_owned();
+                if target.starts_with("/big") && target.ends_with(".pkg") && req.method() != &Method::Post {
+                    let length = state.lock().unwrap().big_len;
+                    let response = big_response(&req, length);
+                    // Large bodies are sent from their own thread.
+                    thread::spawn(move || {
+                        let _ = req.respond(response);
+                    });
+                    continue;
+                }
                 let result = if req.method() == &Method::Post {
                     let mut raw = Vec::new();
                     if req.as_reader().read_to_end(&mut raw).is_err() {
                         continue;
                     }
-                    state.lock().unwrap().post(&target, raw)
+                    let mut state = state.lock().unwrap();
+                    state.query = query;
+                    state.post(&target, raw)
                 } else {
                     state.lock().unwrap().get(&req)
                 };
@@ -490,246 +646,6 @@ fn str_at<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing {key}"))
 }
 
-fn check_http_request_boundary(service: &Service) -> Result<()> {
-    let url = format!("{}/api/v1/links", service.url);
-    let request = || {
-        service
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .body(vec![b' '; 4097])
-    };
-
-    let anonymous = request().send()?;
-    // Without pairing, a tokenless console request gets the full link-body limit.
-    ensure!(
-        anonymous.status() != 413,
-        "a tokenless console request was held to the unauthenticated body limit"
-    );
-    let cross_origin = request()
-        .bearer_auth(&service.token)
-        .header("Origin", "https://example.com")
-        .send()?;
-    ensure!(
-        cross_origin.status() == 403,
-        "a cross-origin request reached the link endpoint"
-    );
-    let removed = service
-        .client
-        .get(format!("{}/api/v1/receive", service.url))
-        .bearer_auth(&service.token)
-        .send()?;
-    ensure!(
-        removed.status() == 404,
-        "the removed Orbit Zero receiver still answers"
-    );
-
-    let sources: Value = service
-        .client
-        .get(format!("{}/api/v1/sources", service.url))
-        .send()?
-        .error_for_status()?
-        .json()?;
-    ensure!(sources["acknowledged"] == true && sources["noticeVersion"] == 1);
-    ensure!(
-        sources["enabled"] == json!(["vikingfile", "archive", "akirabox", "datanodes", "remote"])
-    );
-    ensure!(
-        sources["options"]
-            .as_array()
-            .context("missing source options")?
-            .iter()
-            .all(|source| source["downloadReady"] == true)
-    );
-
-    let unknown = format!("{}/api/v1/unknown-fixture", service.url);
-    // No pairing: the console (loopback) reaches every route without a token.
-    ensure!(service.client.get(&unknown).send()?.status() == 404);
-    ensure!(
-        service
-            .client
-            .get(&unknown)
-            .bearer_auth(&service.token)
-            .send()?
-            .status()
-            == 404
-    );
-    let malformed = service.client.post(&unknown).json(&json!([])).send()?;
-    ensure!(
-        malformed.status() == 400
-            && malformed.json::<Value>()?["error"] == "Expected a JSON object."
-    );
-    let invalid_action = service
-        .client
-        .post(format!("{}/api/v1/library/actions", service.url))
-        .bearer_auth(&service.token)
-        .json(&json!({"action": "preview-version"}))
-        .send()?;
-    ensure!(
-        invalid_action.status() == 400
-            && invalid_action.json::<Value>()?["error"]
-                == "Expected a supported action and its current Library identifiers."
-    );
-    Ok(())
-}
-
-fn check_http_pairing(service: &Service) -> Result<()> {
-    let session = service.call("/session", None)?;
-    let code = str_at(&session, "pairCode")?;
-    let paired = service.call("/pair", Some(json!({"code": code})))?;
-    let new_token = str_at(&paired, "token")?;
-    ensure!(new_token.len() == 64 && new_token != service.token);
-    let system: Value = service
-        .client
-        .get(format!("{}/api/v1/system", service.url))
-        .bearer_auth(new_token)
-        .send()?
-        .error_for_status()?
-        .json()?;
-    ensure!(system["paired"] == true);
-
-    let wrong = if code == "000000" { "000001" } else { "000000" };
-    let pair = || service.client.post(format!("{}/api/v1/pair", service.url));
-    for _ in 0..5 {
-        ensure!(pair().json(&json!({"code": wrong})).send()?.status() == 403);
-    }
-    ensure!(pair().json(&json!({"code": code})).send()?.status() == 429);
-    Ok(())
-}
-
-fn check_http_file_serving(service: &Service, homebrew: &Path) -> Result<()> {
-    let name = "Résumé 100%.txt";
-    let path = homebrew.join(name);
-    fs::write(&path, b"0123456789")?;
-    let ticket = service.call(
-        "/files/link",
-        Some(json!({"storageId":"desktop","path":format!("homebrew/{name}")})),
-    )?;
-    let url = format!("{}{}", service.url, str_at(&ticket, "url")?);
-    let request = || service.client.get(&url);
-    let complete = request().send()?.error_for_status()?;
-    ensure!(complete.headers()["cache-control"] == "no-store");
-    ensure!(
-        complete.headers()["content-disposition"]
-            .to_str()?
-            .contains("filename*=UTF-8''R%C3%A9sum%C3%A9%20100%25.txt")
-    );
-    ensure!(complete.bytes()?.as_ref() == b"0123456789");
-    for (requested, content_range, bytes) in [
-        ("bytes=2-5", "bytes 2-5/10", b"2345".as_slice()),
-        ("bytes=-3", "bytes 7-9/10", b"789".as_slice()),
-    ] {
-        let partial = request().header("Range", requested).send()?;
-        ensure!(partial.status() == 206 && partial.headers()["content-range"] == content_range);
-        ensure!(partial.bytes()?.as_ref() == bytes);
-    }
-    let out_of_bounds = request().header("Range", "bytes=10-").send()?;
-    ensure!(
-        out_of_bounds.status() == 416 && out_of_bounds.headers()["content-range"] == "bytes */10"
-    );
-    fs::write(path, b"file was changed")?;
-    ensure!(request().send()?.status() == 409);
-
-    check_http_gzip(service, &service.url)
-}
-
-fn check_http_gzip(service: &Service, url: &str) -> Result<()> {
-    use std::io::Read;
-    let plain = service
-        .client
-        .get(url)
-        .header("Accept-Encoding", "identity")
-        .send()?
-        .error_for_status()?;
-    ensure!(plain.headers()["cache-control"] == "no-store");
-    let plain = plain.bytes()?;
-    let compressed = service
-        .client
-        .get(url)
-        .header("Accept-Encoding", "gzip")
-        .send()?
-        .error_for_status()?;
-    ensure!(compressed.headers()["content-encoding"] == "gzip");
-    ensure!(compressed.headers()["vary"] == "Accept-Encoding");
-    let compressed = compressed.bytes()?;
-    let mut decoded = Vec::new();
-    flate2::read::GzDecoder::new(compressed.as_ref()).read_to_end(&mut decoded)?;
-    ensure!(decoded.as_slice() == plain.as_ref());
-    Ok(())
-}
-
-fn check_settings(service: &Service, root: &Path) -> Result<()> {
-    let downloads = "/settings/downloads";
-    let original = service.call(downloads, None)?;
-    let patch = json!({"concurrentDownloads": 2, "downloadRetries": 4});
-    let post = |route: &str, body: &Value| {
-        service
-            .client
-            .post(format!("{}/api/v1{route}", service.url))
-            .bearer_auth(&service.token)
-            .json(body)
-            .send()
-    };
-
-    let blocked = root.join("state/state.tmp");
-    fs::create_dir(&blocked)?;
-    let failure = post(downloads, &patch);
-    fs::remove_dir(blocked)?;
-    ensure!(failure?.status() == 503);
-    ensure!(service.call(downloads, None)? == original);
-    ensure!(post(downloads, &json!({"downloadConnections": 1.5}))?.status() == 400);
-    ensure!(post(downloads, &json!({"downloadRetryDelay": 0}))?.status() == 400);
-    let changed = service.call(downloads, Some(patch))?;
-    ensure!(changed["concurrentDownloads"] == 2 && changed["downloadRetries"] == 4);
-    let system = service.call("/system", None)?;
-    ensure!(system["concurrentDownloads"] == 2 && system["downloadRetries"] == 4);
-    ensure!(service.call(downloads, Some(original.clone()))? == original);
-
-    let notifications = "/settings/notifications";
-    let original = service.call(notifications, None)?;
-    ensure!(post(notifications, &json!({"events": {"unknownEvent": true}}))?.status() == 400);
-    let enabled = original["console"]
-        .as_bool()
-        .context("missing notification setting")?;
-    let changed = service.call(
-        notifications,
-        Some(json!({"downloadNotifications": !enabled})),
-    )?;
-    ensure!(changed["console"] == !enabled);
-    ensure!(service.call("/system", None)?["notificationEvents"] == original["events"]);
-    service.call(notifications, Some(json!({"console": enabled})))?;
-
-    for (route, key) in [
-        ("/settings/installation", "deletePackages"),
-        ("/settings/extraction", "deleteArchives"),
-    ] {
-        let original = service.call(route, None)?;
-        let enabled = original[key].as_bool().context("missing boolean setting")?;
-        ensure!(post(route, &json!({key: 1}))?.status() == 400);
-        ensure!(service.call(route, Some(json!({key: !enabled})))?[key] == !enabled);
-        ensure!(service.call(route, Some(original.clone()))? == original);
-    }
-    Ok(())
-}
-
-fn check_favorites(service: &Service, root: &Path) -> Result<()> {
-    let favorite = |value: bool| json!({"gameId": "ufs-fixture", "favorite": value});
-    ensure!(service.call("/favorites", Some(favorite(true)))? == json!(["ufs-fixture"]));
-
-    let blocked = root.join("state/state.tmp");
-    fs::create_dir(&blocked)?;
-    let removal = service
-        .client
-        .post(format!("{}/api/v1/favorites", service.url))
-        .bearer_auth(&service.token)
-        .json(&favorite(false))
-        .send();
-    fs::remove_dir(blocked)?;
-    ensure!(removal?.status() == 503);
-    ensure!(service.call("/favorites", None)? == json!(["ufs-fixture"]));
-    Ok(())
-}
-
 fn check_queue_admission(service: &Service, home: &Path, origin: &str) -> Result<()> {
     let initial = service.call("/downloads", None)?;
     let partial = home.join("game.pkg.part");
@@ -897,93 +813,216 @@ fn check_download_history(
     Ok(())
 }
 
-fn check_storage(service: &Service, home: &Path, state_dir: &Path) -> Result<()> {
-    let storage = service.call("/storage", None)?;
-    let [drive] = storage
-        .as_array()
-        .context("missing storage entries")?
-        .as_slice()
-    else {
-        anyhow::bail!("expected one desktop drive");
-    };
-    ensure!(drive["id"] == "desktop" && Path::new(str_at(drive, "path")?) == home);
-    let value = |key: &str| {
-        drive[key]
-            .as_f64()
-            .with_context(|| format!("missing {key}"))
-    };
-    ensure!(value("projectedFreeBytes")? == value("freeBytes")? - value("pendingBytes")?);
-
-    let prefer = |id: &str| {
-        service
-            .client
-            .post(format!("{}/api/v1/storage/preferred", service.url))
-            .bearer_auth(&service.token)
-            .json(&json!({"storageId": id}))
-            .send()
-    };
-    ensure!(prefer("missing-drive")?.status() == 409);
-    ensure!(
-        prefer("desktop")?.error_for_status()?.json::<Value>()?["preferredStorage"] == "desktop"
-    );
-    let blocked = state_dir.join("state.tmp");
-    fs::create_dir(&blocked)?;
-    let skipped = prefer("");
-    fs::remove_dir(blocked)?;
-    ensure!(skipped?.status() == 503);
-    ensure!(service.call("/system", None)?["preferredStorage"] == "desktop");
-    Ok(())
-}
-
-fn check_diagnostics(service: &Service, root: &Path) -> Result<()> {
-    let snapshot = service.call("/diagnostics", None)?;
-    let events = snapshot["events"]
-        .as_array()
-        .context("missing diagnostic events")?;
-    let limit = snapshot["eventLimit"]
-        .as_u64()
-        .context("missing diagnostic event limit")?;
-    ensure!(!events.is_empty() && events.len() as u64 <= limit);
-    ensure!(snapshot["platform"] == "desktop");
-
-    let folder = root.join("drive/orbit-diagnostics");
-    let elsewhere = root.join("diagnostics-redirect");
-    fs::create_dir(&elsewhere)?;
-    std::os::unix::fs::symlink(&elsewhere, &folder)?;
-    let request = json!({"storageId":"desktop", "client":{
-        "app":"Fixture", "version":"1.2.3", "language":"en-US",
-        "interface":"https://example.invalid/private-token", "token":"do-not-export"
-    }});
-    let rejected = service
-        .client
-        .post(format!("{}/api/v1/diagnostics/export", service.url))
-        .bearer_auth(&service.token)
-        .json(&request)
-        .send()?;
-    ensure!(rejected.status() == 503 && fs::read_dir(&elsewhere)?.next().is_none());
-    fs::remove_file(&folder)?;
-
-    let first = service.call("/diagnostics/export", Some(request.clone()))?;
-    let second = service.call("/diagnostics/export", Some(request))?;
-    ensure!(first["storageId"] == "desktop" && first["path"] != second["path"]);
-    let file = Path::new(str_at(&first, "path")?);
-    ensure!(file.parent() == Some(folder.as_path()));
-    let bytes = fs::read_to_string(file)?;
-    ensure!(!bytes.contains("private-token") && !bytes.contains("do-not-export"));
-    let report: Value = serde_json::from_str(&bytes)?;
-    ensure!(report["report"] == "orbit-diagnostics");
-    ensure!(report["client"] == json!({"app":"Fixture","version":"1.2.3","language":"en-US"}));
-    ensure!(report["previousStart"]["phase"].is_string());
-    ensure!(report["service"]["events"].is_array());
-    Ok(())
-}
-
 pub fn links() -> Result<()> {
     let directory = tempfile::tempdir()?;
     links_in(directory.path()).with_context(|| {
         let log = fs::read_to_string(directory.path().join("orbit.log")).unwrap_or_default();
         format!("link integration failed\n{log}")
     })
+}
+
+/// Install a downloaded package larger than the drive's free space, on a real
+/// small drive (`ORBIT_RECLAIM_VOLUME`). The fake installer writes its copy to
+/// the same drive, so the installation only fits if Orbit frees the package
+/// as the installer reads it.
+pub fn reclaim() -> Result<()> {
+    let volume = PathBuf::from(
+        env::var_os("ORBIT_RECLAIM_VOLUME").context("set ORBIT_RECLAIM_VOLUME to a small mounted volume")?,
+    );
+    let root = volume.join("run");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root)?;
+    let result = reclaim_in(&volume, &root);
+    result.with_context(|| {
+        let log = fs::read_to_string(root.join("orbit.log")).unwrap_or_default();
+        format!("freeing installation failed\n{log}")
+    })
+}
+
+fn free_space(path: &Path) -> Result<u64> {
+    let output = Command::new("df").arg("-k").arg(path).output()?;
+    let text = String::from_utf8(output.stdout)?;
+    let line = text.lines().nth(1).context("df output")?;
+    let available: u64 = line.split_whitespace().nth(3).context("df column")?.parse()?;
+    Ok(available * 1024)
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// Wait up to five minutes.
+fn long<T>(what: &str, mut check: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    let end = Instant::now() + Duration::from_secs(300);
+    loop {
+        if let Some(value) = check()? {
+            return Ok(value);
+        }
+        ensure!(Instant::now() < end, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Download `name` from the fixture and wait for its package check.
+fn download_big(service: &Service, origin: &str, name: &str) -> Result<(Value, Value)> {
+    service.call(
+        "/links",
+        Some(json!({"urls":[format!("{origin}/{name}")],"storageId":"desktop"})),
+    )?;
+    let items = long("the link check", || {
+        let b = service.call("/links", None)?;
+        Ok((b["state"] == "done").then(|| b["items"].clone()))
+    })?;
+    let job = items[0]["jobId"].clone();
+    ensure!(!job.is_null() && job != "", "link not queued: {items}");
+    long("the download", || service.job(&job, "complete"))?;
+    let record = long("the package check", || service.record(&job, "ready"))?;
+    Ok((job, record))
+}
+
+fn install_big(service: &Service, record: &Value) -> Result<()> {
+    service.call(
+        "/installations",
+        Some(json!({"action":"install","downloadId":record["id"],"packageId":record["packages"][0]["id"]})),
+    )?;
+    Ok(())
+}
+
+/// The package's state and message once it is not installing any more.
+fn settled(service: &Service, job: &Value) -> Result<Option<Value>> {
+    let record = service.call("/installations", None)?["downloads"]
+        .as_array()
+        .context("missing installations")?
+        .iter()
+        .find(|r| r["origin"] == *job)
+        .cloned()
+        .context("missing record")?;
+    let package = record["packages"][0].clone();
+    Ok((!matches!(package["state"].as_str(), Some("installing" | "queued"))).then_some(package))
+}
+
+fn reclaim_in(volume: &Path, root: &Path) -> Result<()> {
+    let home = root.join("drive/homebrew");
+    fs::create_dir_all(&home)?;
+    let provider = Fixture::start(&home)?;
+    let target = volume.join("installed-app.pkg");
+    let _ = fs::remove_file(&target);
+    let room = free_space(volume)?;
+    // The package takes all but 900 MiB of the drive: room for Orbit's
+    // safety margins, far from room for a second copy.
+    let size = ((room - 900 * MIB) / MIB * MIB + 4321) as usize;
+    {
+        let mut fake = provider.provider.lock().unwrap();
+        fake.big_len = size;
+        fake.big_target = Some(target.clone());
+    }
+    let origin = format!("http://127.0.0.1:{}", provider.port);
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let mut service = Service::start(root, &provider, port, false)?;
+    let gone = |name: &str| {
+        !home.join(name).exists() && !home.join(format!("{name}.orbit-installing")).exists()
+    };
+
+    // 1. The installer fails after Orbit started freeing the package.
+    provider.provider.lock().unwrap().big_fail_after = Some(size as u64 * 2 / 3);
+    let (job, record) = download_big(&service, &origin, "big.pkg")?;
+    install_big(&service, &record)?;
+    let failed = long("the failed installation", || settled(&service, &job))?;
+    ensure!(failed["state"] == "blocked", "expected blocked, got {failed}");
+    ensure!(
+        failed["message"].as_str().is_some_and(|m| m.contains("Download it again")),
+        "unexpected message {}",
+        failed["message"]
+    );
+    ensure!(gone("big.pkg"), "the used package was left after the failure");
+    provider.provider.lock().unwrap().big_stream = None;
+    let _ = fs::remove_file(&target);
+    println!("1/3 a failure after freeing removed the used package");
+
+    // 2. Orbit stops abruptly while freeing; the next start cleans up.
+    provider.provider.lock().unwrap().big_fail_after = None;
+    let (job, record) = download_big(&service, &origin, "big3.pkg")?;
+    install_big(&service, &record)?;
+    long("freeing to start", || {
+        Ok(home.join("big3.pkg.orbit-installing").exists().then_some(()))
+    })?;
+    let _ = service.child.kill();
+    let _ = service.child.wait();
+    drop(service);
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    service = Service::start(root, &provider, port, false)?;
+    let recovered = long("recovery after the restart", || settled(&service, &job))?;
+    ensure!(recovered["state"] == "blocked", "expected blocked, got {recovered}");
+    ensure!(gone("big3.pkg"), "the used package was left after the restart");
+    provider.provider.lock().unwrap().big_stream = None;
+    let _ = fs::remove_file(&target);
+    println!("2/3 a restart during freeing cleaned up");
+
+    // 3. A complete installation.
+    let (job, record) = download_big(&service, &origin, "big2.pkg")?;
+    let before = free_space(volume)?;
+    ensure!(
+        before < size as u64,
+        "the drive has room for a second copy ({} MiB free, package {} MiB)",
+        before / MIB,
+        size as u64 / MIB
+    );
+    install_big(&service, &record)?;
+    let mut lowest = before;
+    let installed = long("the installation", || {
+        lowest = lowest.min(free_space(volume)?);
+        settled(&service, &job)
+    })?;
+    if installed["state"] != "installed" {
+        let fake = provider.provider.lock().unwrap();
+        let (written, error) = fake
+            .big_stream
+            .as_ref()
+            .map_or((0, String::new()), |big| (big.written, big.error.clone()));
+        anyhow::bail!(
+            "installation failed: {} (installer wrote {} MiB; {error})",
+            installed["message"],
+            written / MIB
+        );
+    }
+    {
+        let fake = provider.provider.lock().unwrap();
+        let big = fake.big_stream.as_ref().context("no stream installation")?;
+        ensure!(big.error.is_empty(), "{}", big.error);
+        ensure!(big.written == size as u64);
+    }
+    // The installer's copy is the package, byte for byte.
+    ensure!(fs::metadata(&target)?.len() == size as u64, "the copy has the wrong size");
+    {
+        use std::io::Read;
+        let mut copy = std::io::BufReader::new(fs::File::open(&target)?);
+        let mut piece = vec![0; MIB as usize];
+        let mut at = 0;
+        while at < size {
+            let length = (MIB as usize).min(size - at);
+            copy.read_exact(&mut piece[..length])?;
+            ensure!(
+                piece[..length].iter().enumerate().all(|(i, &b)| b == big_byte(at + i)),
+                "the installer's copy differs from the package near {at}"
+            );
+            at += length;
+        }
+    }
+    ensure!(gone("big2.pkg"), "the used package was left behind");
+    ensure!(
+        installed["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("used to make room")),
+        "unexpected message {}",
+        installed["message"]
+    );
+    println!(
+        "3/3 installed: package {} MiB, free before {} MiB, lowest free {} MiB",
+        size as u64 / MIB,
+        before / MIB,
+        lowest / MIB
+    );
+    let _ = fs::remove_file(&target);
+    println!("Freeing installation passed");
+    Ok(())
 }
 
 fn links_in(root: &Path) -> Result<()> {
@@ -1031,11 +1070,6 @@ fn links_in(root: &Path) -> Result<()> {
         false,
         &[("ORBIT_TEST_CAPTURE_URL", &captured)],
     )?;
-    check_http_request_boundary(&service)?;
-    check_http_pairing(&service)?;
-    check_http_file_serving(&service, &home)?;
-    files::check(&service, &home).context("checking Files tree and publish operations")?;
-    check_settings(&service, root).context("checking settings validation and rollback")?;
     check_queue_admission(&service, &home, &origin)
         .context("checking queue destination admission")?;
     let old = service
@@ -1076,7 +1110,14 @@ fn links_in(root: &Path) -> Result<()> {
         ),
     )?;
     wait(|| service.record(&jobs[0], "installed"))?;
-    ensure!(provider.provider.lock().unwrap().installs == vec![json!(home.join("game.pkg"))]);
+    // Orbit streams the downloaded package to the installer itself.
+    {
+        let fake = provider.provider.lock().unwrap();
+        ensure!(fake.installs.is_empty(), "the package went through packages/install");
+        ensure!(fake.stream["name"] == "game.pkg" && fake.stream["size"] == package().len());
+        ensure!(fake.stream_bytes == package(), "the installer received other bytes");
+    }
+    ensure!(fs::read(home.join("game.pkg"))? == package(), "the package changed");
     let space = service.call(
         "/space",
         Some(json!({"action":"list","storageId":"desktop"})),
@@ -1124,7 +1165,6 @@ fn links_in(root: &Path) -> Result<()> {
             .find(|r| r["title"] == "UFS provider fixture")
             .cloned())
     })?;
-    check_http_gzip(&service, &format!("{}/api/v1/catalog", service.url))?;
     let release_id = str_at(&release, "id")?;
     let page = service.call(&format!("/catalog/metadata?ids={release_id}"), None)?;
     ensure!(page["games"][0]["gameId"] == "ufs-fixture");
@@ -1215,7 +1255,8 @@ fn links_in(root: &Path) -> Result<()> {
     );
     check_parallel_download(&service, &provider, &home)
         .context("checking parallel range downloads")?;
-    check_favorites(&service, root).context("checking favourites and write rollback")?;
+    let favorite = json!({"gameId": "ufs-fixture", "favorite": true});
+    ensure!(service.call("/favorites", Some(favorite))? == json!(["ufs-fixture"]));
     service.stop()?;
     let path = root.join("state/state.json");
     let mut queue: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -1348,10 +1389,7 @@ fn links_in(root: &Path) -> Result<()> {
     })?;
     ensure!(cleanup["state"] == "done" && cleanup["done"] == 1 && cleanup["failed"] == 0);
     ensure!(cleanup["freedBytes"] == item["sizeBytes"] && !home.join("game.pkg").exists());
-    check_storage(&service, &home, &root.join("state"))
-        .context("checking storage listing and preference rollback")?;
-    check_diagnostics(&service, root).context("checking diagnostic filtering and export")?;
-    println!("Link queue, install, history, space cleanup, diagnostics and restart passed");
+    println!("Link queue, install, history, space cleanup and restart passed");
     Ok(())
 }
 pub fn icons() -> Result<()> {

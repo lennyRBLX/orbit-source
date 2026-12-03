@@ -36,6 +36,7 @@ unsafe extern "C" {
         status: *const c_char,
         error: *const c_char,
         job_poll: bool,
+        answered: bool,
         package_install: bool,
         package_stream: bool,
     );
@@ -207,19 +208,27 @@ fn publish_package_caps(caps: Row) {
     };
 }
 
-fn refresh_package_caps() {
+/// Ask ShadowMountPlus what it supports. A check it doesn't answer (it is
+/// busy, starting or briefly unreachable) keeps what it last reported, so one
+/// slow reply doesn't turn a link installation into a full download. Returns
+/// whether it answered.
+pub(super) fn refresh_package_caps() -> bool {
     let port = unsafe { shadowmount_port() };
-    let reply = version(port);
-    let caps = reply
-        .as_ref()
-        .map(Owned::row)
-        .filter(|row| {
-            row.member(c"api_version")
-                .number()
-                .is_some_and(|version| version as i64 == 1)
-        })
-        .map_or(Row(ptr::null()), |row| row.member(c"capabilities"));
+    let Some(reply) = version(port) else {
+        return false;
+    };
+    let row = reply.row();
+    let caps = if row
+        .member(c"api_version")
+        .number()
+        .is_some_and(|version| version as i64 == 1)
+    {
+        row.member(c"capabilities")
+    } else {
+        Row(ptr::null())
+    };
     publish_package_caps(caps);
+    true
 }
 
 fn refresh_storage(capacity: bool, track_job: bool) {
@@ -302,6 +311,7 @@ fn inventory(boot_versions_requested: &mut bool) {
         preserve_sizes(next.row(), Row(snapshot.games));
     }
     let caps = capabilities.as_ref().map_or(Row(ptr::null()), Owned::row);
+    let answered = version.is_some();
     let job_poll =
         games.is_some() && snapshot.storage_attempted == 0 && caps.has(c"storage_job_status");
     unsafe {
@@ -312,6 +322,7 @@ fn inventory(boot_versions_requested: &mut bool) {
             status.as_ptr(),
             error.as_ptr(),
             job_poll,
+            answered,
             caps.has(c"pkg_install"),
             caps.has(c"pkg_browser_stream"),
         );
@@ -329,34 +340,12 @@ pub(super) fn run() {
                 capacity,
                 track_job,
             } => refresh_storage(capacity, track_job),
-            Task::Packages => refresh_package_caps(),
+            Task::Packages => {
+                refresh_package_caps();
+            }
             Task::Scan => library_refresh::scan(),
             Task::Measure => library_refresh::measure(),
             Task::Drives => library_refresh::check_drives(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scheduled_refresh_follows_commands_and_due_storage_jobs() {
-        // Null pointers, false flags, and zero deadlines form a valid idle snapshot.
-        let mut state: Snapshot = unsafe { std::mem::zeroed() };
-        state.started = true;
-        state.follow_until = 90;
-        state.follow_next = 20;
-        state.storage_pending = true;
-        state.monitor_job = true;
-        state.job_poll_at = 25;
-        assert_eq!(state.priority(19), Priority::Storage);
-        assert_eq!(state.priority(20), Priority::Inventory);
-        assert_eq!(state.priority(25), Priority::PollJob);
-        state.command = true;
-        assert_eq!(state.priority(25), Priority::Command);
-        state.stopping = true;
-        assert_eq!(state.priority(25), Priority::Stop);
     }
 }

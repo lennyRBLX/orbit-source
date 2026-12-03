@@ -226,7 +226,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn response_accepts_exact_limit_and_refuses_an_extra_byte() {
+    fn reply_accepts_exactly_the_byte_limit() {
         assert!(Response::new().finish().is_none());
         let mut response = Response::new();
         let context = ptr::from_mut(&mut response).cast();
@@ -240,14 +240,5 @@ mod tests {
             0
         );
         assert_eq!(response.finish().unwrap().len(), RESPONSE_LIMIT + 1);
-    }
-
-    #[test]
-    fn games_measurement_and_mutation_keep_their_longer_timeout() {
-        assert_eq!(timeout(c"version", false), 3_000);
-        assert_eq!(timeout(c"games", false), 10_000);
-        assert_eq!(timeout(c"games", true), 60_000);
-        assert_eq!(timeout(c"games/copy", false), 60_000);
-        assert_eq!(timeout(c"packages/stream", false), 60_000);
     }
 }

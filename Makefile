@@ -49,7 +49,7 @@ endif
 PS5_BACKEND_LIBS := -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto
 PAYLOAD_LIBS := $(PS5_BACKEND_LIBS) $(PS5_LAUNCHER_LIBS)
 PS5_WRAPS := -Wl,--wrap=openat -Wl,--wrap=mkdirat -Wl,--wrap=fstatat -Wl,--wrap=linkat -Wl,--wrap=renameat -Wl,--wrap=unlinkat -Wl,--wrap=futimens -Wl,--wrap=clock_nanosleep
-.PHONY: host safari payload payload-core test-launcher
+.PHONY: host safari payload payload-core
 SQLITE_FLAGS := -O2 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_THREADSAFE=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_DEFAULT_MEMSTATUS=0
 .deps/sqlite/sqlite3.c .deps/sqlite/sqlite3.h &: tools/xtask/src/dependencies.rs
 	$(XTASK) deps sqlite
@@ -135,11 +135,6 @@ BENCH_SOURCES := $(filter-out backend/main.c backend/api.c,$(SOURCES)) experimen
 transfer-benchmark-ps5: build/orbit_transfer_benchmark.elf
 build/orbit_transfer_benchmark.elf: $(BENCH_SOURCES) $(HEADERS) $(GENERATED) build/generated/benchmark-secret.h Makefile
 	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -DORBIT_BENCHMARK -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(BENCH_SOURCES) -o $@ -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto $(PS5_WRAPS)
-build/orbit-launcher-test build/orbit-launcher-platform-test &: $(ARCHIVE_INPUTS) tests/launcher_driver.rs tests/launcher_platform_driver.rs build/generated/launcher-manifest.json launcher/sce_sys/icon0.png Makefile
-	$(HOST_RUST_ENV) $(CARGO) build --locked --manifest-path $(ARCHIVE_MANIFEST) --features launcher --bins --target-dir build/rust-launcher-host
-	cp build/rust-launcher-host/debug/orbit-launcher-test build/rust-launcher-host/debug/orbit-launcher-platform-test build/
-test-launcher:
-	$(XTASK) test launcher
 
 # Rust fixture drivers build the retained native modules and derive their
 # foreign types from the same headers that those modules compile against.

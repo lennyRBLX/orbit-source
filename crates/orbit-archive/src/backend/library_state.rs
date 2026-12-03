@@ -195,6 +195,8 @@ static MODEL: std::sync::LazyLock<Shared> =
 static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static PACKAGE_INSTALL: AtomicBool = AtomicBool::new(false);
 static PACKAGE_STREAM: AtomicBool = AtomicBool::new(false);
+/// ShadowMountPlus has answered a capability check since Orbit started.
+static PACKAGE_KNOWN: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn orbit_library_wake_locked();
@@ -579,6 +581,13 @@ unsafe extern "C" fn orbit_library_worker_finish_storage_locked(
 extern "C" fn orbit_library_worker_package_flags(install: bool, stream: bool) {
     PACKAGE_INSTALL.store(install, SeqCst);
     PACKAGE_STREAM.store(stream, SeqCst);
+    PACKAGE_KNOWN.store(true, SeqCst);
+}
+
+/// Whether ShadowMountPlus has told Orbit what it supports yet. Until then the
+/// package flags read false only because nothing has answered.
+pub(super) fn package_caps_known() -> bool {
+    PACKAGE_KNOWN.load(SeqCst)
 }
 
 #[unsafe(no_mangle)]
@@ -599,6 +608,7 @@ unsafe extern "C" fn orbit_library_worker_inventory_locked(
     status: *const c_char,
     error: *const c_char,
     job_poll: bool,
+    answered: bool,
     can_install: bool,
     can_stream: bool,
 ) {
@@ -616,7 +626,9 @@ unsafe extern "C" fn orbit_library_worker_inventory_locked(
                 }
             }
             m.cache.capabilities = Owned::new(capabilities);
-            orbit_library_worker_package_flags(can_install, can_stream);
+            if answered {
+                orbit_library_worker_package_flags(can_install, can_stream);
+            }
             copy(&mut m.status, status);
             copy(&mut m.message, error);
             m.work.busy = false;

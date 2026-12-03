@@ -561,60 +561,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn caps_playstation_width_without_resizing_other_hosts() {
-        assert_eq!(
-            sized_url(
-                c"https://image.api.playstation.com/art?%77=%33%32%30&w=900&quality=hi#x",
-                Kind::Cover
-            )
-            .as_c_str(),
-            c"https://image.api.playstation.com/art?quality=hi&w=320#x"
-        );
-        assert_eq!(
-            sized_url(
-                c"https://image.api.playstation.com/art?w=bad&&w&quality=hi",
-                Kind::Hero
-            )
-            .as_c_str(),
-            c"https://image.api.playstation.com/art?quality=hi&w=1920"
-        );
-        let other = c"https://gmedia.playstation.com/foo?texture=thumbnail";
-        assert_eq!(sized_url(other, Kind::Cover).as_c_str(), other);
-        let screenshot = c"https://image.api.playstation.com/screenshot.jpg?w=1920";
-        assert_eq!(
-            sized_url(screenshot, Kind::parse(c"preview-0").unwrap()).as_c_str(),
-            c"https://image.api.playstation.com/screenshot.jpg?w=480"
-        );
-        assert_eq!(
-            sized_url(screenshot, Kind::parse(c"preview-full-0").unwrap()).as_c_str(),
-            screenshot
-        );
-        assert_eq!(
-            sized_url(screenshot, Kind::DetailThumbnail).as_c_str(),
-            c"https://image.api.playstation.com/screenshot.jpg?w=800"
-        );
-    }
-
-    #[test]
-    fn validates_route_identifiers_and_preview_indices() {
-        assert!(identifier(c"game-_.3"));
-        assert!(!identifier(c"..") && !identifier(c"some/game"));
-        assert_eq!(
-            Kind::parse(c"preview-01"),
-            Some(Kind::Preview {
-                index: 1,
-                full: false
-            })
-        );
-        assert_eq!(
-            Kind::parse(c"preview-full-63"),
-            Some(Kind::Preview {
-                index: 63,
-                full: true
-            })
-        );
-        assert_eq!(Kind::parse(c"preview-full-64"), None);
-        assert_eq!(Kind::parse(c"preview-64"), None);
-        assert_eq!(Kind::parse(c"preview-+1"), None);
+    fn artwork_routes_validate_identifiers_and_cap_playstation_width() {
+        // validates route identifiers and preview indices
+        {
+            assert!(identifier(c"game-_.3"));
+            assert!(!identifier(c"..") && !identifier(c"some/game"));
+            assert_eq!(
+                Kind::parse(c"preview-01"),
+                Some(Kind::Preview {
+                    index: 1,
+                    full: false
+                })
+            );
+            assert_eq!(
+                Kind::parse(c"preview-full-63"),
+                Some(Kind::Preview {
+                    index: 63,
+                    full: true
+                })
+            );
+            assert_eq!(Kind::parse(c"preview-full-64"), None);
+            assert_eq!(Kind::parse(c"preview-64"), None);
+            assert_eq!(Kind::parse(c"preview-+1"), None);
+        }
+        // caps playstation width without resizing other hosts
+        {
+            assert_eq!(
+                sized_url(
+                    c"https://image.api.playstation.com/art?%77=%33%32%30&w=900&quality=hi#x",
+                    Kind::Cover
+                )
+                .as_c_str(),
+                c"https://image.api.playstation.com/art?quality=hi&w=320#x"
+            );
+            assert_eq!(
+                sized_url(
+                    c"https://image.api.playstation.com/art?w=bad&&w&quality=hi",
+                    Kind::Hero
+                )
+                .as_c_str(),
+                c"https://image.api.playstation.com/art?quality=hi&w=1920"
+            );
+            let other = c"https://gmedia.playstation.com/foo?texture=thumbnail";
+            assert_eq!(sized_url(other, Kind::Cover).as_c_str(), other);
+            let screenshot = c"https://image.api.playstation.com/screenshot.jpg?w=1920";
+            assert_eq!(
+                sized_url(screenshot, Kind::parse(c"preview-0").unwrap()).as_c_str(),
+                c"https://image.api.playstation.com/screenshot.jpg?w=480"
+            );
+            assert_eq!(
+                sized_url(screenshot, Kind::parse(c"preview-full-0").unwrap()).as_c_str(),
+                screenshot
+            );
+            assert_eq!(
+                sized_url(screenshot, Kind::DetailThumbnail).as_c_str(),
+                c"https://image.api.playstation.com/screenshot.jpg?w=800"
+            );
+        }
     }
 }

@@ -468,6 +468,7 @@ extern "C" fn packages_stop() {
     if let Some(thread) = thread {
         let _ = thread.join();
     }
+    super::reclaim_install::join();
     let _lock = Lock::acquire();
     unsafe { ptr::addr_of_mut!(orbit_package_store.started).write(false) };
 }

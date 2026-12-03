@@ -125,7 +125,6 @@ unsafe extern "C" {
     fn storage_matches(job: *const Job) -> bool;
     fn orbit_transfer_stream_install_locked(job: *const Job) -> bool;
     fn orbit_job_clear_stream_install_locked(job: *mut Job);
-    fn package_platform_available(stream: bool) -> bool;
     fn orbit_transfer_reset_partial_locked(job: *mut Job) -> c_int;
     fn orbit_transfer_set_received_locked(job: *mut Job, bytes: i64);
     fn orbit_transfer_received_locked(job: *const Job) -> i64;
@@ -465,6 +464,10 @@ impl Attempt {
         let offset = unsafe { *self.frame.offset };
         let has_etag = unsafe { *state.etag != 0 };
         let mut usb_parallel = false;
+        // One range check answers both questions below.
+        let mut probed = None;
+        let mut supported =
+            |this: &mut Self| *probed.get_or_insert_with(|| this.direct_or_probe(gated, direct));
         if !state.segmented {
             let count = if state.allow_test {
                 match std::env::var("ORBIT_TEST_CONNECTIONS").ok().as_deref() {
@@ -481,7 +484,7 @@ impl Attempt {
                 && offset < range_boundary(size, count, 1)
                 && size - offset >= PARALLEL_MIN
             {
-                let supported = self.direct_or_probe(gated, direct);
+                let supported = supported(self);
                 if supported < 0 {
                     return None;
                 }
@@ -508,7 +511,7 @@ impl Attempt {
         }
         // A saved one-cursor USB transfer may come from a server that ignores ranges.
         if !single && usb && !usb_parallel && has_etag && offset < size {
-            let supported = self.direct_or_probe(gated, direct);
+            let supported = supported(self);
             if supported < 0 {
                 return None;
             }
@@ -688,7 +691,7 @@ impl Attempt {
     /// Returns `Some(torbox_resolved)` when the job should download normally:
     /// ShadowMountPlus can't stream, or the source isn't one PKG read in parts.
     fn stream(&mut self, early_torbox: bool) -> Option<bool> {
-        if !unsafe { package_platform_available(true) } {
+        if !package_stream::platform_ready() {
             return self.download_instead(false);
         }
         // Every attempt is a new installation from the first byte.
@@ -708,14 +711,19 @@ impl Attempt {
         let state = snapshot(self.job);
         let gated = state.torbox
             || unsafe { provider_browser_source((*self.frame.release).source.as_ptr()) };
+        let probing = std::time::Instant::now();
         let Some(direct) = self.preflight(&state, gated) else {
+            super::diagnostics::stage_ms(c"stream-probe", false, probing);
             return None;
         };
         if !self.source_identity(&state) {
+            super::diagnostics::stage_ms(c"stream-probe", false, probing);
             return None;
         }
         let ranges = self.direct_or_probe(gated, direct);
-        if ranges < 0 || self.has_error() {
+        let probed = ranges >= 0 && !self.has_error();
+        super::diagnostics::stage_ms(c"stream-probe", probed, probing);
+        if !probed {
             return None;
         }
         let release = unsafe { &*self.frame.release };

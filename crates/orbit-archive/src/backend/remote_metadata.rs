@@ -710,22 +710,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_expired_request_reuses_its_slot_and_retains_verified_size_until_the_next_probe() {
-        let mut cache = Cache::EMPTY;
-        let (index, first, _) = cache.enqueue(c"rs-example", 100).unwrap();
-        let file = FileMetadata {
-            status: Status::Found,
-            size: 1024,
-            ..FileMetadata::EMPTY
-        };
-        assert!(cache.complete(index, file, 100).rebuild);
-        assert!(cache.cached(c"rs-example", 1899).is_some());
-        let (next, queued, effects) = cache.enqueue(c"rs-example", 1900).unwrap();
-        assert_eq!(next, index);
-        assert_ne!(queued.sequence, first.sequence);
-        assert_eq!(queued.mirror_size, 1024);
-        assert!(queued.phase == Queued);
-        assert!(effects.wake);
+    fn expired_or_missing_metadata_is_invalidated_and_probed_again() {
+        // an expired request reuses its slot and retains verified size until the next probe
+        {
+            let mut cache = Cache::EMPTY;
+            let (index, first, _) = cache.enqueue(c"rs-example", 100).unwrap();
+            let file = FileMetadata {
+                status: Status::Found,
+                size: 1024,
+                ..FileMetadata::EMPTY
+            };
+            assert!(cache.complete(index, file, 100).rebuild);
+            assert!(cache.cached(c"rs-example", 1899).is_some());
+            let (next, queued, effects) = cache.enqueue(c"rs-example", 1900).unwrap();
+            assert_eq!(next, index);
+            assert_ne!(queued.sequence, first.sequence);
+            assert_eq!(queued.mirror_size, 1024);
+            assert!(queued.phase == Queued);
+            assert!(effects.wake);
+        }
+        // marking a provider missing expires and invalidates its view
+        {
+            let mut cache = Cache::EMPTY;
+            let (index, _, _) = cache.enqueue(c"rs-missing", 50).unwrap();
+            let file = FileMetadata {
+                status: Status::Missing,
+                attempted: true,
+                ..FileMetadata::EMPTY
+            };
+            let effects = cache.complete(index, file, 50);
+            assert!(effects.invalidate);
+            assert_eq!(cache.next_missing_expiry, 1850);
+            assert!(cache.entries[index].missing(1849));
+            assert!(!cache.entries[index].missing(1850));
+        }
     }
 
     #[test]
@@ -739,21 +757,5 @@ mod tests {
         assert!(matches!(cache.select(121), Selection::Probe(selected, _) if selected == probe));
         assert!(matches!(cache.select(119), Selection::Wait(Some(120))));
         assert!(matches!(cache.select(120), Selection::Torbox(selected, _) if selected == index));
-    }
-
-    #[test]
-    fn marking_a_provider_missing_expires_and_invalidates_its_view() {
-        let mut cache = Cache::EMPTY;
-        let (index, _, _) = cache.enqueue(c"rs-missing", 50).unwrap();
-        let file = FileMetadata {
-            status: Status::Missing,
-            attempted: true,
-            ..FileMetadata::EMPTY
-        };
-        let effects = cache.complete(index, file, 50);
-        assert!(effects.invalidate);
-        assert_eq!(cache.next_missing_expiry, 1850);
-        assert!(cache.entries[index].missing(1849));
-        assert!(!cache.entries[index].missing(1850));
     }
 }

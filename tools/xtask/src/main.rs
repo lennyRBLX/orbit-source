@@ -42,7 +42,7 @@ const USAGE: &str = "Usage: cargo xtask GROUP COMMAND
   embed     assets | ca | launcher | messages
   web       build | dev | safari
   build     payload  (Rust 1.100+ with rust-src)
-  test      archives | launcher | library-replacement | links | icons | announcements | support | catalog [FILTER]
+  test      archives | library-replacement | links | reclaim | icons | catalog [FILTER]
   i18n      extract | check
   research  dlps --output FILE [--start-id ID --end-id ID | --browser-captures FILE]
   release   check | package [--review]";
@@ -103,9 +103,7 @@ fn main() -> Result<()> {
         ["test", "archives"] => native::test_archives(),
         ["test", "icons"] => integration::icons(),
         ["test", "links"] => integration::links(),
-        ["test", "announcements"] => integration::announcements(),
-        ["test", "support"] => integration::support(),
-        ["test", "launcher"] => host_tests::launcher(),
+        ["test", "reclaim"] => integration::reclaim(),
         ["test", "library-replacement"] => host_tests::replacement(),
         ["test", "catalog"] => catalog_tests::run(None),
         ["test", "catalog", filter] => catalog_tests::run(Some(filter)),

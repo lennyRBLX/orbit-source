@@ -381,25 +381,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sfo_strings_require_declared_bounds_and_room_for_terminator() {
-        let mut file = [0; 46];
-        file[..4].copy_from_slice(b"\0PSF");
-        file[8..12].copy_from_slice(&36u32.to_le_bytes());
-        file[12..16].copy_from_slice(&42u32.to_le_bytes());
-        file[16..20].copy_from_slice(&1u32.to_le_bytes());
-        file[22..24].copy_from_slice(&0x0204u16.to_le_bytes());
-        file[24..28].copy_from_slice(&4u32.to_le_bytes());
-        file[36..42].copy_from_slice(b"TITLE\0");
-        file[42..46].copy_from_slice(b"One\0");
-        assert_eq!(sfo_string(&file, c"TITLE", 4), Some(b"One".as_slice()));
-        assert!(sfo_string(&file, c"TITLE", 3).is_none());
-        assert!(sfo_string(&file[..45], c"TITLE", 4).is_none());
-    }
-
-    #[test]
-    fn title_cleaning_keeps_utf8_character_boundaries() {
-        assert_eq!(clean_title(b" \tName\nTwo \x7f").as_c_str(), c"Name Two");
-        let title = format!("{}é", "a".repeat(511));
-        assert_eq!(clean_title(title.as_bytes()).count_bytes(), 511);
+    fn installed_titles_read_bounded_sfo_strings_and_clean_on_utf8_boundaries() {
+        // sfo strings require declared bounds and room for terminator
+        {
+            let mut file = [0; 46];
+            file[..4].copy_from_slice(b"\0PSF");
+            file[8..12].copy_from_slice(&36u32.to_le_bytes());
+            file[12..16].copy_from_slice(&42u32.to_le_bytes());
+            file[16..20].copy_from_slice(&1u32.to_le_bytes());
+            file[22..24].copy_from_slice(&0x0204u16.to_le_bytes());
+            file[24..28].copy_from_slice(&4u32.to_le_bytes());
+            file[36..42].copy_from_slice(b"TITLE\0");
+            file[42..46].copy_from_slice(b"One\0");
+            assert_eq!(sfo_string(&file, c"TITLE", 4), Some(b"One".as_slice()));
+            assert!(sfo_string(&file, c"TITLE", 3).is_none());
+            assert!(sfo_string(&file[..45], c"TITLE", 4).is_none());
+        }
+        // title cleaning keeps utf8 character boundaries
+        {
+            assert_eq!(clean_title(b" \tName\nTwo \x7f").as_c_str(), c"Name Two");
+            let title = format!("{}é", "a".repeat(511));
+            assert_eq!(clean_title(title.as_bytes()).count_bytes(), 511);
+        }
     }
 }

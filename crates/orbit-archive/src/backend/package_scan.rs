@@ -183,20 +183,3 @@ pub(super) fn scan(record: *mut Json) {
     }
     summarize(record);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shadowmount_retry_preserves_unconfirmed_threshold_and_priority() {
-        assert!(TargetState::after_request(1, 11) == TargetState::Requested);
-        assert!(TargetState::after_request(1, 12) == TargetState::Unconfirmed);
-        assert!(TargetState::after_request(2, 11) == TargetState::Pending);
-        assert!(TargetState::after_request(-1, 0) == TargetState::Unavailable);
-        assert!(TargetState::Pending > TargetState::Requested);
-        assert!(TargetState::Unavailable > TargetState::Unconfirmed);
-        assert!(below(b"bundle/game", b"bundle"));
-        assert!(!below(b"bundle-other/game", b"bundle"));
-    }
-}

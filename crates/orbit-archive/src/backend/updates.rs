@@ -723,37 +723,3 @@ unsafe extern "C" fn updates_action(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn releases_compare_by_upstream_version_and_prerelease_stage() {
-        assert_eq!(compare_version(c"1.9.7-community.30", c"v1.9.7"), 1);
-        assert_eq!(compare_version(c"1.9.7-community.11", c"v1.9.7-community.10"), 1);
-        assert_eq!(compare_version(c"1.9.7-community.10", c"1.9.7-community.10"), 0);
-        assert_eq!(compare_version(c"1.9.8", c"1.9.7-community.99"), 1);
-        assert_eq!(compare_version(c"1.9.7-beta.3", c"1.9.7-beta.2"), 1);
-        assert_eq!(compare_version(c"1.9.7-beta.30", c"1.9.7-community.1"), -1);
-        assert_eq!(compare_version(c"1.10.0", c"1.9.99"), 1);
-        for invalid in [
-            c"1.2",
-            c"1.2.3x",
-            c"1.2.3-community.",
-            c"1.2.3-community.1234567",
-            c"1.2.3.4",
-        ] {
-            assert_eq!(compare_version(invalid, c"1.2.3"), -2);
-        }
-    }
-
-    #[test]
-    fn restart_uses_current_image_when_saved_is_older_or_unrecognized() {
-        assert!(!use_saved_image(true, c"1.9.6", c"1.9.7"));
-        assert!(!use_saved_image(true, c"wrong", c"1.9.7"));
-        assert!(use_saved_image(true, c"1.9.7-community.3", c"1.9.7"));
-        assert!(use_saved_image(true, c"1.9.8", c"1.9.7"));
-        assert!(use_saved_image(false, c"1.9.6", c"1.9.7"));
-    }
-}

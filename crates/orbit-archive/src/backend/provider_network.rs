@@ -133,6 +133,8 @@ fn provider_host(host: &CStr) -> bool {
             | b"tunnel5.dlproxy.uk"
     ) || [
         b".akirabox.com".as_slice(),
+        b".akirabox.to",
+        b".akirabox.xyz",
         b".datanodes.to",
         b".s3.bhs.io.cloud.ovh.net",
         b".s3.sbg.io.cloud.ovh.net",

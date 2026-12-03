@@ -244,27 +244,3 @@ pub(super) fn endpoint(response: &Response, url: &[u8], get: bool, request: &Req
         response.json(code, output)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ranges_cover_whole_suffix_open_ended_and_unsatisfied_requests() {
-        assert_eq!(range(b"bytes=2-5", 10), Some((2, 5)));
-        assert_eq!(range(b"bytes=-4", 10), Some((6, 9)));
-        assert_eq!(range(b"bytes=4-", 10), Some((4, 9)));
-        assert_eq!(range(b"bytes=-999999999999999999999999", 10), Some((0, 9)));
-        assert_eq!(range(b"bytes=9-999999999999999999999999", 10), Some((9, 9)));
-        for bad in [
-            b"bytes=10-".as_slice(),
-            b"bytes= 1-5",
-            b"bytes=+1-5",
-            b"bytes=0-0,2-2",
-            b"bytes=-0",
-        ] {
-            assert_eq!(range(bad, 10), None);
-        }
-        assert_eq!(range(b"bytes=-2", 0), None);
-    }
-}

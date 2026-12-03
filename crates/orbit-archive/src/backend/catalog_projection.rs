@@ -1076,42 +1076,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_mentions_require_ascii_word_boundaries() {
-        assert!(mentions_title(b"game [PPSA12345].pkg", b"PPSA12345"));
-        assert!(!mentions_title(
-            b"https://host/xPPSA12345/file.pkg",
-            b"PPSA12345"
-        ));
-        assert!(!mentions_title(b"PPSA123456.zip", b"PPSA12345"));
-    }
-
-    #[test]
-    fn browse_facets_merge_matching_tuples_and_keep_the_smallest_known_size() {
-        let mut release = Release::empty();
-        set(&mut release.format, b"PKG");
-        set(&mut release.source, b"remote");
-        let mut facets = BrowseFacets::default();
-        for size in [0, 5_000_000_000, 10_000_000_000, 100_000_000_000] {
-            facets.add(&release, c"example.org", size);
+    fn facets_merge_matching_downloads_and_artwork_ignores_query_strings() {
+        // browse facets merge matching tuples and keep the smallest known size
+        {
+            let mut release = Release::empty();
+            set(&mut release.format, b"PKG");
+            set(&mut release.source, b"remote");
+            let mut facets = BrowseFacets::default();
+            for size in [0, 5_000_000_000, 10_000_000_000, 100_000_000_000] {
+                facets.add(&release, c"example.org", size);
+            }
+            facets.add(&release, c"second.example.org", 50_000_000_000);
+            assert_eq!(facets.formats.len(), 1);
+            assert_eq!(facets.sources.len(), 1);
+            assert_eq!(facets.hosts.len(), 2);
+            assert_eq!(facets.tuples[0].1, 1 | 2 | 8);
+            assert_eq!(facets.tuples[1].1, 4);
+            assert_eq!(facets.min_size, 5_000_000_000);
         }
-        facets.add(&release, c"second.example.org", 50_000_000_000);
-        assert_eq!(facets.formats.len(), 1);
-        assert_eq!(facets.sources.len(), 1);
-        assert_eq!(facets.hosts.len(), 2);
-        assert_eq!(facets.tuples[0].1, 1 | 2 | 8);
-        assert_eq!(facets.tuples[1].1, 4);
-        assert_eq!(facets.min_size, 5_000_000_000);
-    }
-
-    #[test]
-    fn artwork_identity_ignores_query_and_fragment() {
-        assert!(same_art_path(
-            b"https://host/icon.jpg?size=small",
-            b"https://host/icon.jpg#large"
-        ));
-        assert!(!same_art_path(
-            b"https://host/icon.jpg",
-            b"https://host/banner.jpg"
-        ));
+        // artwork identity ignores query and fragment
+        {
+            assert!(same_art_path(
+                b"https://host/icon.jpg?size=small",
+                b"https://host/icon.jpg#large"
+            ));
+            assert!(!same_art_path(
+                b"https://host/icon.jpg",
+                b"https://host/banner.jpg"
+            ));
+        }
     }
 }

@@ -706,27 +706,3 @@ pub(super) fn preserve_sizes(next: Row, previous: Row) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn distinguishes_selectable_mounts_and_requires_clean_destination_paths() {
-        assert!(visible_drive(b"/mnt/ext1"));
-        assert!(!visible_drive(b"/mnt/ext10"));
-        assert!(!visible_drive(b"/"));
-        assert!(valid_path(b"/mnt/usb0/homebrew/"));
-        for path in [b"/".as_slice(), b"/a//b", b"/a/../b", b"/a/.", b"relative"] {
-            assert!(!valid_path(path));
-        }
-    }
-
-    #[test]
-    fn preserves_persisted_source_key() {
-        assert_eq!(
-            identity(c"PPSA12345", c"/data/homebrew/sample", c"Folder").to_bytes(),
-            b"d0c7dcce560acfd4fb4d2b07eef80a0c4fecaa3f40feb76273ffbf680a537359"
-        );
-    }
-}

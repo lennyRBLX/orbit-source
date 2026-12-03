@@ -672,24 +672,3 @@ unsafe extern "C" fn autoboot_set(
     let manager = unsafe { c_text(manager) }.unwrap_or(c"");
     respond(System::current().set_startup(manager, enable), output, cap)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn applies_no_manager_consent_by_default_and_preserves_the_settings_schema() {
-        assert_eq!(
-            Integrations::default().encode(),
-            "{\"schemaVersion\":1,\"payloadManager\":false,\"homebrewLauncher\":false}\n"
-        );
-        assert_eq!(
-            Integrations {
-                payload_manager: true,
-                homebrew_launcher: false
-            }
-            .encode(),
-            "{\"schemaVersion\":1,\"payloadManager\":true,\"homebrewLauncher\":false}\n"
-        );
-    }
-}

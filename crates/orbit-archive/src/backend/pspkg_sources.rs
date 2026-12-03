@@ -957,43 +957,137 @@ mod tests {
     }
 
     #[test]
-    fn resolved_provider_routes_become_catalogue_sources() {
-        let viking = link(
-            c"https://vikingfile.com/f/AbCdEf1234",
-            b"split fiction UP0006-PPSA08560_00-SPLITGAME0000000-A01500-V01500.pkg",
-        );
-        let release = source(&listing(), &viking).expect("provider source");
-        assert_eq!(text(&release.source), c"remote");
-        assert_eq!(text(&release.remote_catalog_id), c"protobuf");
-        assert!(release.id().to_bytes().starts_with(b"rs-pb-"));
-        assert!(release.remote_page);
-        assert_eq!(
-            text(&release.browser_url),
-            c"https://vikingfile.com/f/AbCdEf1234"
-        );
-        assert_eq!(text(&release.title_id), c"PPSA08560");
-        assert_eq!(text(&release.game_id), c"split-fiction");
+    fn pspkg_routes_become_one_source_per_file_with_fallbacks() {
+        // resolved provider routes become catalogue sources
+        {
+            let viking = link(
+                c"https://vikingfile.com/f/AbCdEf1234",
+                b"split fiction UP0006-PPSA08560_00-SPLITGAME0000000-A01500-V01500.pkg",
+            );
+            let release = source(&listing(), &viking).expect("provider source");
+            assert_eq!(text(&release.source), c"remote");
+            assert_eq!(text(&release.remote_catalog_id), c"protobuf");
+            assert!(release.id().to_bytes().starts_with(b"rs-pb-"));
+            assert!(release.remote_page);
+            assert_eq!(
+                text(&release.browser_url),
+                c"https://vikingfile.com/f/AbCdEf1234"
+            );
+            assert_eq!(text(&release.title_id), c"PPSA08560");
+            assert_eq!(text(&release.game_id), c"split-fiction");
 
-        register(&listing(), std::slice::from_ref(&viking));
-        assert_eq!(find(release.id()).map(|found| found.id().to_owned()), Some(release.id().to_owned()));
-        assert_eq!(
-            id_for(&viking).map(|id| text(&id).to_owned()),
-            Some(release.id().to_owned())
-        );
-        assert!(
-            for_game(c"split-fiction", c"ps5")
+            register(&listing(), std::slice::from_ref(&viking));
+            assert_eq!(find(release.id()).map(|found| found.id().to_owned()), Some(release.id().to_owned()));
+            assert_eq!(
+                id_for(&viking).map(|id| text(&id).to_owned()),
+                Some(release.id().to_owned())
+            );
+            assert!(
+                for_game(c"split-fiction", c"ps5")
+                    .iter()
+                    .any(|found| found.release.id() == release.id())
+            );
+        }
+        // unresolved pspkg routes are not sources
+        {
+            let mut pending = link(c"", b"Game.pkg");
+            assert!(source(&listing(), &pending).is_none());
+            // A direct choice that still points at PSPKG is not a provider route.
+            pending.intermediate = false;
+            assert!(source(&listing(), &pending).is_none());
+        }
+        // gta sections and shared urls become one source per file
+        {
+            let entries: Vec<Entry> = GTA
                 .iter()
-                .any(|found| found.release.id() == release.id())
-        );
-    }
-
-    #[test]
-    fn unresolved_pspkg_routes_are_not_sources() {
-        let mut pending = link(c"", b"Game.pkg");
-        assert!(source(&listing(), &pending).is_none());
-        // A direct choice that still points at PSPKG is not a provider route.
-        pending.intermediate = false;
-        assert!(source(&listing(), &pending).is_none());
+                .map(|(edition, group, url)| entry(&gta_link(*edition, group, url), url.as_bytes()))
+                .collect();
+            let grouped = groups(&entries);
+            assert_eq!(grouped.len(), 8);
+            // "Dlcs by Scene (ultimate)" (edition 1) and "DLCs  By Scene" (edition 2)
+            // share their provider URLs, so they are one file with four hosts.
+            let dlcs = grouped.iter().find(|group| group.contains(&3)).unwrap();
+            let mut urls: Vec<&str> = dlcs.iter().map(|&index| GTA[index].2).collect();
+            urls.sort_unstable();
+            urls.dedup();
+            assert_eq!(urls.len(), 4);
+            assert!(dlcs.contains(&23) && dlcs.contains(&28));
+            // The same Pro Fix URL listed in two editions is one source.
+            assert!(grouped.iter().any(|group| group == &vec![4, 5]));
+        }
+        // one file on several hosts is one source with ordered fallbacks
+        {
+            let group = "Dlcs by Scene (ultimate)";
+            let mut links: Vec<PspkgLink> = [
+                "https://sharer.sh/4tWYZkY",
+                "https://filekeeper.net/cn7fenfsy3ta/13_DLCs_Scene[PSPKG.com].zip",
+                "https://akirabox.to/k0emb95yyGVb/file",
+                "https://vikingfile.com/f/CvuoiWBG5g",
+            ]
+            .iter()
+            .map(|url| gta_link(1, group, url))
+            .collect();
+            for link in &mut links {
+                set(&mut link.filename, b"13_DLCs_Scene[PSPKG.com].zip");
+                set(&mut link.game_name, b"GTA VI");
+                link.size = 21_474_836_480;
+            }
+            let mut listing = listing();
+            set(&mut listing.game_id, b"gta-vi-merge-test");
+            register(&listing, &links);
+            let listed = for_game(c"gta-vi-merge-test", c"ps5");
+            let merged = listed
+                .iter()
+                .find(|found| found.providers.len() > 1)
+                .expect("merged source");
+            assert_eq!(
+                text(&merged.release.browser_url),
+                c"https://vikingfile.com/f/CvuoiWBG5g"
+            );
+            let hosts: Vec<&[u8]> = merged.providers.iter().map(|host| host.to_bytes()).collect();
+            assert_eq!(hosts[..2], [b"vikingfile.com".as_slice(), b"akirabox.to"]);
+            assert!(pspkg_mirrors::valid(&merged.release));
+            let fallbacks: Vec<Release> = pspkg_mirrors::routes(&merged.release, c"").collect();
+            assert_eq!(fallbacks.len(), hosts.len() - 1);
+            assert_eq!(
+                text(&fallbacks[0].browser_url),
+                c"https://akirabox.to/k0emb95yyGVb/file"
+            );
+            assert!(fallbacks[0].remote_provider_page[0] == 0);
+            assert!(fallbacks[0].id().to_bytes().starts_with(b"rs-p-"));
+            assert_eq!(
+                pspkg_mirrors::route(&merged.release, fallbacks[0].id()).map(|route| route.id().to_owned()),
+                Some(fallbacks[0].id().to_owned())
+            );
+            // Every host's PSPKG choice points at the merged source.
+            for link in &links[1..] {
+                if pspkg_mirrors::page_fallback(route(link).unwrap().to_bytes()) {
+                    assert_eq!(
+                        id_for(link).map(|id| text(&id).to_owned()),
+                        Some(merged.release.id().to_owned())
+                    );
+                }
+            }
+            assert!(merged.keywords.iter().any(|keyword| keyword.to_bytes() == b"DLC"));
+            assert!(merged.keywords.iter().any(|keyword| keyword.to_bytes() == b"Ultimate"));
+        }
+        // saved links rebuild the same sources
+        {
+            let viking = link(
+                c"https://vikingfile.com/f/AbCdEf1234",
+                b"split fiction UP0006-PPSA08560_00-SPLITGAME0000000-A01500-V01500.pkg",
+            );
+            let restored = store::round_trip(&listing(), std::slice::from_ref(&viking));
+            assert_eq!(restored.len(), 1);
+            let (saved_listing, saved_links) = &restored[0];
+            assert_eq!(text(&saved_listing.game_id), c"split-fiction");
+            assert_eq!(saved_links.len(), 1);
+            let before = source(&listing(), &viking).unwrap();
+            let after = source(saved_listing, &saved_links[0]).unwrap();
+            assert_eq!(before.id(), after.id());
+            assert_eq!(saved_links[0].size, viking.size);
+            assert_eq!(saved_links[0].intermediate, viking.intermediate);
+        }
     }
 
     const GTA: &[(u8, &str, &str)] = &[
@@ -1040,55 +1134,60 @@ mod tests {
     }
 
     #[test]
-    fn gta_sections_and_shared_urls_become_one_source_per_file() {
-        let entries: Vec<Entry> = GTA
-            .iter()
-            .map(|(edition, group, url)| entry(&gta_link(*edition, group, url), url.as_bytes()))
-            .collect();
-        let grouped = groups(&entries);
-        assert_eq!(grouped.len(), 8);
-        // "Dlcs by Scene (ultimate)" (edition 1) and "DLCs  By Scene" (edition 2)
-        // share their provider URLs, so they are one file with four hosts.
-        let dlcs = grouped.iter().find(|group| group.contains(&3)).unwrap();
-        let mut urls: Vec<&str> = dlcs.iter().map(|&index| GTA[index].2).collect();
-        urls.sort_unstable();
-        urls.dedup();
-        assert_eq!(urls.len(), 4);
-        assert!(dlcs.contains(&23) && dlcs.contains(&28));
-        // The same Pro Fix URL listed in two editions is one source.
-        assert!(grouped.iter().any(|group| group == &vec![4, 5]));
-    }
-
-    #[test]
-    fn matching_names_and_sizes_merge_across_sections() {
-        let file = |section: &[u8], route: &[u8], name: &[u8], size, exact| Entry {
-            section: section.to_vec(),
-            route: route.to_vec(),
-            name: normalized_name(name),
-            size,
-            exact,
-            ..Entry::default()
-        };
-        let entries = [
-            file(b"1\0dlcs", b"https://a/1", b"13_DLCs_Scene[PSPKG.com].zip", 21_474_836_480, true),
-            file(b"3\0dlcs by scene", b"https://b/2", b"13 DLCs Scene.zip", 21_200_000_000, false),
-            file(b"3\0other", b"https://c/3", b"13 DLCs Scene.zip", 21_474_836_481, true),
-            file(b"4\0other", b"https://d/4", b"13 DLCs Scene.zip", 25_000_000_000, false),
-            file(b"", b"https://e/5", b"Other.zip", 21_474_836_480, true),
-        ];
-        let grouped = groups(&entries);
-        // 1 and 2 match by name and estimate. 3 is exact and one byte off the
-        // exact size in 1, so it is a different file even though it is within
-        // 2% of the estimate in 2. 4 is 16% larger.
-        assert_eq!(grouped, vec![vec![0, 1], vec![2], vec![3], vec![4]]);
-        assert!(same_size((100, false), (102, true)));
-        assert!(!same_size((100, false), (103, true)));
-        assert!(!same_size((100, true), (101, true)));
-        assert!(!same_size((0, false), (0, false)));
-        assert_eq!(
-            normalized_name(b"CODENAME-VICE[PSPKG.com].7z"),
-            normalized_name(b"codename vice.7z")
-        );
+    fn sources_merge_only_matching_files() {
+        // matching names and sizes merge across sections
+        {
+            let file = |section: &[u8], route: &[u8], name: &[u8], size, exact| Entry {
+                section: section.to_vec(),
+                route: route.to_vec(),
+                name: normalized_name(name),
+                size,
+                exact,
+                ..Entry::default()
+            };
+            let entries = [
+                file(b"1\0dlcs", b"https://a/1", b"13_DLCs_Scene[PSPKG.com].zip", 21_474_836_480, true),
+                file(b"3\0dlcs by scene", b"https://b/2", b"13 DLCs Scene.zip", 21_200_000_000, false),
+                file(b"3\0other", b"https://c/3", b"13 DLCs Scene.zip", 21_474_836_481, true),
+                file(b"4\0other", b"https://d/4", b"13 DLCs Scene.zip", 25_000_000_000, false),
+                file(b"", b"https://e/5", b"Other.zip", 21_474_836_480, true),
+            ];
+            let grouped = groups(&entries);
+            // 1 and 2 match by name and estimate. 3 is exact and one byte off the
+            // exact size in 1, so it is a different file even though it is within
+            // 2% of the estimate in 2. 4 is 16% larger.
+            assert_eq!(grouped, vec![vec![0, 1], vec![2], vec![3], vec![4]]);
+            assert!(same_size((100, false), (102, true)));
+            assert!(!same_size((100, false), (103, true)));
+            assert!(!same_size((100, true), (101, true)));
+            assert!(!same_size((0, false), (0, false)));
+            assert_eq!(
+                normalized_name(b"CODENAME-VICE[PSPKG.com].7z"),
+                normalized_name(b"codename vice.7z")
+            );
+        }
+        // a shared section never merges different files
+        {
+            let entry = |section: &[u8], route: &[u8], name: &[u8], size: i64| Entry {
+                section: section.to_vec(),
+                route: route.to_vec(),
+                name: normalized_name(name),
+                size,
+                exact: false,
+                kind: Vec::new(),
+                password: Vec::new(),
+            };
+            let entries = [
+                entry(b"1\0game", b"https://vikingfile.com/f/aaaaaaaaaa", b"Game.pkg", 200_900_000_000),
+                // Same section, a name-less host: joins the game.
+                entry(b"1\0game", b"https://sharer.sh/Abc1", b"", 0),
+                // Same section but a different file (a DLC zip): stays separate.
+                entry(b"1\0game", b"https://akirabox.to/bbbbbbbbbbbb/file", b"13_DLCs_Scene.zip", 5_000_000),
+                // Another section, same name and size within 2%: merges with the game.
+                entry(b"2\0other", b"https://filekeeper.net/cccccccccccc/Game.pkg", b"Game.pkg", 200_950_000_000),
+            ];
+            assert_eq!(groups(&entries), vec![vec![0, 1, 3], vec![2]]);
+        }
     }
 
     fn labels(texts: &[&str]) -> Vec<String> {
@@ -1099,137 +1198,41 @@ mod tests {
     }
 
     #[test]
-    fn saved_links_rebuild_the_same_sources() {
-        let viking = link(
-            c"https://vikingfile.com/f/AbCdEf1234",
-            b"split fiction UP0006-PPSA08560_00-SPLITGAME0000000-A01500-V01500.pkg",
-        );
-        let restored = store::round_trip(&listing(), std::slice::from_ref(&viking));
-        assert_eq!(restored.len(), 1);
-        let (saved_listing, saved_links) = &restored[0];
-        assert_eq!(text(&saved_listing.game_id), c"split-fiction");
-        assert_eq!(saved_links.len(), 1);
-        let before = source(&listing(), &viking).unwrap();
-        let after = source(saved_listing, &saved_links[0]).unwrap();
-        assert_eq!(before.id(), after.id());
-        assert_eq!(saved_links[0].size, viking.size);
-        assert_eq!(saved_links[0].intermediate, viking.intermediate);
-    }
-
-    #[test]
-    fn a_shared_section_never_merges_different_files() {
-        let entry = |section: &[u8], route: &[u8], name: &[u8], size: i64| Entry {
-            section: section.to_vec(),
-            route: route.to_vec(),
-            name: normalized_name(name),
-            size,
-            exact: false,
-            kind: Vec::new(),
-            password: Vec::new(),
-        };
-        let entries = [
-            entry(b"1\0game", b"https://vikingfile.com/f/aaaaaaaaaa", b"Game.pkg", 200_900_000_000),
-            // Same section, a name-less host: joins the game.
-            entry(b"1\0game", b"https://sharer.sh/Abc1", b"", 0),
-            // Same section but a different file (a DLC zip): stays separate.
-            entry(b"1\0game", b"https://akirabox.to/bbbbbbbbbbbb/file", b"13_DLCs_Scene.zip", 5_000_000),
-            // Another section, same name and size within 2%: merges with the game.
-            entry(b"2\0other", b"https://filekeeper.net/cccccccccccc/Game.pkg", b"Game.pkg", 200_950_000_000),
-        ];
-        assert_eq!(groups(&entries), vec![vec![0, 1, 3], vec![2]]);
-    }
-
-    #[test]
-    fn source_keywords_prefer_the_file_and_merge_equal_versions() {
-        let names = |list: Vec<CString>| list.iter().map(|k| k.to_str().unwrap().to_owned()).collect::<Vec<_>>();
-        let pro = source_keywords(
-            &[b"PPSA38500_00-GRANDTHEFTAUTO00-ProFix [PSPKG.com].pkg", b"Pro Fix (9.xx to 11.xx)"],
-            &[b"BP 4.xx+ - PKG - (v01.002.001) - all fixes (Direct PKG)", b"Viki", b"1.002.001"],
-        );
-        assert_eq!(names(pro), ["v01.002.001", "9.xx-11.xx"]);
-        let backport = source_keywords(
-            &[b"PKG-Backport-Grand Theft Auto VI PPSA38500 v01.002.002 [PSPKG.com].zip", b"Backport PKG (4.xx-10.xx)"],
-            &[b"PPSA38500 01.002.001 PKG (Old Release)", b"01.002.001"],
-        );
-        assert_eq!(names(backport), ["v01.002.002", "Backport", "4.xx-10.xx"]);
-    }
-
-    #[test]
-    fn keywords_name_version_edition_dlc_backport_and_firmware() {
-        assert_eq!(
-            labels(&[
-                "GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg",
-                "Game +backport 4.xx+ + all fixes +Dlcs(ultimate)",
-            ]),
-            ["v01.002.001", "Ultimate", "DLC", "Backport", "4.xx+"]
-        );
-        assert_eq!(
-            labels(&["New (pro slim fat)Backport 4.xx-10.xx (Recommended) @nick_eb"]),
-            ["Backport", "4.xx-10.xx"]
-        );
-        assert_eq!(labels(&["Pro Fix (9.xx to 11.xx)"]), ["9.xx-11.xx"]);
-        assert_eq!(
-            labels(&["Game (v01.002.001)PKG", "Special Edition", "1.500"]),
-            ["v01.002.001", "v1.500", "Special", "Edition"]
-        );
-        // Sizes, title IDs and content IDs are not versions.
-        assert!(labels(&["UP0006-PPSA08560_00-SPLITGAME0000000-A01500-V01500.pkg", "73.7 GB"]).is_empty());
-    }
-
-    #[test]
-    fn one_file_on_several_hosts_is_one_source_with_ordered_fallbacks() {
-        let group = "Dlcs by Scene (ultimate)";
-        let mut links: Vec<PspkgLink> = [
-            "https://sharer.sh/4tWYZkY",
-            "https://filekeeper.net/cn7fenfsy3ta/13_DLCs_Scene[PSPKG.com].zip",
-            "https://akirabox.to/k0emb95yyGVb/file",
-            "https://vikingfile.com/f/CvuoiWBG5g",
-        ]
-        .iter()
-        .map(|url| gta_link(1, group, url))
-        .collect();
-        for link in &mut links {
-            set(&mut link.filename, b"13_DLCs_Scene[PSPKG.com].zip");
-            set(&mut link.game_name, b"GTA VI");
-            link.size = 21_474_836_480;
+    fn source_keywords_name_version_edition_and_firmware() {
+        // keywords name version edition dlc backport and firmware
+        {
+            assert_eq!(
+                labels(&[
+                    "GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg",
+                    "Game +backport 4.xx+ + all fixes +Dlcs(ultimate)",
+                ]),
+                ["v01.002.001", "Ultimate", "DLC", "Backport", "4.xx+"]
+            );
+            assert_eq!(
+                labels(&["New (pro slim fat)Backport 4.xx-10.xx (Recommended) @nick_eb"]),
+                ["Backport", "4.xx-10.xx"]
+            );
+            assert_eq!(labels(&["Pro Fix (9.xx to 11.xx)"]), ["9.xx-11.xx"]);
+            assert_eq!(
+                labels(&["Game (v01.002.001)PKG", "Special Edition", "1.500"]),
+                ["v01.002.001", "v1.500", "Special", "Edition"]
+            );
+            // Sizes, title IDs and content IDs are not versions.
+            assert!(labels(&["UP0006-PPSA08560_00-SPLITGAME0000000-A01500-V01500.pkg", "73.7 GB"]).is_empty());
         }
-        let mut listing = listing();
-        set(&mut listing.game_id, b"gta-vi-merge-test");
-        register(&listing, &links);
-        let listed = for_game(c"gta-vi-merge-test", c"ps5");
-        let merged = listed
-            .iter()
-            .find(|found| found.providers.len() > 1)
-            .expect("merged source");
-        assert_eq!(
-            text(&merged.release.browser_url),
-            c"https://vikingfile.com/f/CvuoiWBG5g"
-        );
-        let hosts: Vec<&[u8]> = merged.providers.iter().map(|host| host.to_bytes()).collect();
-        assert_eq!(hosts[..2], [b"vikingfile.com".as_slice(), b"akirabox.to"]);
-        assert!(pspkg_mirrors::valid(&merged.release));
-        let fallbacks: Vec<Release> = pspkg_mirrors::routes(&merged.release, c"").collect();
-        assert_eq!(fallbacks.len(), hosts.len() - 1);
-        assert_eq!(
-            text(&fallbacks[0].browser_url),
-            c"https://akirabox.to/k0emb95yyGVb/file"
-        );
-        assert!(fallbacks[0].remote_provider_page[0] == 0);
-        assert!(fallbacks[0].id().to_bytes().starts_with(b"rs-p-"));
-        assert_eq!(
-            pspkg_mirrors::route(&merged.release, fallbacks[0].id()).map(|route| route.id().to_owned()),
-            Some(fallbacks[0].id().to_owned())
-        );
-        // Every host's PSPKG choice points at the merged source.
-        for link in &links[1..] {
-            if pspkg_mirrors::page_fallback(route(link).unwrap().to_bytes()) {
-                assert_eq!(
-                    id_for(link).map(|id| text(&id).to_owned()),
-                    Some(merged.release.id().to_owned())
-                );
-            }
+        // source keywords prefer the file and merge equal versions
+        {
+            let names = |list: Vec<CString>| list.iter().map(|k| k.to_str().unwrap().to_owned()).collect::<Vec<_>>();
+            let pro = source_keywords(
+                &[b"PPSA38500_00-GRANDTHEFTAUTO00-ProFix [PSPKG.com].pkg", b"Pro Fix (9.xx to 11.xx)"],
+                &[b"BP 4.xx+ - PKG - (v01.002.001) - all fixes (Direct PKG)", b"Viki", b"1.002.001"],
+            );
+            assert_eq!(names(pro), ["v01.002.001", "9.xx-11.xx"]);
+            let backport = source_keywords(
+                &[b"PKG-Backport-Grand Theft Auto VI PPSA38500 v01.002.002 [PSPKG.com].zip", b"Backport PKG (4.xx-10.xx)"],
+                &[b"PPSA38500 01.002.001 PKG (Old Release)", b"01.002.001"],
+            );
+            assert_eq!(names(backport), ["v01.002.002", "Backport", "4.xx-10.xx"]);
         }
-        assert!(merged.keywords.iter().any(|keyword| keyword.to_bytes() == b"DLC"));
-        assert!(merged.keywords.iter().any(|keyword| keyword.to_bytes() == b"Ultimate"));
     }
 }

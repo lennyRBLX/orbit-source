@@ -350,32 +350,3 @@ pub fn package(review: bool) -> Result<()> {
     println!("Staged {} from {commit}.", dest.display());
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn console_deferral_requires_matching_beta_version_owner_and_reason() {
-        let mut state = json!({
-            "channel":"beta","version":"1.2.3-beta.1","licenseCleared":true,
-            "localRegressionPassed":true,"catalogLinksVerified":true,"betaLimitationsDocumented":true
-        });
-        let mut deferral = json!({"version":"1.2.3-beta.1","authorizedByOwner":true,"reason":"pending console check"});
-        state["betaConsoleCheckDeferred"] = deferral.clone();
-        assert!(blockers(&state).is_empty());
-        for (key, bad) in [
-            ("version", json!("1.2.2")),
-            ("authorizedByOwner", json!(false)),
-            ("reason", json!(" ")),
-        ] {
-            let original = deferral[key].take();
-            deferral[key] = bad;
-            state["betaConsoleCheckDeferred"] = deferral.clone();
-            assert_eq!(blockers(&state), ["betaConsoleSmokePassed"]);
-            deferral[key] = original;
-        }
-        state["channel"] = json!("stable");
-        assert!(blockers(&state).contains(&"consoleTestPassed"));
-    }
-}

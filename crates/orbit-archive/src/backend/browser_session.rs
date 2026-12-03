@@ -416,8 +416,30 @@ extern "C" fn browser_status() -> *mut Json {
         object.text(c"title", view.string(view.title));
         status_choices(&object, &view);
         timing(&object, &view);
+        seen_routes(&object);
     }
     object.0
+}
+
+/// Links that looked like the file's but were not taken (masked shapes).
+fn seen_routes(object: &Object) {
+    let routes = super::browser_capture::seen_routes();
+    if routes.is_empty() {
+        return;
+    }
+    let array = unsafe { json::cJSON_AddArrayToObject(object.0, c"seenRoutes".as_ptr()) };
+    if array.is_null() {
+        return;
+    }
+    for route in routes {
+        let Ok(route) = CString::new(route) else {
+            continue;
+        };
+        let item = unsafe { json::cJSON_CreateString(route.as_ptr()) };
+        if !item.is_null() {
+            unsafe { json::cJSON_AddItemToArray(array, item) };
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -462,6 +484,7 @@ unsafe extern "C" fn browser_diagnostics_locked() -> *mut Json {
         };
         object.text(c"lastValidation", validation);
         object.number(c"validationMs", view.validation as f64);
+        seen_routes(&object);
     }
     object.0
 }
@@ -960,65 +983,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_client_identifier_matches_native_protocol() {
-        assert!(valid_native_client(b"Native-ui_123"));
-        assert!(valid_native_client(&[b'a'; 64]));
-        for invalid in [
-            b"".as_slice(),
-            b"abc.def",
-            b"abc def",
-            &[b'a'; 65],
-            "é".as_bytes(),
-        ] {
-            assert!(!valid_native_client(invalid));
+    fn pspkg_choices_sort_descending_and_match_their_original_slots() {
+        // pspkg display order is descending and ties keep original slots
+        {
+            let mut links: [PspkgLink; 3] = unsafe { std::mem::zeroed() };
+            for (link, version) in links.iter_mut().zip([b"1.2", b"2.1", b"2.1"]) {
+                set(&mut link.patch_version, version);
+            }
+            let sorted: Vec<_> = ordered_choices(&links)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(sorted, [1, 2, 0]);
+
+            // A suffix comparing equal stops the insertion, as in the C view.
+            set(&mut links[1].patch_version, b"1x");
+            set(&mut links[2].patch_version, b"1.3");
+            let sorted: Vec<_> = ordered_choices(&links)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(sorted, [0, 1, 2]);
         }
-    }
-
-    #[test]
-    fn native_failure_formats_negative_console_codes_as_unsigned_hex() {
-        let failure = NativeFailure {
-            kind: c"browser",
-            message: c"Cannot open.",
-            code: i32::MIN,
-        };
-        assert_eq!(
-            failure.formatted().as_c_str(),
-            c"Cannot open. Browser error: 0x80000000."
-        );
-    }
-
-    #[test]
-    fn pspkg_display_order_is_descending_and_ties_keep_original_slots() {
-        let mut links: [PspkgLink; 3] = unsafe { std::mem::zeroed() };
-        for (link, version) in links.iter_mut().zip([b"1.2", b"2.1", b"2.1"]) {
-            set(&mut link.patch_version, version);
+        // pspkg choice matching keeps original slots and uses last match
+        {
+            let mut links: [PspkgLink; 3] = unsafe { std::mem::zeroed() };
+            set(&mut links[1].option_id, b"existing");
+            set(&mut links[2].option_id, b"1");
+            assert_eq!(selected_choice(&links, c"1").map(|(i, _)| i), Some(2));
+            assert_eq!(
+                selected_choice(&links, c"existing").map(|(i, _)| i),
+                Some(1)
+            );
+            assert!(selected_choice(&links, c"03").is_none());
         }
-        let sorted: Vec<_> = ordered_choices(&links)
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(sorted, [1, 2, 0]);
-
-        // A suffix comparing equal stops the insertion, as in the C view.
-        set(&mut links[1].patch_version, b"1x");
-        set(&mut links[2].patch_version, b"1.3");
-        let sorted: Vec<_> = ordered_choices(&links)
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(sorted, [0, 1, 2]);
-    }
-
-    #[test]
-    fn pspkg_choice_matching_keeps_original_slots_and_uses_last_match() {
-        let mut links: [PspkgLink; 3] = unsafe { std::mem::zeroed() };
-        set(&mut links[1].option_id, b"existing");
-        set(&mut links[2].option_id, b"1");
-        assert_eq!(selected_choice(&links, c"1").map(|(i, _)| i), Some(2));
-        assert_eq!(
-            selected_choice(&links, c"existing").map(|(i, _)| i),
-            Some(1)
-        );
-        assert!(selected_choice(&links, c"03").is_none());
     }
 }

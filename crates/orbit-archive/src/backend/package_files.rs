@@ -227,6 +227,60 @@ pub(super) fn checked_package(record: *const Json, package: *const Json) -> Opti
     inspect_file(parent.as_raw_fd(), &name, &stamp).map(|(file, _)| file)
 }
 
+/// A checked package opened for writing, for an installation that frees the
+/// file as the PS5 installs it.
+pub(super) struct Writable {
+    pub(super) file: File,
+    pub(super) parent: OwnedFd,
+    pub(super) name: CString,
+    pub(super) size: i64,
+    pub(super) inode: u64,
+}
+
+/// Open the package for writing if it is still the file Orbit checked: same
+/// identity, size and time, and a complete supported PKG header.
+pub(super) fn writable_package(record: *const Json, package: *const Json) -> Option<Writable> {
+    let (parent, name) = open_parent(record, text(package, c"filename"))?;
+    let stamp = Stamp::receipt(package);
+    (stamp.device == ident(record, c"device")).then_some(())?;
+    let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let fd = fs::open_at(parent.as_raw_fd(), &name, flags, 0).ok()?;
+    let actual = fs::metadata(fd.as_raw_fd(), None).ok()?;
+    if !safe_file(&actual) || Stamp::metadata(&actual) != stamp {
+        return None;
+    }
+    let file = File::from(fd);
+    Header::from_file(&file, actual.size as u64)?;
+    Some(Writable {
+        file,
+        parent,
+        name,
+        size: actual.size,
+        inode: actual.inode,
+    })
+}
+
+/// The name a package takes once an installation starts freeing it: no
+/// longer a package, so nothing else installs or lists it.
+pub(super) fn consumed_name(name: &CStr) -> CString {
+    let mut bytes = name.to_bytes().to_vec();
+    bytes.extend_from_slice(b".orbit-installing");
+    CString::new(bytes).expect("name from CStr")
+}
+
+/// Remove what an interrupted freeing installation left of `package`.
+/// Returns whether anything was there.
+pub(super) fn remove_consumed(record: *const Json, package: *const Json) -> bool {
+    let Some((parent, name)) = open_parent(record, text(package, c"filename")) else {
+        return false;
+    };
+    let consumed = consumed_name(&name);
+    match fs::metadata(parent.as_raw_fd(), Some(&consumed)) {
+        Ok(stat) if safe_file(&stat) => fs::unlink(parent.as_raw_fd(), &consumed, false).is_ok(),
+        _ => false,
+    }
+}
+
 pub(super) fn inspect_entry(
     parent: RawFd,
     name: &CStr,

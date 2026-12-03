@@ -194,32 +194,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gzip_member_must_match_its_crc_and_consume_the_whole_file() {
-        use std::io::Write;
+    fn wire_rejects_bad_gzip_members_and_unbounded_fields() {
+        // gzip member must match its crc and consume the whole file
+        {
+            use std::io::Write;
 
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(b"valid").unwrap();
-        let compressed = encoder.finish().unwrap();
-        let mut output = [0; 5];
-        assert!(inflate(&compressed, &mut output).is_ok());
-        assert_eq!(&output, b"valid");
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(b"valid").unwrap();
+            let compressed = encoder.finish().unwrap();
+            let mut output = [0; 5];
+            assert!(inflate(&compressed, &mut output).is_ok());
+            assert_eq!(&output, b"valid");
 
-        let mut twice = compressed.clone();
-        twice.extend_from_slice(&compressed);
-        assert!(inflate(&twice, &mut output).is_err());
+            let mut twice = compressed.clone();
+            twice.extend_from_slice(&compressed);
+            assert!(inflate(&twice, &mut output).is_err());
 
-        let mut bad_crc = compressed;
-        let position = bad_crc.len() - 8;
-        bad_crc[position] ^= 1;
-        assert!(inflate(&bad_crc, &mut output).is_err());
-    }
-
-    #[test]
-    fn field_rejects_unbounded_lengths_and_varints() {
-        assert!(field(&mut [0x12, 8, 0].as_slice()).is_err());
-        assert!(field(&mut [0x80; 10].as_slice()).is_err());
-        assert!(field(&mut [0x13].as_slice()).is_err());
-        assert!(field(&mut [0].as_slice()).is_err());
-        assert!(text(&[0xED, 0xA0, 0x80]).is_err());
+            let mut bad_crc = compressed;
+            let position = bad_crc.len() - 8;
+            bad_crc[position] ^= 1;
+            assert!(inflate(&bad_crc, &mut output).is_err());
+        }
+        // field rejects unbounded lengths and varints
+        {
+            assert!(field(&mut [0x12, 8, 0].as_slice()).is_err());
+            assert!(field(&mut [0x80; 10].as_slice()).is_err());
+            assert!(field(&mut [0x13].as_slice()).is_err());
+            assert!(field(&mut [0].as_slice()).is_err());
+            assert!(text(&[0xED, 0xA0, 0x80]).is_err());
+        }
     }
 }

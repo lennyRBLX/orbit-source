@@ -764,28 +764,30 @@ mod tests {
     use std::io::Read;
 
     #[test]
-    fn response_handle_retains_its_bytes_after_the_cache_releases_its_copy() {
-        let resident = Arc::new(Body::Bytes(br#"[{"id":"fixture"}]"#.to_vec()));
-        let response = Arc::into_raw(Arc::clone(&resident));
-        drop(resident);
+    fn snapshot_decodes_gzip_and_outlives_its_cache_entry() {
+        // gzip body decodes to the plain snapshot
+        {
+            let plain = Body::Bytes(br#"[{"id":"fixture"}]"#.to_vec());
+            let zipped = compress(&plain).unwrap();
+            let mut uncompressed = Vec::new();
+            flate2::read::GzDecoder::new(zipped.bytes())
+                .read_to_end(&mut uncompressed)
+                .unwrap();
+            assert_eq!(uncompressed, plain.bytes());
+        }
+        // response handle retains its bytes after the cache releases its copy
+        {
+            let resident = Arc::new(Body::Bytes(br#"[{"id":"fixture"}]"#.to_vec()));
+            let response = Arc::into_raw(Arc::clone(&resident));
+            drop(resident);
 
-        let data = unsafe { catalog_body_data(response) };
-        let count = unsafe { catalog_body_size(response) };
-        assert_eq!(
-            unsafe { std::slice::from_raw_parts(data, count) },
-            br#"[{"id":"fixture"}]"#
-        );
-        unsafe { catalog_body_release(response.cast_mut().cast()) };
-    }
-
-    #[test]
-    fn gzip_body_decodes_to_the_plain_snapshot() {
-        let plain = Body::Bytes(br#"[{"id":"fixture"}]"#.to_vec());
-        let zipped = compress(&plain).unwrap();
-        let mut uncompressed = Vec::new();
-        flate2::read::GzDecoder::new(zipped.bytes())
-            .read_to_end(&mut uncompressed)
-            .unwrap();
-        assert_eq!(uncompressed, plain.bytes());
+            let data = unsafe { catalog_body_data(response) };
+            let count = unsafe { catalog_body_size(response) };
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(data, count) },
+                br#"[{"id":"fixture"}]"#
+            );
+            unsafe { catalog_body_release(response.cast_mut().cast()) };
+        }
     }
 }

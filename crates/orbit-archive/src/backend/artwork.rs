@@ -561,74 +561,75 @@ mod tests {
     }
 
     #[test]
-    fn stale_queued_work_never_dispatches_and_active_polls_extend_the_window() {
-        let mut state = State::new();
-        let stale = [1; 32];
-        let fresh = [2; 32];
-        assert!(matches!(
-            state.request(stale, work(), 0, true),
-            Reply::Pending
-        ));
-        assert!(matches!(
-            state.request(fresh, work(), 2, true),
-            Reply::Pending
-        ));
-        assert_eq!(state.dispatch(10).unwrap().0, fresh);
-        assert!(state.find(&stale).is_none());
-        assert!(matches!(
-            state.request(fresh, work(), 11, true),
-            Reply::Pending
-        ));
-        state.finish(&fresh, 20, None);
-        assert!(matches!(
-            state.request(fresh, work(), 21, true),
-            Reply::Failed
-        ));
-        assert!(matches!(
-            state.request(fresh, work(), 21, true),
-            Reply::Pending
-        ));
-    }
+    fn artwork_bodies_hand_off_once_expire_and_count_toward_the_budget() {
+        // stale queued work never dispatches and active polls extend the window
+        {
+            let mut state = State::new();
+            let stale = [1; 32];
+            let fresh = [2; 32];
+            assert!(matches!(
+                state.request(stale, work(), 0, true),
+                Reply::Pending
+            ));
+            assert!(matches!(
+                state.request(fresh, work(), 2, true),
+                Reply::Pending
+            ));
+            assert_eq!(state.dispatch(10).unwrap().0, fresh);
+            assert!(state.find(&stale).is_none());
+            assert!(matches!(
+                state.request(fresh, work(), 11, true),
+                Reply::Pending
+            ));
+            state.finish(&fresh, 20, None);
+            assert!(matches!(
+                state.request(fresh, work(), 21, true),
+                Reply::Failed
+            ));
+            assert!(matches!(
+                state.request(fresh, work(), 21, true),
+                Reply::Pending
+            ));
+        }
+        // hands a ready body off once and preserves its byte accounting
+        {
+            let mut state = State::new();
+            let chosen = [1; 32];
+            state.request(chosen, work(), 0, true);
+            state.dispatch(0).unwrap();
+            let image = Image::from_bytes(b"fixture", c"image/png").unwrap();
+            state.finish(&chosen, 1, Some(image));
+            assert_eq!(state.ready, 7);
+            let Reply::Ready(image) = state.request(chosen, work(), 2, true) else {
+                panic!("ready response")
+            };
+            assert_eq!(image.body.bytes(), b"fixture");
+            assert_eq!(state.ready, 0);
+            assert_eq!(state.sending, 7);
+            assert!(matches!(
+                state.request(chosen, work(), 2, true),
+                Reply::Pending
+            ));
+        }
+        // completed handoffs expire and inflight bodies count toward budget
+        {
+            let mut state = State::new();
+            let chosen = [1; 32];
+            state.request(chosen, work(), 0, true);
+            state.dispatch(0).unwrap();
+            state.finish(&chosen, 1, Image::from_bytes(b"first", c"image/png"));
+            state.expire(11);
+            assert!(state.find(&chosen).is_none());
+            assert_eq!(state.ready, 0);
 
-    #[test]
-    fn hands_a_ready_body_off_once_and_preserves_its_byte_accounting() {
-        let mut state = State::new();
-        let chosen = [1; 32];
-        state.request(chosen, work(), 0, true);
-        state.dispatch(0).unwrap();
-        let image = Image::from_bytes(b"fixture", c"image/png").unwrap();
-        state.finish(&chosen, 1, Some(image));
-        assert_eq!(state.ready, 7);
-        let Reply::Ready(image) = state.request(chosen, work(), 2, true) else {
-            panic!("ready response")
-        };
-        assert_eq!(image.body.bytes(), b"fixture");
-        assert_eq!(state.ready, 0);
-        assert_eq!(state.sending, 7);
-        assert!(matches!(
-            state.request(chosen, work(), 2, true),
-            Reply::Pending
-        ));
-    }
-
-    #[test]
-    fn completed_handoffs_expire_and_inflight_bodies_count_toward_budget() {
-        let mut state = State::new();
-        let chosen = [1; 32];
-        state.request(chosen, work(), 0, true);
-        state.dispatch(0).unwrap();
-        state.finish(&chosen, 1, Image::from_bytes(b"first", c"image/png"));
-        state.expire(11);
-        assert!(state.find(&chosen).is_none());
-        assert_eq!(state.ready, 0);
-
-        let other = [2; 32];
-        state.request(other, work(), 20, true);
-        state.dispatch(20).unwrap();
-        state.sending = BUDGET;
-        state.finish(&other, 21, Image::from_bytes(b"second", c"image/png"));
-        assert!(state.find(&other).is_none());
-        assert_eq!(state.ready, 0);
-        assert_eq!(state.sending, BUDGET);
+            let other = [2; 32];
+            state.request(other, work(), 20, true);
+            state.dispatch(20).unwrap();
+            state.sending = BUDGET;
+            state.finish(&other, 21, Image::from_bytes(b"second", c"image/png"));
+            assert!(state.find(&other).is_none());
+            assert_eq!(state.ready, 0);
+            assert_eq!(state.sending, BUDGET);
+        }
     }
 }

@@ -199,54 +199,55 @@ mod tests {
     }
 
     #[test]
-    fn matches_across_chunks_preserving_attempted_and_readable_counts() {
-        let mut f = Fixture {
-            bytes: vec![0; CHUNK * 2],
-            hole: None,
-            stop_after_read: false,
-            stopped: false,
-        };
-        f.bytes[CHUNK - 3..CHUNK + 3].copy_from_slice(b"m\0a\0p\0");
-        let size = f.bytes.len() as u64;
-        let mut scanner = reader(&mut f);
-        assert_eq!(scanner.scan(0, size, b"map"), ScanResult::Found);
-        assert_eq!(scanner.attempted, size);
-        assert_eq!(scanner.readable, size);
-        assert_eq!(scanner.remaining, 0);
-    }
-
-    #[test]
-    fn budget_and_cancellation_prevent_stale_matches() {
-        let mut f = Fixture {
-            bytes: b"match".to_vec(),
-            hole: None,
-            stop_after_read: true,
-            stopped: false,
-        };
-        let mut scanner = reader(&mut f);
-        assert_eq!(scanner.scan(0, 5, b"match"), ScanResult::Stopped);
-        f.stop_after_read = false;
-        f.stopped = false;
-        let mut scanner = reader(&mut f);
-        scanner.remaining = 4;
-        assert_eq!(scanner.scan(0, 5, b"match"), ScanResult::Budget);
-        assert_eq!(scanner.attempted, 4);
-    }
-
-    #[test]
-    fn resets_overlap_after_an_unreadable_chunk() {
-        let mut f = Fixture {
-            bytes: vec![0; CHUNK * 3],
-            hole: Some(CHUNK),
-            stop_after_read: false,
-            stopped: false,
-        };
-        f.bytes[CHUNK - 2..CHUNK].copy_from_slice(b"ma");
-        f.bytes[CHUNK * 2] = b'p';
-        let size = f.bytes.len() as u64;
-        let mut scanner = reader(&mut f);
-        assert_eq!(scanner.scan(0, size, b"map"), ScanResult::Absent);
-        assert_eq!(scanner.readable, (CHUNK * 2) as u64);
-        assert_eq!(scanner.failures, 1);
+    fn scans_chunks_for_routes_within_budget_and_cancellation() {
+        // matches across chunks preserving attempted and readable counts
+        {
+            let mut f = Fixture {
+                bytes: vec![0; CHUNK * 2],
+                hole: None,
+                stop_after_read: false,
+                stopped: false,
+            };
+            f.bytes[CHUNK - 3..CHUNK + 3].copy_from_slice(b"m\0a\0p\0");
+            let size = f.bytes.len() as u64;
+            let mut scanner = reader(&mut f);
+            assert_eq!(scanner.scan(0, size, b"map"), ScanResult::Found);
+            assert_eq!(scanner.attempted, size);
+            assert_eq!(scanner.readable, size);
+            assert_eq!(scanner.remaining, 0);
+        }
+        // resets overlap after an unreadable chunk
+        {
+            let mut f = Fixture {
+                bytes: vec![0; CHUNK * 3],
+                hole: Some(CHUNK),
+                stop_after_read: false,
+                stopped: false,
+            };
+            f.bytes[CHUNK - 2..CHUNK].copy_from_slice(b"ma");
+            f.bytes[CHUNK * 2] = b'p';
+            let size = f.bytes.len() as u64;
+            let mut scanner = reader(&mut f);
+            assert_eq!(scanner.scan(0, size, b"map"), ScanResult::Absent);
+            assert_eq!(scanner.readable, (CHUNK * 2) as u64);
+            assert_eq!(scanner.failures, 1);
+        }
+        // budget and cancellation prevent stale matches
+        {
+            let mut f = Fixture {
+                bytes: b"match".to_vec(),
+                hole: None,
+                stop_after_read: true,
+                stopped: false,
+            };
+            let mut scanner = reader(&mut f);
+            assert_eq!(scanner.scan(0, 5, b"match"), ScanResult::Stopped);
+            f.stop_after_read = false;
+            f.stopped = false;
+            let mut scanner = reader(&mut f);
+            scanner.remaining = 4;
+            assert_eq!(scanner.scan(0, 5, b"match"), ScanResult::Budget);
+            assert_eq!(scanner.attempted, 4);
+        }
     }
 }

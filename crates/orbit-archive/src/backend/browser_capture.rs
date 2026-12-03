@@ -171,6 +171,107 @@ struct Rejected {
     until: i64,
 }
 
+/// Shapes of links that looked like the selected file's but were not taken,
+/// with IDs, tokens and query values masked. Shown in the browser status so
+/// a provider that changed its download links can be diagnosed.
+static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const SEEN_LIMIT: usize = 8;
+
+fn seen() -> std::sync::MutexGuard<'static, Vec<String>> {
+    SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn seen_routes() -> Vec<String> {
+    seen().clone()
+}
+
+/// The page's own ID: its last path segment that is not a fixed word.
+fn page_token(page: &[u8]) -> Option<&[u8]> {
+    page.split(|&b| b == b'?').next()?
+        .rsplit(|&b| b == b'/')
+        .find(|part| part.len() >= 6 && !matches!(*part, b"file" | b"download"))
+}
+
+/// Whether `url` belongs to the selected file's provider or names its page.
+fn related(release: &Release, url: &[u8]) -> bool {
+    let page = text(&release.browser_url).to_bytes();
+    if url == page {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix(b"https://") else {
+        return false;
+    };
+    let host_end = rest.iter().position(|&b| matches!(b, b'/' | b'?')).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(host_end);
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with(b"/_next/")
+        || lower.starts_with(b"/favicon")
+        || [&b".js"[..], b".css", b".png", b".svg", b".jpg", b".webp", b".ico", b".woff", b".woff2", b".json"]
+            .iter()
+            .any(|ext| lower.split(|&b| b == b'?').next().unwrap_or_default().ends_with(ext))
+    {
+        return false;
+    }
+    let source = text(&release.source).to_bytes();
+    (!source.is_empty() && host.windows(source.len()).any(|part| part == source))
+        || page_token(page).is_some_and(|token| url.windows(token.len()).any(|part| part == token))
+}
+
+/// `url` with IDs and long segments replaced by their length and query
+/// values dropped, e.g. `https://dl.example.to/<12>/<name>.pkg?expires=&sig=`.
+fn shape(url: &[u8]) -> String {
+    let (base, query) = match url.iter().position(|&b| b == b'?') {
+        Some(at) => (&url[..at], Some(&url[at + 1..])),
+        None => (url, None),
+    };
+    let rest = base.strip_prefix(b"https://").unwrap_or(base);
+    let mut parts = rest.split(|&b| b == b'/');
+    let mut out = String::from("https://");
+    out.push_str(&String::from_utf8_lossy(parts.next().unwrap_or_default()));
+    for part in parts {
+        out.push('/');
+        let dot = part.iter().rposition(|&b| b == b'.');
+        let extension = dot
+            .map(|dot| &part[dot + 1..])
+            .filter(|ext| (1..=5).contains(&ext.len()) && ext.iter().all(u8::is_ascii_alphanumeric));
+        if let Some(extension) = extension {
+            out.push_str("<name>.");
+            out.push_str(&String::from_utf8_lossy(extension));
+        } else if part.len() > 24 || (part.len() >= 6 && part.iter().any(u8::is_ascii_digit)) {
+            // IDs and tokens; plain words such as "download" stay readable.
+            out.push_str(&format!("<{}>", part.len()));
+        } else {
+            out.push_str(&String::from_utf8_lossy(part));
+        }
+    }
+    if let Some(query) = query {
+        out.push('?');
+        let keys: Vec<String> = query
+            .split(|&b| b == b'&')
+            .map(|pair| {
+                let key = pair.split(|&b| b == b'=').next().unwrap_or_default();
+                let key = &key[..key.len().min(32)];
+                format!("{}=", String::from_utf8_lossy(key))
+            })
+            .collect();
+        out.push_str(&keys.join("&"));
+    }
+    out.truncate(240);
+    out
+}
+
+fn note_seen(release: &Release, url: &CStr) {
+    let url = url.to_bytes();
+    if !related(release, url) {
+        return;
+    }
+    let shape = shape(url);
+    let mut seen = seen();
+    if seen.len() < SEEN_LIMIT && !seen.contains(&shape) {
+        seen.push(shape);
+    }
+}
+
 struct Matcher<'a> {
     release: &'a Release,
     rejected: &'a [Rejected],
@@ -182,10 +283,14 @@ unsafe extern "C" fn match_route(context: *mut c_void, bytes: *const u8, length:
     let matcher = unsafe { &mut *context.cast::<Matcher<'_>>() };
     let bytes = unsafe { slice::from_raw_parts(bytes, length) };
     matcher.found = selected_url(matcher.release, bytes, |seen| {
-        matcher
+        let rejected = matcher
             .rejected
             .iter()
-            .any(|last| matcher.now < last.until && last.url.text() == seen)
+            .any(|last| matcher.now < last.until && last.url.text() == seen);
+        if !rejected {
+            note_seen(matcher.release, seen);
+        }
+        rejected
     });
     matcher.found.is_some()
 }
@@ -333,6 +438,17 @@ impl Capture<'_> {
         result == 0
     }
 
+    /// Providers whose page script builds the download link (AkiraBox asks
+    /// its API for it). The link is in the page's own process even when the
+    /// browser never finishes following it, so that process is read first.
+    fn script_route(&self) -> bool {
+        let source = text(&self.release.source).to_bytes();
+        source == b"akirabox"
+            || (source == b"link"
+                && super::remote_url::browser_provider(text(&self.release.browser_url).to_bytes())
+                    == c"akirabox")
+    }
+
     fn scan(&mut self, control: &Control, validated: &mut bool) -> bool {
         if !active() {
             return false;
@@ -343,6 +459,7 @@ impl Capture<'_> {
             return self.fail(COULD_NOT_OPEN);
         }
 
+        seen().clear();
         let seconds = || monotonic_ms() / 1000;
         let deadline = seconds() + SESSION_SECONDS;
         let mut missing_since = seconds();
@@ -357,7 +474,7 @@ impl Capture<'_> {
         };
 
         while active() && seconds() < deadline && reader.remaining != 0 {
-            let count = match targets.refresh(control, deadline, false) {
+            let count = match targets.refresh(control, deadline, self.script_route()) {
                 Ok(0) => {
                     if seconds() - missing_since >= 10 {
                         return self.fail(NOT_READY);
@@ -628,19 +745,41 @@ pub(super) fn scan_pspkg(
 }
 
 #[cfg(test)]
-mod tests {
+mod seen_tests {
     use super::*;
 
     #[test]
-    fn selected_pspkg_reveals_preserve_wide_labels_and_skip_unrelated_text() {
-        let input = r#"{"success":true,"label":"龍♛🚀"}"#;
-        let mut wide = vec![0xff];
-        wide.extend(input.encode_utf16().flat_map(|value| value.to_le_bytes()));
-        wide.extend_from_slice(&[0; 2]);
-        assert!(scan_reveals(&wide, |json| json
-            == br#"{"success":true,"label":"\u9f8d\u265b\ud83d\ude80"}"#));
-        assert!(!scan_reveals(br#"{"success":false}"#, |_| panic!(
-            "unrelated reply"
-        )));
+    fn captures_only_provider_download_links_and_masks_identifiers() {
+        // notes only links of the provider or page
+        {
+            let mut release = Release::empty();
+            set(&mut release.source, b"akirabox");
+            set(&mut release.browser_url, b"https://akirabox.to/N2p3D0r5p3Ma/file");
+            assert!(related(&release, b"https://dl.akirabox.xyz/x/y"));
+            assert!(related(&release, b"https://cdn.other.test/N2p3D0r5p3Ma/f"));
+            assert!(!related(&release, b"https://akirabox.to/N2p3D0r5p3Ma/file"));
+            assert!(!related(&release, b"https://akirabox.to/_next/static/a.js"));
+            assert!(!related(&release, b"https://www.googletagmanager.com/gtag/js"));
+        }
+        // selected pspkg reveals preserve wide labels and skip unrelated text
+        {
+            let input = r#"{"success":true,"label":"龍♛🚀"}"#;
+            let mut wide = vec![0xff];
+            wide.extend(input.encode_utf16().flat_map(|value| value.to_le_bytes()));
+            wide.extend_from_slice(&[0; 2]);
+            assert!(scan_reveals(&wide, |json| json
+                == br#"{"success":true,"label":"\u9f8d\u265b\ud83d\ude80"}"#));
+            assert!(!scan_reveals(br#"{"success":false}"#, |_| panic!(
+                "unrelated reply"
+            )));
+        }
+        // shapes mask ids and query values
+        {
+            assert_eq!(
+                shape(b"https://dl3.akirabox.to/download/N2p3D0r5p3Ma/GTA_VI.pkg?expires=123&sig=secret"),
+                "https://dl3.akirabox.to/download/<12>/<name>.pkg?expires=&sig="
+            );
+            assert_eq!(shape(b"https://akirabox.to/api/x"), "https://akirabox.to/api/x");
+        }
     }
 }

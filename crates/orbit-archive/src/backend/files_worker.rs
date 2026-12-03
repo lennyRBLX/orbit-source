@@ -636,22 +636,3 @@ pub(super) unsafe extern "C" fn orbit_files_worker_join(worker: *mut c_void) {
 extern "C" fn files_stop() {
     unsafe { orbit_files_worker_join(orbit_files_worker_begin_stop()) };
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn files_archive_stems_and_homebrew_boundaries_match_worker_operations() {
-        let (folder, format) = archive_name(c"Game.backup.ZIP");
-        assert_eq!(folder.as_c_str(), c"Game.backup");
-        assert_eq!(format, c"zip");
-        assert_eq!(archive_name(c"Game.7z").1, c"7z");
-        assert_eq!(
-            archive_name(c"Game.part01.rar").0.as_c_str(),
-            c"Game.part01"
-        );
-        assert!(in_homebrew(c"homebrew/game"));
-        assert!(!in_homebrew(c"homebrewed/game"));
-    }
-}

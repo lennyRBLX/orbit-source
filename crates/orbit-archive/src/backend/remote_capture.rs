@@ -358,65 +358,66 @@ mod tests {
     }
 
     #[test]
-    fn page_limit_is_exact_and_next_response_discards_previous_body_and_flags() {
-        let mut capture = Capture::default();
-        let request = input();
-        assert_eq!(capture.header(&request, b"HTTP/2 302\r\n"), Header::Accept);
-        assert!(capture.redirect_status);
-        assert_eq!(
-            capture.header(&request, b"CoNtEnT-tYpE: text/html\r\n"),
-            Header::Accept
-        );
-        assert_eq!(
-            capture.header(&request, b"cf-mitigated: challenge\r\n"),
-            Header::Accept
-        );
-        assert!(capture.data(&request, &vec![b'x'; PAGE_LIMIT]));
-        assert!(!capture.data(&request, b"extra"));
-        assert_eq!(capture.used, PAGE_LIMIT);
-        assert_eq!(unsafe { *capture.body.add(PAGE_LIMIT) }, 0);
-        assert!(capture.truncated && capture.challenge);
+    fn capture_limits_pages_keeps_signatures_and_rejects_wrong_types() {
+        // page limit is exact and next response discards previous body and flags
+        {
+            let mut capture = Capture::default();
+            let request = input();
+            assert_eq!(capture.header(&request, b"HTTP/2 302\r\n"), Header::Accept);
+            assert!(capture.redirect_status);
+            assert_eq!(
+                capture.header(&request, b"CoNtEnT-tYpE: text/html\r\n"),
+                Header::Accept
+            );
+            assert_eq!(
+                capture.header(&request, b"cf-mitigated: challenge\r\n"),
+                Header::Accept
+            );
+            assert!(capture.data(&request, &vec![b'x'; PAGE_LIMIT]));
+            assert!(!capture.data(&request, b"extra"));
+            assert_eq!(capture.used, PAGE_LIMIT);
+            assert_eq!(unsafe { *capture.body.add(PAGE_LIMIT) }, 0);
+            assert!(capture.truncated && capture.challenge);
 
-        assert_eq!(capture.header(&request, b"HTTP/2 206\r\n"), Header::Accept);
-        assert!(capture.body.is_null());
-        assert_eq!(capture.used, 0);
-        assert!(
-            !capture.page && !capture.truncated && !capture.challenge && !capture.redirect_status
-        );
-    }
+            assert_eq!(capture.header(&request, b"HTTP/2 206\r\n"), Header::Accept);
+            assert!(capture.body.is_null());
+            assert_eq!(capture.used, 0);
+            assert!(
+                !capture.page && !capture.truncated && !capture.challenge && !capture.redirect_status
+            );
+        }
+        // binary capture preserves short signatures and split ufs magic
+        {
+            let request = input();
+            let mut pkg = Capture::default();
+            assert!(pkg.data(&request, b"\x7fFI"));
+            assert!(!pkg.data(&request, b"Htest"));
+            assert_eq!(sample_suffix(&pkg.sample, pkg.used), Some(c".pkg"));
+            assert!(pkg.body.is_null());
 
-    #[test]
-    fn binary_capture_preserves_short_signatures_and_split_ufs_magic() {
-        let request = input();
-        let mut pkg = Capture::default();
-        assert!(pkg.data(&request, b"\x7fFI"));
-        assert!(!pkg.data(&request, b"Htest"));
-        assert_eq!(sample_suffix(&pkg.sample, pkg.used), Some(c".pkg"));
-        assert!(pkg.body.is_null());
-
-        let mut ufs = Capture::default();
-        assert!(ufs.data(&request, &vec![0; SAMPLE_LIMIT - 4]));
-        assert!(ufs.data(&request, &[0x19, 0x01]));
-        assert!(!ufs.data(&request, &[0x54, 0x19, 0]));
-        assert_eq!(ufs.used, SAMPLE_LIMIT);
-        assert_eq!(sample_suffix(&ufs.sample, ufs.used), Some(c".ffpkg"));
-    }
-
-    #[test]
-    fn html_only_requests_reject_an_unexpected_response_type() {
-        let mut request = input();
-        request.html_only = true;
-        let mut capture = Capture::default();
-        assert_eq!(
-            capture.header(&request, b"Content-Type: application/json\r\n"),
-            Header::Accept
-        );
-        assert!(!capture.data(&request, b"{}"));
-        assert_eq!(
-            capture.header(&request, b"Content-Disposition: attachment\r\n"),
-            Header::Reject
-        );
-        assert!(capture.body.is_null());
+            let mut ufs = Capture::default();
+            assert!(ufs.data(&request, &vec![0; SAMPLE_LIMIT - 4]));
+            assert!(ufs.data(&request, &[0x19, 0x01]));
+            assert!(!ufs.data(&request, &[0x54, 0x19, 0]));
+            assert_eq!(ufs.used, SAMPLE_LIMIT);
+            assert_eq!(sample_suffix(&ufs.sample, ufs.used), Some(c".ffpkg"));
+        }
+        // html only requests reject an unexpected response type
+        {
+            let mut request = input();
+            request.html_only = true;
+            let mut capture = Capture::default();
+            assert_eq!(
+                capture.header(&request, b"Content-Type: application/json\r\n"),
+                Header::Accept
+            );
+            assert!(!capture.data(&request, b"{}"));
+            assert_eq!(
+                capture.header(&request, b"Content-Disposition: attachment\r\n"),
+                Header::Reject
+            );
+            assert!(capture.body.is_null());
+        }
     }
 
     #[test]

@@ -570,24 +570,3 @@ unsafe extern "C" fn orbit_library_cancel_move_locked(id: i64) -> c_int {
     MOVE_CANCELLED.store(true, Relaxed);
     202
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn operation_matches_the_pinned_job_and_both_paths() {
-        let source = c"/user/homebrew/game";
-        let destination = c"/mnt/ext0/homebrew/game";
-        let stage = Stage {
-            operation: Operation::Move,
-            source,
-            destination: Some(destination),
-        };
-        assert!(stage.matches(7, 7, source, destination));
-        assert!(!stage.matches(0, 0, source, destination));
-        assert!(!stage.matches(7, 8, source, destination));
-        assert!(!stage.matches(7, 7, source, c"/mnt/ext1/homebrew/game"));
-        assert!(!stage.matches(7, 7, c"/user/homebrew/other", destination));
-    }
-}

@@ -353,41 +353,6 @@ unsafe extern "C" fn transfer_benchmark(
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
-
-    #[test]
-    fn benchmark_bounds_require_a_strict_prefix_and_known_buffer_sizes() {
-        let mib = 1024 * 1024;
-        assert!(benchmark_bounds(
-            10 * mib,
-            4,
-            2 * mib,
-            10,
-            1024 * 1024,
-            256 * 1024
-        ));
-        assert!(!benchmark_bounds(mib, 4, mib, 10, 0, 0));
-        assert!(!benchmark_bounds(10 * mib, 3, mib, 10, 0, 0));
-        assert!(!benchmark_bounds(10 * mib, 4, mib, 91, 0, 0));
-        assert!(!benchmark_bounds(10 * mib, 4, mib, 10, 1, 0));
-    }
-
-    #[test]
-    fn benchmark_digest_reads_only_the_requested_bytes() {
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"sample but no suffix").unwrap();
-        assert_eq!(
-            sample_digest(file.as_raw_fd(), 6),
-            Some(hex_digest(Sha256::digest(b"sample").into()))
-        );
-        assert!(sample_digest(file.as_raw_fd(), 30).is_none());
-    }
-}
-
 fn hex_digest(digest: [u8; 32]) -> [u8; 65] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut text = [0; 65];

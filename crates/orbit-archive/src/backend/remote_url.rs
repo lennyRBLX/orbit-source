@@ -575,110 +575,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn routes_preserve_provider_specific_page_rules() {
-        assert_eq!(browser_provider(b"https://www.rootz.so/d/a-b_"), c"rootz");
-        assert_eq!(browser_provider(b"https://www.rootz.so/d/a-b_?x=1"), c"");
-        assert_eq!(
-            browser_provider(b"https://archive.org/details/a.b"),
-            c"archive"
-        );
-        assert_eq!(browser_provider(b"https://archive.org/details/a..b"), c"");
-        assert_eq!(
-            browser_provider(
-                b"https://rapidgator.net/file/0123456789abcdef0123456789abcdef/Game%20Name.html"
-            ),
-            c"rapidgator"
-        );
-        assert_eq!(
-            browser_provider(
-                b"https://rapidgator.net/file/0123456789abcdef0123456789abcdef/Game%2fName.html"
-            ),
-            c""
-        );
-    }
-
-    #[test]
-    fn provider_pages_cover_new_hosts_and_named_pages() {
-        for (url, provider) in [
-            (b"https://sharer.sh/4tWYZkY".as_slice(), c"sharer"),
-            (b"https://sharer.sh/oltom0X", c"sharer"),
-            (b"https://sharer.sh/status", c""),
-            (b"https://sharer.sh/report", c""),
-            (b"https://sharer.sh/api/v1/download-grants", c""),
-            (b"https://gofile.io/d/5ee5EnOb", c"gofile"),
-            (b"https://gofile.io/d/", c""),
-            (b"https://datavaults.co/031dx2d6gmvo", c"datavaults"),
-            (b"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat", c"datavaults"),
-            (b"https://datavaults.co/031dx2d6gmvo/a/b.exfat", c""),
-            (
-                b"https://filekeeper.net/7qfq2jpsh9r3/Grand_Theft_Auto_VI_[PPSA38500]_[v01.002]-[PSPKG.com].pkg",
-                c"filekeeper",
-            ),
-            (b"https://filekeeper.net/images/FileKeeper.png", c""),
-            (b"https://filekeeper.net/download", c"filekeeper"),
-            (b"https://datanodes.to/adhdtiorsk26/CODENAME-VICE-Compressed.7z", c"datanodes"),
-            (b"https://datanodes.co/adhdtiorsk26", c"datanodes"),
-            (b"https://datanodes.to/download", c""),
-            (b"https://akirabox.com/2WVGrvXyMGkx/file", c"akirabox"),
-            (b"https://akirabox.to/dkD3Y2vPozLQ/file", c"akirabox"),
-            (b"https://vik1ngfile.site/f/54VHFcPHGM", c"vikingfile"),
-            (b"https://vik1ngf1le.online/f/54VHFcPHGM", c"vikingfile"),
-            (b"https://rootz.so/d/10DTs0", c"rootz"),
-            // FFDL redirects straight to a file; it is not a page.
-            (b"https://ffdl.cybar.to/vpm9prasjrr9", c""),
-        ] {
-            assert_eq!(browser_provider(url), provider, "{}", String::from_utf8_lossy(url));
+    fn provider_urls_stay_bound_to_their_page_rules() {
+        // routes preserve provider specific page rules
+        {
+            assert_eq!(browser_provider(b"https://www.rootz.so/d/a-b_"), c"rootz");
+            assert_eq!(browser_provider(b"https://www.rootz.so/d/a-b_?x=1"), c"");
+            assert_eq!(
+                browser_provider(b"https://archive.org/details/a.b"),
+                c"archive"
+            );
+            assert_eq!(browser_provider(b"https://archive.org/details/a..b"), c"");
+            assert_eq!(
+                browser_provider(
+                    b"https://rapidgator.net/file/0123456789abcdef0123456789abcdef/Game%20Name.html"
+                ),
+                c"rapidgator"
+            );
+            assert_eq!(
+                browser_provider(
+                    b"https://rapidgator.net/file/0123456789abcdef0123456789abcdef/Game%2fName.html"
+                ),
+                c""
+            );
         }
-    }
-
-    #[test]
-    fn provider_landings_and_redirectors_stay_bound_to_their_page() {
-        assert!(same_provider_page(
-            b"https://datanodes.to/adhdtiorsk26",
-            b"https://datanodes.to/download"
-        ));
-        assert!(same_provider_page(
-            b"https://filekeeper.net/7qfq2jpsh9r3/Game.pkg",
-            b"https://filekeeper.net/download"
-        ));
-        assert!(same_provider_page(
-            b"https://akirabox.com/k0emb954lGVb/file",
-            b"https://akirabox.to/k0emb954lGVb/file"
-        ));
-        assert!(!same_provider_page(
-            b"https://datanodes.to/adhdtiorsk26",
-            b"https://filekeeper.net/download"
-        ));
-        assert!(!same_provider_page(
-            b"https://datanodes.to/adhdtiorsk26",
-            b"https://datanodes.to/download/other"
-        ));
-        assert!(!same_provider_page(
-            b"https://example.com/a",
-            b"https://example.com/download"
-        ));
-        assert!(redirector_route(
-            b"https://ffdl.cybar.to/vpm9prasjrr9",
-            b"https://ts.buzzheavier.com/d/vpm9prasjrr9?v=token"
-        ));
-        assert!(!redirector_route(
-            b"https://ffdl.cybar.to/vpm9prasjrr9",
-            b"https://ts.buzzheavier.com/d/otherfile000?v=token"
-        ));
-        assert!(!redirector_route(
-            b"https://ffdl.cybar.to/vpm9prasjrr9",
-            b"https://buzzheavier.com.evil.to/d/vpm9prasjrr9"
-        ));
-    }
-
-    #[test]
-    fn decoding_preserves_percent_policy() {
-        assert_eq!(
-            percent_decode(b"x%2Fy+q.pkg", false, 16).unwrap(),
-            b"x/y+q.pkg"
-        );
-        assert_eq!(percent_decode(b"x%z.pkg", false, 16).unwrap(), b"x%z.pkg");
-        assert!(percent_decode(b"x%z.pkg", true, 16).is_none());
-        assert!(percent_decode(b"x%00y.pkg", false, 16).is_none());
+        // provider pages cover new hosts and named pages
+        {
+            for (url, provider) in [
+                (b"https://sharer.sh/4tWYZkY".as_slice(), c"sharer"),
+                (b"https://sharer.sh/oltom0X", c"sharer"),
+                (b"https://sharer.sh/status", c""),
+                (b"https://sharer.sh/report", c""),
+                (b"https://sharer.sh/api/v1/download-grants", c""),
+                (b"https://gofile.io/d/5ee5EnOb", c"gofile"),
+                (b"https://gofile.io/d/", c""),
+                (b"https://datavaults.co/031dx2d6gmvo", c"datavaults"),
+                (b"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat", c"datavaults"),
+                (b"https://datavaults.co/031dx2d6gmvo/a/b.exfat", c""),
+                (
+                    b"https://filekeeper.net/7qfq2jpsh9r3/Grand_Theft_Auto_VI_[PPSA38500]_[v01.002]-[PSPKG.com].pkg",
+                    c"filekeeper",
+                ),
+                (b"https://filekeeper.net/images/FileKeeper.png", c""),
+                (b"https://filekeeper.net/download", c"filekeeper"),
+                (b"https://datanodes.to/adhdtiorsk26/CODENAME-VICE-Compressed.7z", c"datanodes"),
+                (b"https://datanodes.co/adhdtiorsk26", c"datanodes"),
+                (b"https://datanodes.to/download", c""),
+                (b"https://akirabox.com/2WVGrvXyMGkx/file", c"akirabox"),
+                (b"https://akirabox.to/dkD3Y2vPozLQ/file", c"akirabox"),
+                (b"https://vik1ngfile.site/f/54VHFcPHGM", c"vikingfile"),
+                (b"https://vik1ngf1le.online/f/54VHFcPHGM", c"vikingfile"),
+                (b"https://rootz.so/d/10DTs0", c"rootz"),
+                // FFDL redirects straight to a file; it is not a page.
+                (b"https://ffdl.cybar.to/vpm9prasjrr9", c""),
+            ] {
+                assert_eq!(browser_provider(url), provider, "{}", String::from_utf8_lossy(url));
+            }
+        }
+        // provider landings and redirectors stay bound to their page
+        {
+            assert!(same_provider_page(
+                b"https://datanodes.to/adhdtiorsk26",
+                b"https://datanodes.to/download"
+            ));
+            assert!(same_provider_page(
+                b"https://filekeeper.net/7qfq2jpsh9r3/Game.pkg",
+                b"https://filekeeper.net/download"
+            ));
+            assert!(same_provider_page(
+                b"https://akirabox.com/k0emb954lGVb/file",
+                b"https://akirabox.to/k0emb954lGVb/file"
+            ));
+            assert!(!same_provider_page(
+                b"https://datanodes.to/adhdtiorsk26",
+                b"https://filekeeper.net/download"
+            ));
+            assert!(!same_provider_page(
+                b"https://datanodes.to/adhdtiorsk26",
+                b"https://datanodes.to/download/other"
+            ));
+            assert!(!same_provider_page(
+                b"https://example.com/a",
+                b"https://example.com/download"
+            ));
+            assert!(redirector_route(
+                b"https://ffdl.cybar.to/vpm9prasjrr9",
+                b"https://ts.buzzheavier.com/d/vpm9prasjrr9?v=token"
+            ));
+            assert!(!redirector_route(
+                b"https://ffdl.cybar.to/vpm9prasjrr9",
+                b"https://ts.buzzheavier.com/d/otherfile000?v=token"
+            ));
+            assert!(!redirector_route(
+                b"https://ffdl.cybar.to/vpm9prasjrr9",
+                b"https://buzzheavier.com.evil.to/d/vpm9prasjrr9"
+            ));
+        }
     }
 }

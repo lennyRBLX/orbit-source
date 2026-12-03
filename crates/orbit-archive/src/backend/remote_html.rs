@@ -905,28 +905,30 @@ mod tests {
     }
 
     #[test]
-    fn structured_sizes_are_exact_and_text_units_are_estimates() {
-        assert!(size_value(b"43123456789", true).unwrap().exact);
-        let size = size_value(b"42.25 GiB", false).unwrap();
-        assert_eq!(size.bytes, 45_365_592_064);
-        assert!(!size.exact);
-        assert!(size_value(b"1,200 GB", false).is_none());
-        assert!(size_value(b"3 MB/s", false).is_none());
-    }
-
-    #[test]
-    fn equal_rank_disagreements_are_ambiguous_until_more_precise_evidence() {
-        let mut file = FileMetadata::EMPTY;
-        let mut choice = Choice::default();
-        choice.offer(&mut file, b"File size: 1 MB", 3, false, false);
-        choice.offer(&mut file, b"File size: 2 MB", 3, false, false);
-        assert!(choice.ambiguous);
-        choice.offer(&mut file, b"999 GB upload limit", 3, false, false);
-        assert_eq!(file.candidate_count, 2);
-        choice.offer(&mut file, b"999999", 2, true, true);
-        choice.write(&mut file);
-        assert!(file.status == Status::Found);
-        assert_eq!(file.size, 999999);
-        assert!(file.exact);
+    fn page_sizes_rank_exact_evidence_above_estimates() {
+        // structured sizes are exact and text units are estimates
+        {
+            assert!(size_value(b"43123456789", true).unwrap().exact);
+            let size = size_value(b"42.25 GiB", false).unwrap();
+            assert_eq!(size.bytes, 45_365_592_064);
+            assert!(!size.exact);
+            assert!(size_value(b"1,200 GB", false).is_none());
+            assert!(size_value(b"3 MB/s", false).is_none());
+        }
+        // equal rank disagreements are ambiguous until more precise evidence
+        {
+            let mut file = FileMetadata::EMPTY;
+            let mut choice = Choice::default();
+            choice.offer(&mut file, b"File size: 1 MB", 3, false, false);
+            choice.offer(&mut file, b"File size: 2 MB", 3, false, false);
+            assert!(choice.ambiguous);
+            choice.offer(&mut file, b"999 GB upload limit", 3, false, false);
+            assert_eq!(file.candidate_count, 2);
+            choice.offer(&mut file, b"999999", 2, true, true);
+            choice.write(&mut file);
+            assert!(file.status == Status::Found);
+            assert_eq!(file.size, 999999);
+            assert!(file.exact);
+        }
     }
 }

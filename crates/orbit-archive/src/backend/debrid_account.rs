@@ -797,48 +797,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_validation_accepts_only_the_existing_token_alphabet_and_length() {
-        assert!(valid_key(c"1234567890-ab_.="));
-        assert!(!valid_key(c"short"));
-        assert!(!valid_key(c"1234567890-ab:cd"));
-        assert!(!valid_key(c"1234567890-ab\ncd"));
-    }
-
-    #[test]
-    fn host_coverage_uses_the_most_specific_domain_on_a_label_boundary() {
-        let hosts = Hosts {
-            community: vec![
-                Domain {
-                    name: c"example.test".to_owned(),
-                    host: Host {
-                        available: true,
-                        limit: 0,
+    fn debrid_covers_specific_hosts_until_the_daily_limit() {
+        // host coverage uses the most specific domain on a label boundary
+        {
+            let hosts = Hosts {
+                community: vec![
+                    Domain {
+                        name: c"example.test".to_owned(),
+                        host: Host {
+                            available: true,
+                            limit: 0,
+                        },
                     },
-                },
-                Domain {
-                    name: c"off.example.test".to_owned(),
-                    host: Host {
-                        available: false,
-                        limit: 0,
+                    Domain {
+                        name: c"off.example.test".to_owned(),
+                        host: Host {
+                            available: false,
+                            limit: 0,
+                        },
                     },
-                },
-            ],
-            ..Hosts::default()
-        };
-        assert!(hosts.cover(b"example.test"));
-        assert!(hosts.cover(b"other.example.test"));
-        assert!(!hosts.cover(b"notexample.test"));
-        assert!(!hosts.cover(b"example.test.attacker.test"));
-        assert!(!hosts.cover(b"sub.off.example.test"));
-        assert_eq!(bare_domain(b"WwW.archive.org"), b"archive.org");
-    }
-
-    #[test]
-    fn daily_limits_require_reported_usage_below_the_cap() {
-        assert!(quota(None, None));
-        assert!(quota(Some(0), None));
-        assert!(quota(Some(1024), Some(1023)));
-        assert!(!quota(Some(1024), None));
-        assert!(!quota(Some(1024), Some(1024)));
+                ],
+                ..Hosts::default()
+            };
+            assert!(hosts.cover(b"example.test"));
+            assert!(hosts.cover(b"other.example.test"));
+            assert!(!hosts.cover(b"notexample.test"));
+            assert!(!hosts.cover(b"example.test.attacker.test"));
+            assert!(!hosts.cover(b"sub.off.example.test"));
+            assert_eq!(bare_domain(b"WwW.archive.org"), b"archive.org");
+        }
+        // daily limits require reported usage below the cap
+        {
+            assert!(quota(None, None));
+            assert!(quota(Some(0), None));
+            assert!(quota(Some(1024), Some(1023)));
+            assert!(!quota(Some(1024), None));
+            assert!(!quota(Some(1024), Some(1024)));
+        }
     }
 }

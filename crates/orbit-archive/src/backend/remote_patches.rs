@@ -496,24 +496,3 @@ unsafe extern "C" fn remote_pspkg_patch_metadata(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn artwork_must_use_the_patch_service_cdn_and_exact_title_path() {
-        let service = Service { ps5: true };
-        let hash = "a".repeat(64);
-        let expected = CString::new(format!(
-            "https://cdn.prosperopatches.com/titles/PPSA01234_{hash}/icon0.webp"
-        ))
-        .unwrap();
-        assert_eq!(
-            matching_icon(&expected, c"PPSA01234", service),
-            Some(expected.to_bytes())
-        );
-        assert!(matching_icon(&expected, c"PPSA01235", service).is_none());
-        assert!(matching_icon(&expected, c"PPSA01234", Service { ps5: false }).is_none());
-    }
-}

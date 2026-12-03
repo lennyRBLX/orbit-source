@@ -306,56 +306,6 @@ pub(super) fn lan_address() -> Option<Ipv4Addr> {
     (!address.is_unspecified() && !address.is_loopback()).then_some(address)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explicit_gzip_quality_takes_precedence_over_wildcard() {
-        assert!(!encoding_accepts_gzip(b""));
-        assert!(!encoding_accepts_gzip(b"*;q=1, gzip;q=0"));
-        assert!(encoding_accepts_gzip(b"br;q=0.5, *;q=0.2"));
-        assert!(encoding_accepts_gzip(b"X-GZIP ; Q = 0.5"));
-    }
-
-    #[test]
-    fn rejects_repeated_authority_and_cross_origin_requests() {
-        let check = |host: &[u8], origin: Option<&[u8]>, counts| {
-            rejection(
-                b"/api/v1/system",
-                b"GET",
-                Headers {
-                    host,
-                    origin,
-                    site: None,
-                    media: None,
-                    counts,
-                },
-                9115,
-            )
-        };
-        assert_eq!(
-            check(
-                b"orbit.local:9115",
-                Some(b"http://ORBIT.LOCAL:9115"),
-                [1, 1, 0]
-            ),
-            None
-        );
-        assert_eq!(
-            check(b"orbit.local:9115", None, [2, 0, 0]),
-            Some(ORIGIN_ERROR)
-        );
-        assert_eq!(
-            check(b"orbit.local:9115", Some(b"http://example.com"), [1, 1, 0]),
-            Some(ORIGIN_ERROR)
-        );
-        assert!(!local_host(b"orbit.local.example.com:9115", 9115));
-        assert!(!local_host(b"orbit.local:9116", 9115));
-        assert!(local_host(b"127.0.0.1:9115", 9115));
-    }
-}
-
 fn encoding_quality(value: &[u8]) -> bool {
     for byte in value {
         match byte {

@@ -1032,44 +1032,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleans_exfat_names_and_shortens_at_utf8_boundaries() {
-        assert_eq!(
-            clean_name(b"foo/bar\\..  exam..ple:*?.ZIP. ", 150),
-            b"exam.ple___.ZIP"
-        );
-        let name = format!("{}.rar", "é".repeat(100));
-        let shortened = clean_name(name.as_bytes(), FILENAME_LIMIT);
-        assert_eq!(shortened.len(), FILENAME_LIMIT);
-        assert!(std::str::from_utf8(&shortened).unwrap().ends_with(".rar"));
-        assert_eq!(clean_name(b"game.rar", 2), b"ga");
-    }
-
-    #[test]
-    fn preserves_parts_images_and_persisted_link_ids() {
-        assert_eq!(classification(b"game.PART02.RAR"), (c"", c"File"));
-        assert_eq!(classification(b"game.rar"), (c"rar", c"Unknown"));
-        assert_eq!(classification(b"game.ffpfs"), (c"", c"FFPFS"));
-        assert_eq!(classification(b"game.fpkg"), (c"", c"FPKG"));
-        assert_eq!(
-            link_id(c"https://example.com/file.pkg"),
-            b"link-2cfd9055038bd277"
-        );
-    }
-
-    #[test]
-    fn provider_pages_keep_a_valid_link_identity_for_torbox_and_direct_fallback() {
-        for page in [
-            c"https://vik1ngf1le.online/f/kktIQt2AM6",
-            c"https://akirabox.to/k0emb954lGVb/file",
-        ] {
-            let mut release = page_release(page).expect("supported provider page");
-            set(&mut release.filename, b"CODENAME-VICE-Compressed.7z");
-            set(&mut release.title, b"CODENAME-VICE-Compressed.7z");
-            classify_release(&mut release);
-            assert!(valid_release(&release));
-            assert_eq!(release.size, 0);
+    fn links_keep_their_identity_and_clean_exfat_names() {
+        // preserves parts images and persisted link ids
+        {
+            assert_eq!(classification(b"game.PART02.RAR"), (c"", c"File"));
+            assert_eq!(classification(b"game.rar"), (c"rar", c"Unknown"));
+            assert_eq!(classification(b"game.ffpfs"), (c"", c"FFPFS"));
+            assert_eq!(classification(b"game.fpkg"), (c"", c"FPKG"));
+            assert_eq!(
+                link_id(c"https://example.com/file.pkg"),
+                b"link-2cfd9055038bd277"
+            );
         }
-        assert!(page_release(c"https://example.com/f/kktIQt2AM6").is_none());
-        assert!(page_release(c"https://akirabox.to/k0emb954lGVb/file#bad").is_none());
+        // provider pages keep a valid link identity for torbox and direct fallback
+        {
+            for page in [
+                c"https://vik1ngf1le.online/f/kktIQt2AM6",
+                c"https://akirabox.to/k0emb954lGVb/file",
+            ] {
+                let mut release = page_release(page).expect("supported provider page");
+                set(&mut release.filename, b"CODENAME-VICE-Compressed.7z");
+                set(&mut release.title, b"CODENAME-VICE-Compressed.7z");
+                classify_release(&mut release);
+                assert!(valid_release(&release));
+                assert_eq!(release.size, 0);
+            }
+            assert!(page_release(c"https://example.com/f/kktIQt2AM6").is_none());
+            assert!(page_release(c"https://akirabox.to/k0emb954lGVb/file#bad").is_none());
+        }
+        // cleans exfat names and shortens at utf8 boundaries
+        {
+            assert_eq!(
+                clean_name(b"foo/bar\\..  exam..ple:*?.ZIP. ", 150),
+                b"exam.ple___.ZIP"
+            );
+            let name = format!("{}.rar", "é".repeat(100));
+            let shortened = clean_name(name.as_bytes(), FILENAME_LIMIT);
+            assert_eq!(shortened.len(), FILENAME_LIMIT);
+            assert!(std::str::from_utf8(&shortened).unwrap().ends_with(".rar"));
+            assert_eq!(clean_name(b"game.rar", 2), b"ga");
+        }
     }
 }

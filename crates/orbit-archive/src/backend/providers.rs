@@ -298,6 +298,12 @@ fn generated_route(source: &[u8], url: &[u8], expected_name: &[u8]) -> bool {
     }
 
     let akira = source == b"akirabox";
+    if akira
+        && !expected_name.is_empty()
+        && akira_mirror_route(url, host, path, b"", expected_name, 2048)
+    {
+        return true;
+    }
     let gateway = source == b"datanodes" && host == b"tunnel5.dlproxy.uk";
     let allowed = if akira {
         matches!(host, b"akirabox.com" | b"akirabox.to") && path.starts_with(b"/download/")
@@ -736,7 +742,7 @@ fn page_bound_filename(release: &Release) -> Option<Vec<u8>> {
         _ => return None,
     };
     let (id, tail) = split_byte(route, b'/')?;
-    if bound.get(..length) != Some(id) {
+    if bound.get(..length) != Some(id) && !(akira && akira_signed_token(id)) {
         return None;
     }
     let end = tail
@@ -913,13 +919,16 @@ pub(super) fn link_page_capture(release: &Release, url: &CStr) -> bool {
             let Some(token) = page.split(|&b| b == b'/').rev().nth(1) else {
                 return false;
             };
+            if akira_mirror_route(url.to_bytes(), host, path, token, expected, release.filename.len()) {
+                return true;
+            }
             let Some((actual, tail)) = path
                 .strip_prefix(b"/download/")
                 .and_then(|path| split_byte(path, b'/'))
             else {
                 return false;
             };
-            if actual != token {
+            if actual != token && !akira_signed_token(actual) {
                 return false;
             }
             let leaf = tail.split(|&b| b == b'?').next().unwrap_or_default();
@@ -931,6 +940,70 @@ pub(super) fn link_page_capture(release: &Release, url: &CStr) -> bool {
         }
         _ => false,
     }
+}
+
+/// The signed token AkiraBox puts in `/download/<token>/<name>` in place of
+/// the page ID once its redirects finish: long and URL-safe.
+fn akira_signed_token(segment: &[u8]) -> bool {
+    (32..=1024).contains(&segment.len())
+        && segment
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A file host AkiraBox hands its downloads to: a subdomain of its own sites
+/// (not the pages themselves) or signed object storage.
+fn akira_file_host(host: &[u8]) -> bool {
+    let subdomain = |domain: &[u8]| {
+        host.len() > domain.len() + 1
+            && host.ends_with(domain)
+            && host[host.len() - domain.len() - 1] == b'.'
+            && !host.starts_with(b"www.")
+    };
+    subdomain(b"akirabox.com")
+        || subdomain(b"akirabox.to")
+        || subdomain(b"akirabox.xyz")
+        || STORAGE_REGIONS.iter().any(|region| host.ends_with(region))
+        || host.ends_with(b".r2.cloudflarestorage.com")
+}
+
+/// An AkiraBox download served from another host than `/download/<id>/<name>`
+/// on its own site: it must name the same file, by a signed attachment name or
+/// the last path segment, or carry the file's page ID with a matching name.
+/// The capture still checks the file's size before queueing it.
+fn akira_mirror_route(
+    url: &[u8],
+    host: &[u8],
+    path: &[u8],
+    token: &[u8],
+    expected: &[u8],
+    cap: usize,
+) -> bool {
+    if !akira_file_host(host)
+        || url.contains(&b'#')
+        || !printable_url(url)
+        || !host
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return false;
+    }
+    let matches = |name: &[u8]| expected.is_empty() || same_file_name(expected, name);
+    if let Some(name) = disposition_name(url, cap) {
+        return matches(&name);
+    }
+    let body = path[1..].split(|&b| b == b'?').next().unwrap_or_default();
+    if !body.split(|&b| b == b'/').all(decoded_segment) {
+        return false;
+    }
+    let leaf = body.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let Some(name) = decoded_name(leaf, true, cap) else {
+        return false;
+    };
+    // With a known file name the name decides; without one the route must
+    // also carry the page's ID.
+    matches(&name)
+        && (!expected.is_empty() || body.split(|&b| b == b'/').any(|part| part == token))
 }
 
 pub(super) fn link_page_signed_filename(url: &CStr, capacity: usize) -> Option<Vec<u8>> {
@@ -1074,42 +1147,180 @@ unsafe extern "C" fn provider_torbox_url(
 }
 
 #[cfg(test)]
-mod link_page_tests {
+mod tests {
     use super::*;
     use crate::backend::links::page_release;
 
     #[test]
-    fn pasted_provider_pages_accept_only_their_own_generated_route() {
-        let viking = page_release(c"https://vik1ngf1le.online/f/kktIQt2AM6").unwrap();
-        assert!(link_page_capture(
-            &viking,
-            c"https://vik1ngf1le.online/d/kktIQt2AM6/CODENAME-VICE-Compressed.7z"
-        ));
-        assert!(!link_page_capture(
-            &viking,
-            c"https://vik1ngf1le.online/d/AAAAAAAAAA/CODENAME-VICE-Compressed.7z"
-        ));
-        let signed = c"https://orbit.s3.bhs.io.cloud.ovh.net/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key&X-Amz-Date=20261201T000000Z&X-Amz-SignedHeaders=host&X-Amz-Signature=abc&response-content-disposition=attachment%3B%20filename%3D%22CODENAME-VICE-Compressed.7z%22";
-        assert!(link_page_capture(&viking, signed));
-        assert_eq!(
-            link_page_signed_filename(signed, 256).as_deref(),
-            Some(b"CODENAME-VICE-Compressed.7z".as_slice())
-        );
-        let akira = page_release(c"https://akirabox.to/k0emb954lGVb/file").unwrap();
-        assert!(link_page_capture(
-            &akira,
-            c"https://akirabox.to/download/k0emb954lGVb/CODENAME-VICE-Compressed.7z"
-        ));
-        assert!(!link_page_capture(
-            &akira,
-            c"https://akirabox.to/download/AAAAAAAAAAAA/CODENAME-VICE-Compressed.7z"
-        ));
-    }
-}
+    fn provider_routes_stay_on_their_provider_and_never_the_page() {
+        // pasted provider pages accept only their own generated route
+        {
+            let viking = page_release(c"https://vik1ngf1le.online/f/kktIQt2AM6").unwrap();
+            assert!(link_page_capture(
+                &viking,
+                c"https://vik1ngf1le.online/d/kktIQt2AM6/CODENAME-VICE-Compressed.7z"
+            ));
+            assert!(!link_page_capture(
+                &viking,
+                c"https://vik1ngf1le.online/d/AAAAAAAAAA/CODENAME-VICE-Compressed.7z"
+            ));
+            let signed = c"https://orbit.s3.bhs.io.cloud.ovh.net/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key&X-Amz-Date=20261201T000000Z&X-Amz-SignedHeaders=host&X-Amz-Signature=abc&response-content-disposition=attachment%3B%20filename%3D%22CODENAME-VICE-Compressed.7z%22";
+            assert!(link_page_capture(&viking, signed));
+            assert_eq!(
+                link_page_signed_filename(signed, 256).as_deref(),
+                Some(b"CODENAME-VICE-Compressed.7z".as_slice())
+            );
+            let akira = page_release(c"https://akirabox.to/k0emb954lGVb/file").unwrap();
+            assert!(link_page_capture(
+                &akira,
+                c"https://akirabox.to/download/k0emb954lGVb/CODENAME-VICE-Compressed.7z"
+            ));
+            assert!(!link_page_capture(
+                &akira,
+                c"https://akirabox.to/download/AAAAAAAAAAAA/CODENAME-VICE-Compressed.7z"
+            ));
+        }
+        // captured routes are never the page itself
+        {
+            let datavaults = locator(
+                b"datavaults",
+                b"https://datavaults.co/031dx2d6gmvo",
+                b"PPSA03190",
+                b"PPSA03190.exfat",
+            );
+            assert!(!captures(
+                &datavaults,
+                c"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat"
+            ));
+            assert!(!captures(
+                &datavaults,
+                c"https://datavaults.co/031dx2d6gmvo"
+            ));
+            assert!(captures(
+                &datavaults,
+                c"https://s3.datavaults.co:183/d/abcdefghijkl0123/PPSA03190.exfat"
+            ));
+            assert!(captures(
+                &datavaults,
+                c"https://datavaults.co/d/abcdefghijkl0123/PPSA03190.exfat"
+            ));
+            assert!(!captures(
+                &datavaults,
+                c"https://s3.datavaults.co/d/abcdefghijkl0123/Other.exfat"
+            ));
+            assert!(!captures(
+                &datavaults,
+                c"https://datavaults.co.evil.to/d/abcdefghijkl0123/PPSA03190.exfat"
+            ));
 
-#[cfg(test)]
-mod hosted_tests {
-    use super::*;
+            let datanodes = locator(
+                b"datanodes",
+                b"https://datanodes.to/p67rpqj70uly",
+                b"PPSA38500",
+                b"CODENAME-VICE.7z",
+            );
+            assert!(!captures(
+                &datanodes,
+                c"https://datanodes.to/p67rpqj70uly/CODENAME-VICE.7z"
+            ));
+            assert!(captures(
+                &datanodes,
+                c"https://dl3.datanodes.to/files/abcdef/CODENAME-VICE.7z"
+            ));
+        }
+        // hosted routes stay on their provider
+        {
+            let name = b"Grand_Theft_Auto_VI_[PPSA38500]_[v01.002]-[PSPKG.com].pkg";
+            let filekeeper = locator(
+                b"filekeeper",
+                b"https://filekeeper.net/7qfq2jpsh9r3",
+                b"PPSA38500",
+                name,
+            );
+            assert!(captures(
+                &filekeeper,
+                c"https://fs3.filekeeper.net/d/abcdef0123456789/Grand_Theft_Auto_VI_%5BPPSA38500%5D_%5Bv01.002%5D-%5BPSPKG.com%5D.pkg"
+            ));
+            assert!(!captures(&filekeeper, c"https://filekeeper.net/download"));
+            assert!(!captures(
+                &filekeeper,
+                c"https://www.filekeeper.net/d/abcdef0123456789/Grand_Theft_Auto_VI_%5BPPSA38500%5D_%5Bv01.002%5D-%5BPSPKG.com%5D.pkg"
+            ));
+
+            let gofile = locator(
+                b"gofile",
+                b"https://gofile.io/d/5ee5EnOb",
+                b"PPSA38500",
+                b"CODENAME-VICE.7z",
+            );
+            assert!(captures(
+                &gofile,
+                c"https://store7.gofile.io/download/web/0a1b2c3d-4e5f-6789-abcd-ef0123456789/CODENAME-VICE.7z"
+            ));
+            assert!(!captures(
+                &gofile,
+                c"https://api.gofile.io/download/web/0a1b2c3d/CODENAME-VICE.7z"
+            ));
+            assert!(!captures(&gofile, c"https://gofile.io/d/5ee5EnOb"));
+
+            let sharer = locator(
+                b"sharer",
+                b"https://sharer.sh/4tWYZkY",
+                b"PPSA38500",
+                b"13_DLCs_Scene[PSPKG.com].zip",
+            );
+            assert!(captures(
+                &sharer,
+                c"https://dl.sharer.sh/f/4tWYZkY/abcdef0123456789?expires=1"
+            ));
+            assert!(!captures(&sharer, c"https://dl.sharer.sh/"));
+            assert!(!captures(&sharer, c"https://sharer.sh/4tWYZkY"));
+            assert!(!captures(
+                &sharer,
+                c"https://status.sharer.sh/incidents/1234"
+            ));
+
+            let rootz = locator(
+                b"rootz",
+                b"https://rootz.so/d/10DTs0",
+                b"PPSA21022",
+                b"PPSA21022 backport files.zip",
+            );
+            assert!(captures(
+                &rootz,
+                c"https://rootz.so/api/files/proxy-download/10DTs0"
+            ));
+            assert!(captures(
+                &rootz,
+                c"https://rootz.so/api/files/proxy-download/0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+            ));
+            assert!(!captures(
+                &rootz,
+                c"https://rootz.so/api/files/proxy-download/10MEZU"
+            ));
+            assert!(!captures(&rootz, c"https://rootz.so/d/10DTs0"));
+        }
+        // unnamed hosted captures take the route name
+        {
+            let mut gofile = locator(
+                b"gofile",
+                b"https://gofile.io/d/5ee5EnOb",
+                b"PPSA38500",
+                b"",
+            );
+            gofile.filename[0] = 0;
+            assert!(captures(
+                &gofile,
+                c"https://store7.gofile.io/download/web/0a1b2c3d/CODENAME-VICE.7z"
+            ));
+            let mut sharer = locator(b"sharer", b"https://sharer.sh/4tWYZkY", b"PPSA38500", b"");
+            sharer.filename[0] = 0;
+            assert!(!captures(
+                &sharer,
+                c"https://dl.sharer.sh/f/4tWYZkY/abcdef0123456789"
+            ));
+        }
+    }
 
     fn locator(source: &[u8], page: &[u8], title: &[u8], name: &[u8]) -> Release {
         let mut release = Release::empty();
@@ -1127,200 +1338,6 @@ mod hosted_tests {
         capture_url(release, url, false)
     }
 
-    #[test]
-    fn akirabox_mirror_accepts_its_own_name_for_the_same_file() {
-        let akira = locator(
-            b"akirabox",
-            b"https://akirabox.to/N2p3D0r5p3Ma/file",
-            b"PPSA38500",
-            b"GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes [PSPKG.com].pkg",
-        );
-        assert!(captures(
-            &akira,
-            c"https://akirabox.to/download/N2p3D0r5p3Ma/GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg"
-        ));
-        assert!(!captures(
-            &akira,
-            c"https://akirabox.to/download/N2p3D0r5p3Ma/GTA_VI_Ultimate_PPSA38500_01.001.000.pkg"
-        ));
-    }
-
-    #[test]
-    fn handoff_providers_use_the_browser() {
-        for source in [
-            b"datavaults".as_slice(),
-            b"filekeeper",
-            b"rootz",
-            b"sharer",
-            b"gofile",
-        ] {
-            assert!(browser_source(source));
-        }
-        let page = locator(
-            b"datavaults",
-            b"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat",
-            b"PPSA03190",
-            b"PPSA03190.exfat",
-        );
-        assert!(browser_supported(&page, false));
-        assert_eq!(link_url(&page, false), text(&page.browser_url));
-        let wrong = locator(
-            b"sharer",
-            b"https://gofile.io/d/5ee5EnOb",
-            b"PPSA03190",
-            b"PPSA03190.exfat",
-        );
-        assert!(!browser_supported(&wrong, false));
-    }
-
-    #[test]
-    fn captured_routes_are_never_the_page_itself() {
-        let datavaults = locator(
-            b"datavaults",
-            b"https://datavaults.co/031dx2d6gmvo",
-            b"PPSA03190",
-            b"PPSA03190.exfat",
-        );
-        assert!(!captures(
-            &datavaults,
-            c"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat"
-        ));
-        assert!(!captures(
-            &datavaults,
-            c"https://datavaults.co/031dx2d6gmvo"
-        ));
-        assert!(captures(
-            &datavaults,
-            c"https://s3.datavaults.co:183/d/abcdefghijkl0123/PPSA03190.exfat"
-        ));
-        assert!(captures(
-            &datavaults,
-            c"https://datavaults.co/d/abcdefghijkl0123/PPSA03190.exfat"
-        ));
-        assert!(!captures(
-            &datavaults,
-            c"https://s3.datavaults.co/d/abcdefghijkl0123/Other.exfat"
-        ));
-        assert!(!captures(
-            &datavaults,
-            c"https://datavaults.co.evil.to/d/abcdefghijkl0123/PPSA03190.exfat"
-        ));
-
-        let datanodes = locator(
-            b"datanodes",
-            b"https://datanodes.to/p67rpqj70uly",
-            b"PPSA38500",
-            b"CODENAME-VICE.7z",
-        );
-        assert!(!captures(
-            &datanodes,
-            c"https://datanodes.to/p67rpqj70uly/CODENAME-VICE.7z"
-        ));
-        assert!(captures(
-            &datanodes,
-            c"https://dl3.datanodes.to/files/abcdef/CODENAME-VICE.7z"
-        ));
-    }
-
-    #[test]
-    fn hosted_routes_stay_on_their_provider() {
-        let name = b"Grand_Theft_Auto_VI_[PPSA38500]_[v01.002]-[PSPKG.com].pkg";
-        let filekeeper = locator(
-            b"filekeeper",
-            b"https://filekeeper.net/7qfq2jpsh9r3",
-            b"PPSA38500",
-            name,
-        );
-        assert!(captures(
-            &filekeeper,
-            c"https://fs3.filekeeper.net/d/abcdef0123456789/Grand_Theft_Auto_VI_%5BPPSA38500%5D_%5Bv01.002%5D-%5BPSPKG.com%5D.pkg"
-        ));
-        assert!(!captures(&filekeeper, c"https://filekeeper.net/download"));
-        assert!(!captures(
-            &filekeeper,
-            c"https://www.filekeeper.net/d/abcdef0123456789/Grand_Theft_Auto_VI_%5BPPSA38500%5D_%5Bv01.002%5D-%5BPSPKG.com%5D.pkg"
-        ));
-
-        let gofile = locator(
-            b"gofile",
-            b"https://gofile.io/d/5ee5EnOb",
-            b"PPSA38500",
-            b"CODENAME-VICE.7z",
-        );
-        assert!(captures(
-            &gofile,
-            c"https://store7.gofile.io/download/web/0a1b2c3d-4e5f-6789-abcd-ef0123456789/CODENAME-VICE.7z"
-        ));
-        assert!(!captures(
-            &gofile,
-            c"https://api.gofile.io/download/web/0a1b2c3d/CODENAME-VICE.7z"
-        ));
-        assert!(!captures(&gofile, c"https://gofile.io/d/5ee5EnOb"));
-
-        let sharer = locator(
-            b"sharer",
-            b"https://sharer.sh/4tWYZkY",
-            b"PPSA38500",
-            b"13_DLCs_Scene[PSPKG.com].zip",
-        );
-        assert!(captures(
-            &sharer,
-            c"https://dl.sharer.sh/f/4tWYZkY/abcdef0123456789?expires=1"
-        ));
-        assert!(!captures(&sharer, c"https://dl.sharer.sh/"));
-        assert!(!captures(&sharer, c"https://sharer.sh/4tWYZkY"));
-        assert!(!captures(
-            &sharer,
-            c"https://status.sharer.sh/incidents/1234"
-        ));
-
-        let rootz = locator(
-            b"rootz",
-            b"https://rootz.so/d/10DTs0",
-            b"PPSA21022",
-            b"PPSA21022 backport files.zip",
-        );
-        assert!(captures(
-            &rootz,
-            c"https://rootz.so/api/files/proxy-download/10DTs0"
-        ));
-        assert!(captures(
-            &rootz,
-            c"https://rootz.so/api/files/proxy-download/0a1b2c3d-4e5f-6789-abcd-ef0123456789"
-        ));
-        assert!(!captures(
-            &rootz,
-            c"https://rootz.so/api/files/proxy-download/10MEZU"
-        ));
-        assert!(!captures(&rootz, c"https://rootz.so/d/10DTs0"));
-    }
-
-    #[test]
-    fn unnamed_hosted_captures_take_the_route_name() {
-        let mut gofile = locator(
-            b"gofile",
-            b"https://gofile.io/d/5ee5EnOb",
-            b"PPSA38500",
-            b"",
-        );
-        gofile.filename[0] = 0;
-        assert!(captures(
-            &gofile,
-            c"https://store7.gofile.io/download/web/0a1b2c3d/CODENAME-VICE.7z"
-        ));
-        let mut sharer = locator(b"sharer", b"https://sharer.sh/4tWYZkY", b"PPSA38500", b"");
-        sharer.filename[0] = 0;
-        assert!(!captures(
-            &sharer,
-            c"https://dl.sharer.sh/f/4tWYZkY/abcdef0123456789"
-        ));
-    }
-}
-
-#[cfg(test)]
-mod connection_tests {
-    use super::*;
-
     fn release(source: &[u8], page: &[u8], url: &[u8]) -> Release {
         let mut release = Release::empty();
         set(&mut release.source, source);
@@ -1330,22 +1347,118 @@ mod connection_tests {
     }
 
     #[test]
-    fn uses_each_providers_recommended_connections() {
-        assert_eq!(recommended_connections(&release(b"vikingfile", b"", b""), false), 4);
-        assert_eq!(recommended_connections(&release(b"1fichier", b"", b""), false), 1);
-        assert_eq!(
-            recommended_connections(&release(b"remote", b"https://akirabox.to/abc/file", b""), false),
-            8
-        );
-        assert_eq!(
-            recommended_connections(&release(b"pspkg", b"", b"https://cdn1.vik1ngf1le.online/d/x"), false),
-            4
-        );
-        assert_eq!(
-            recommended_connections(&release(b"link", b"", b"https://example.com/game.pkg"), false),
-            DEFAULT_CONNECTIONS
-        );
-        assert_eq!(recommended_connections(&release(b"akirabox", b"", b""), true), 4);
-        assert!(!host_matches(b"notakirabox.to", b"akirabox.to"));
+    fn akirabox_accepts_its_mirrors_signed_routes_and_file_hosts() {
+        // akirabox mirror accepts its own name for the same file
+        {
+            let akira = locator(
+                b"akirabox",
+                b"https://akirabox.to/N2p3D0r5p3Ma/file",
+                b"PPSA38500",
+                b"GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes [PSPKG.com].pkg",
+            );
+            assert!(captures(
+                &akira,
+                c"https://akirabox.to/download/N2p3D0r5p3Ma/GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg"
+            ));
+            assert!(!captures(
+                &akira,
+                c"https://akirabox.to/download/N2p3D0r5p3Ma/GTA_VI_Ultimate_PPSA38500_01.001.000.pkg"
+            ));
+        }
+        // akirabox accepts its signed download route
+        {
+            let akira = locator(
+                b"akirabox",
+                b"https://akirabox.com/LJlGnZ71AG15/file",
+                b"PPSA27158",
+                b"[DLPSGAME.COM]-[PPSA27158](01.013)_5.xx_squallsama.rar",
+            );
+            assert!(captures(&akira, AKIRA_SIGNED));
+            assert!(!captures(&akira, AKIRA_SIGNED_OTHER));
+            // A pasted AkiraBox page knows no file name until the route names it.
+            let pasted = crate::backend::links::page_release(c"https://akirabox.com/LJlGnZ71AG15/file").unwrap();
+            assert!(link_page_capture(&pasted, AKIRA_SIGNED));
+        }
+        // akirabox accepts the same file from its file hosts
+        {
+            let akira = locator(
+                b"akirabox",
+                b"https://akirabox.to/N2p3D0r5p3Ma/file",
+                b"PPSA38500",
+                b"GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes [PSPKG.com].pkg",
+            );
+            for url in [
+                c"https://dl3.akirabox.to/N2p3D0r5p3Ma/GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg?expires=99999999999&sig=abc",
+                c"https://eufb.akirabox.xyz/f/GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg",
+                c"https://bucket.r2.cloudflarestorage.com/obj?X-Amz-Signature=abc&response-content-disposition=attachment%3B%20filename%3D%22GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg%22",
+            ] {
+                assert!(captures(&akira, url), "{url:?}");
+            }
+            for url in [
+                // Another file, a static asset, AkiraBox's own pages, other hosts.
+                c"https://dl3.akirabox.to/N2p3D0r5p3Ma/GTA_VI_Ultimate_PPSA38500_01.001.000.pkg",
+                c"https://cdn.akirabox.to/_next/static/chunks/app.js",
+                c"https://www.akirabox.to/GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg",
+                c"https://akirabox.to.evil.test/GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg",
+                c"https://notakirabox.to/GTA_VI_Ultimate_PPSA38500_01.002.001_FW4.XX_ALL_DLCs_ALL_Fixes.pkg",
+            ] {
+                assert!(!captures(&akira, url), "{url:?}");
+            }
+        }
+    }
+
+    /// AkiraBox's download route as the PS5 browser ends at it: an opaque
+    /// signed token instead of the page ID, then the encoded file name.
+    const AKIRA_SIGNED: &CStr = c"https://akirabox.com/download/e1.8NkcTS1rDQ5CY8UKh6XcyhQne167iC4L_mDs-L4qtwXljBYh94oTYD-B0JjsJzsUjsF1-vi9ktVQ9X_rJXKLHNGkSFSHNEIfj2aQXlf3PXfyXhCrq9rCr5s_VsRi2vb0gPJXqdiSvFlwOHgWOYWYMPMCUzg4yCpJ3SIpSxwFaYmk0hUamGwK8KMBW6vwsL1UhP7sFo9qVsJj8qP8Rs11WFGbxfM-wJyn6qyOrme6QGgGEMHGgpsTCm7TfQSEW2jZwc5qj_TZkujGgcqH8wrPnGgdZ1tH0XmelqGXBLe1xWwvHHcBz0EaXMBj-CSgVOhdXCnTBvUPcL70VNOQHnSMaScwmLkQqIAX8TMIrBOaIv7gdUYpGqsOtlSXvuBR54oZvCwgmv2LCYSgKZGY37K0iK-VRgYFZTOSIstHwpr0DzhS4XEFRrWzcYZG/%5BDLPSGAME.COM%5D-%5BPPSA27158%5D%2801.013%29_5.xx_squallsama.rar";
+    const AKIRA_SIGNED_OTHER: &CStr = c"https://akirabox.com/download/e1.8NkcTS1rDQ5CY8UKh6XcyhQne167iC4L_mDs-L4qtwXljBYh94oTYD-B0JjsJzsUjsF1-vi9ktVQ9X_rJXKLHNGkSFSHNEIfj2aQXlf3PXfyXhCrq9rCr5s_VsRi2vb0gPJXqdiSvFlwOHgWOYWYMPMCUzg4yCpJ3SIpSxwFaYmk0hUamGwK8KMBW6vwsL1UhP7sFo9qVsJj8qP8Rs11WFGbxfM-wJyn6qyOrme6QGgGEMHGgpsTCm7TfQSEW2jZwc5qj_TZkujGgcqH8wrPnGgdZ1tH0XmelqGXBLe1xWwvHHcBz0EaXMBj-CSgVOhdXCnTBvUPcL70VNOQHnSMaScwmLkQqIAX8TMIrBOaIv7gdUYpGqsOtlSXvuBR54oZvCwgmv2LCYSgKZGY37K0iK-VRgYFZTOSIstHwpr0DzhS4XEFRrWzcYZG/%5BDLPSGAME.COM%5D-%5BPPSA27158%5D%2801.013%29_5.xx_other.rar";
+
+    #[test]
+    fn providers_choose_browser_handoff_and_connection_counts() {
+        // handoff providers use the browser
+        {
+            for source in [
+                b"datavaults".as_slice(),
+                b"filekeeper",
+                b"rootz",
+                b"sharer",
+                b"gofile",
+            ] {
+                assert!(browser_source(source));
+            }
+            let page = locator(
+                b"datavaults",
+                b"https://datavaults.co/031dx2d6gmvo/PPSA03190.exfat",
+                b"PPSA03190",
+                b"PPSA03190.exfat",
+            );
+            assert!(browser_supported(&page, false));
+            assert_eq!(link_url(&page, false), text(&page.browser_url));
+            let wrong = locator(
+                b"sharer",
+                b"https://gofile.io/d/5ee5EnOb",
+                b"PPSA03190",
+                b"PPSA03190.exfat",
+            );
+            assert!(!browser_supported(&wrong, false));
+        }
+        // uses each providers recommended connections
+        {
+            assert_eq!(recommended_connections(&release(b"vikingfile", b"", b""), false), 4);
+            assert_eq!(recommended_connections(&release(b"1fichier", b"", b""), false), 1);
+            assert_eq!(
+                recommended_connections(&release(b"remote", b"https://akirabox.to/abc/file", b""), false),
+                8
+            );
+            assert_eq!(
+                recommended_connections(&release(b"pspkg", b"", b"https://cdn1.vik1ngf1le.online/d/x"), false),
+                4
+            );
+            assert_eq!(
+                recommended_connections(&release(b"link", b"", b"https://example.com/game.pkg"), false),
+                DEFAULT_CONNECTIONS
+            );
+            assert_eq!(recommended_connections(&release(b"akirabox", b"", b""), true), 4);
+            assert!(!host_matches(b"notakirabox.to", b"akirabox.to"));
+        }
     }
 }

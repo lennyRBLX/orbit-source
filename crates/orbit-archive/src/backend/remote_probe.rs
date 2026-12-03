@@ -1089,10 +1089,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_ip_ban_pages() {
-        assert!(ban_page(b"<html><body>IP Banned for 2 hours</body></html>"));
-        assert!(ban_page(b"ip banned for 30m"));
-        assert!(!ban_page(b"Banned files are removed"));
+    fn probe_classifies_bans_redirects_challenges_and_logins() {
+        // recognizes ip ban pages
+        {
+            assert!(ban_page(b"<html><body>IP Banned for 2 hours</body></html>"));
+            assert!(ban_page(b"ip banned for 30m"));
+            assert!(!ban_page(b"Banned files are removed"));
+        }
+        // redirects and challenges take precedence over missing and login
+        {
+            let mut response = info();
+            response.status = 403;
+            response.missing = true;
+            response.archive_login = true;
+            response.challenge = true;
+            response.redirect_rejected = true;
+            assert!(transport_status(&response) == Some(Status::Redirect));
+            response.redirect_rejected = false;
+            assert!(transport_status(&response) == Some(Status::Challenge));
+            response.challenge = false;
+            assert!(transport_status(&response) == Some(Status::ArchiveLogin));
+            response.archive_login = false;
+            assert!(transport_status(&response) == Some(Status::Missing));
+        }
     }
 
     fn info() -> Info {
@@ -1135,89 +1154,64 @@ mod tests {
     }
 
     #[test]
-    fn archive_selects_only_original_supported_files_and_preserves_encoded_names() {
-        let release = Release::empty();
-        let item = ArchiveItem {
-            id: b"fixture",
-            target: None,
-        };
-        let entries = [
-            archive_entry(c"cover.zip", c"derivative", false),
-            archive_entry(c"readme.txt", c"original", false),
-            archive_entry(c"Game Plus+.pkg", c"original", false),
-        ];
-        let selected = select_archive(&item, &release, entries.into_iter(), false, Some(2048))
-            .expect("one supported original");
-        assert_eq!(text(&selected.file.filename), c"Game Plus+.pkg");
-        assert_eq!(
-            selected.address.as_deref(),
-            Some(c"https://archive.org/download/fixture/Game%20Plus%2B.pkg")
-        );
-        assert_eq!(selected.size, Some(c"2048"));
-    }
-
-    #[test]
-    fn archive_distinguishes_access_and_ambiguity_from_an_explicit_file() {
-        let release = Release::empty();
-        let pending = ArchiveItem {
-            id: b"fixture",
-            target: None,
-        };
-        let explicit = ArchiveItem {
-            id: b"fixture",
-            target: Some(b"Private.pkg".to_vec()),
-        };
-        let entries = || {
-            [
-                archive_entry(c"Public.pkg", c"original", false),
-                archive_entry(c"Private.pkg", c"original", true),
-            ]
-            .into_iter()
-        };
-        assert!(matches!(
-            select_archive(&pending, &release, entries(), true, None),
-            Err(ArchiveError::Multiple)
-        ));
-        assert!(matches!(
-            select_archive(&explicit, &release, entries(), false, None),
-            Err(ArchiveError::Login)
-        ));
-        assert!(
-            !select_archive(&pending, &release, entries(), false, None)
-                .unwrap()
-                .restricted
-        );
-        assert!(
-            select_archive(&explicit, &release, entries(), true, None)
-                .unwrap()
-                .restricted
-        );
-    }
-
-    #[test]
-    fn redirects_and_challenges_take_precedence_over_missing_and_login() {
-        let mut response = info();
-        response.status = 403;
-        response.missing = true;
-        response.archive_login = true;
-        response.challenge = true;
-        response.redirect_rejected = true;
-        assert!(transport_status(&response) == Some(Status::Redirect));
-        response.redirect_rejected = false;
-        assert!(transport_status(&response) == Some(Status::Challenge));
-        response.challenge = false;
-        assert!(transport_status(&response) == Some(Status::ArchiveLogin));
-        response.archive_login = false;
-        assert!(transport_status(&response) == Some(Status::Missing));
-    }
-
-    #[test]
-    fn truncation_distinguishes_bounded_file_samples_from_large_pages() {
-        let mut response = info();
-        response.ok = true;
-        response.truncated = true;
-        assert!(transport_status(&response).is_none());
-        response.file.page = true;
-        assert!(transport_status(&response) == Some(Status::TooLarge));
+    fn archive_selects_the_explicit_supported_file_or_reports_ambiguity() {
+        // archive selects only original supported files and preserves encoded names
+        {
+            let release = Release::empty();
+            let item = ArchiveItem {
+                id: b"fixture",
+                target: None,
+            };
+            let entries = [
+                archive_entry(c"cover.zip", c"derivative", false),
+                archive_entry(c"readme.txt", c"original", false),
+                archive_entry(c"Game Plus+.pkg", c"original", false),
+            ];
+            let selected = select_archive(&item, &release, entries.into_iter(), false, Some(2048))
+                .expect("one supported original");
+            assert_eq!(text(&selected.file.filename), c"Game Plus+.pkg");
+            assert_eq!(
+                selected.address.as_deref(),
+                Some(c"https://archive.org/download/fixture/Game%20Plus%2B.pkg")
+            );
+            assert_eq!(selected.size, Some(c"2048"));
+        }
+        // archive distinguishes access and ambiguity from an explicit file
+        {
+            let release = Release::empty();
+            let pending = ArchiveItem {
+                id: b"fixture",
+                target: None,
+            };
+            let explicit = ArchiveItem {
+                id: b"fixture",
+                target: Some(b"Private.pkg".to_vec()),
+            };
+            let entries = || {
+                [
+                    archive_entry(c"Public.pkg", c"original", false),
+                    archive_entry(c"Private.pkg", c"original", true),
+                ]
+                .into_iter()
+            };
+            assert!(matches!(
+                select_archive(&pending, &release, entries(), true, None),
+                Err(ArchiveError::Multiple)
+            ));
+            assert!(matches!(
+                select_archive(&explicit, &release, entries(), false, None),
+                Err(ArchiveError::Login)
+            ));
+            assert!(
+                !select_archive(&pending, &release, entries(), false, None)
+                    .unwrap()
+                    .restricted
+            );
+            assert!(
+                select_archive(&explicit, &release, entries(), true, None)
+                    .unwrap()
+                    .restricted
+            );
+        }
     }
 }

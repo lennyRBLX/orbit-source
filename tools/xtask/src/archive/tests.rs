@@ -170,79 +170,81 @@ fn stored_seven(path: &str, payload: &[u8]) -> Fixture {
 }
 
 #[test]
-fn seven_zip_reads_only_fixed_package_headers() -> Result<()> {
-    let mut pkg = vec![0; 0x10300];
-    pkg[..4].copy_from_slice(b"\x7fFIH");
-    pkg[0x10..0x18].copy_from_slice(&0x10000_u64.to_le_bytes());
-    pkg[0x18..0x20].copy_from_slice(&0x20_u64.to_le_bytes());
-    pkg[0x58..0x60].copy_from_slice(&0x10020_u64.to_le_bytes());
-    pkg[0x10020..0x10024].copy_from_slice(b"\x7fCNT");
-    let id = b"UP0001-PPSA12345_00-FIXTURE";
-    pkg[0x10060..0x10060 + id.len()].copy_from_slice(id);
-    let mut fixture = stored_seven("PPSA12345.pkg", &pkg);
-    let size = fixture.data.len() as u64;
-    let mut fp = Archive::new(&mut fixture, size, limits());
-    let result = inspect(&mut fp, "PPSA12345", Compression::All, None, true)?;
-    assert_eq!(result["format"], "FPKG");
-    assert_eq!(
-        result["packageHeaders"][0]["completeIntegrityTested"],
-        false
-    );
-    assert_eq!(fixture.reads[..2], [0..8, 8..32]);
-    assert_eq!(fixture.reads[2], 32 + pkg.len() as u64..size);
-    assert_eq!(fixture.reads[3..], [32..32 + 0xa8, 0x10040..0x100b0]);
-    Ok(())
-}
-
-#[test]
-fn seven_zip_rejects_invalid_headers_and_unsafe_members() {
-    let mut fixture = stored_seven("../PPSA12345.exfat", &[0]);
-    let size = fixture.data.len() as u64;
-    let mut fp = Archive::new(&mut fixture, size, limits());
-    assert_eq!(
-        inspect(&mut fp, "PPSA12345", Compression::All, None, false)
-            .unwrap_err()
-            .to_string(),
-        "unsafe_path"
-    );
-    fixture.data[32 + 1] ^= 1;
-    let mut fp = Archive::new(&mut fixture, size, limits());
-    assert_eq!(
-        inspect(&mut fp, "PPSA12345", Compression::All, None, false)
-            .unwrap_err()
-            .to_string(),
-        "invalid_7z_next_crc"
-    );
-
-    let mut trailing_bytes = stored_seven("PPSA12345.exfat", &[0]);
-    trailing_bytes.data.push(0);
-    let mut missing_start = stored_seven("PPSA12345.exfat", &[0]);
-    missing_start.data[8..32].fill(0);
-    let mut oversized = stored_seven("PPSA12345.exfat", &[0]);
-    let declared_size = 64 * 1024 * 1024 + 1_u64;
-    oversized.data[20..28].copy_from_slice(&declared_size.to_le_bytes());
-    let crc = crc32fast::hash(&oversized.data[12..32]);
-    oversized.data[8..12].copy_from_slice(&crc.to_le_bytes());
-    let trailing_size = trailing_bytes.data.len() as u64;
-    let missing_size = missing_start.data.len() as u64;
-    for (fixture, size, expected) in [
-        (
-            &mut trailing_bytes,
-            trailing_size,
-            "invalid_7z_header_bounds",
-        ),
-        (&mut missing_start, missing_size, "invalid_7z_start_crc"),
-        (
-            &mut oversized,
-            33 + declared_size,
-            "invalid_7z_header_bounds",
-        ),
-    ] {
-        let mut fp = Archive::new(fixture, size, limits());
-        let error = inspect(&mut fp, "PPSA12345", Compression::All, None, false).unwrap_err();
-        assert_eq!(error.to_string(), expected);
-        assert_eq!(fixture.reads, [0..8, 8..32]);
+fn seven_zip_reads_fixed_headers_and_rejects_unsafe_members() -> Result<()> {
+    // seven zip reads only fixed package headers
+    {
+        let mut pkg = vec![0; 0x10300];
+        pkg[..4].copy_from_slice(b"\x7fFIH");
+        pkg[0x10..0x18].copy_from_slice(&0x10000_u64.to_le_bytes());
+        pkg[0x18..0x20].copy_from_slice(&0x20_u64.to_le_bytes());
+        pkg[0x58..0x60].copy_from_slice(&0x10020_u64.to_le_bytes());
+        pkg[0x10020..0x10024].copy_from_slice(b"\x7fCNT");
+        let id = b"UP0001-PPSA12345_00-FIXTURE";
+        pkg[0x10060..0x10060 + id.len()].copy_from_slice(id);
+        let mut fixture = stored_seven("PPSA12345.pkg", &pkg);
+        let size = fixture.data.len() as u64;
+        let mut fp = Archive::new(&mut fixture, size, limits());
+        let result = inspect(&mut fp, "PPSA12345", Compression::All, None, true)?;
+        assert_eq!(result["format"], "FPKG");
+        assert_eq!(
+            result["packageHeaders"][0]["completeIntegrityTested"],
+            false
+        );
+        assert_eq!(fixture.reads[..2], [0..8, 8..32]);
+        assert_eq!(fixture.reads[2], 32 + pkg.len() as u64..size);
+        assert_eq!(fixture.reads[3..], [32..32 + 0xa8, 0x10040..0x100b0]);
     }
+    // seven zip rejects invalid headers and unsafe members
+    {
+        let mut fixture = stored_seven("../PPSA12345.exfat", &[0]);
+        let size = fixture.data.len() as u64;
+        let mut fp = Archive::new(&mut fixture, size, limits());
+        assert_eq!(
+            inspect(&mut fp, "PPSA12345", Compression::All, None, false)
+                .unwrap_err()
+                .to_string(),
+            "unsafe_path"
+        );
+        fixture.data[32 + 1] ^= 1;
+        let mut fp = Archive::new(&mut fixture, size, limits());
+        assert_eq!(
+            inspect(&mut fp, "PPSA12345", Compression::All, None, false)
+                .unwrap_err()
+                .to_string(),
+            "invalid_7z_next_crc"
+        );
+
+        let mut trailing_bytes = stored_seven("PPSA12345.exfat", &[0]);
+        trailing_bytes.data.push(0);
+        let mut missing_start = stored_seven("PPSA12345.exfat", &[0]);
+        missing_start.data[8..32].fill(0);
+        let mut oversized = stored_seven("PPSA12345.exfat", &[0]);
+        let declared_size = 64 * 1024 * 1024 + 1_u64;
+        oversized.data[20..28].copy_from_slice(&declared_size.to_le_bytes());
+        let crc = crc32fast::hash(&oversized.data[12..32]);
+        oversized.data[8..12].copy_from_slice(&crc.to_le_bytes());
+        let trailing_size = trailing_bytes.data.len() as u64;
+        let missing_size = missing_start.data.len() as u64;
+        for (fixture, size, expected) in [
+            (
+                &mut trailing_bytes,
+                trailing_size,
+                "invalid_7z_header_bounds",
+            ),
+            (&mut missing_start, missing_size, "invalid_7z_start_crc"),
+            (
+                &mut oversized,
+                33 + declared_size,
+                "invalid_7z_header_bounds",
+            ),
+        ] {
+            let mut fp = Archive::new(fixture, size, limits());
+            let error = inspect(&mut fp, "PPSA12345", Compression::All, None, false).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(fixture.reads, [0..8, 8..32]);
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -10,7 +10,8 @@ use super::{
 };
 use super::{
     actions::reset_number,
-    files::{checked_package, delete_installed, package_by_id},
+    files::{checked_package, delete_installed, package_by_id, writable_package},
+    reclaim_install,
 };
 
 pub(super) const DELETED: &CStr = /* i18n */
@@ -29,6 +30,7 @@ unsafe extern "C" {
     fn notify_install(title: *const c_char, installed: bool, cleanup: c_int);
     fn power_installation_failed();
     fn power_download_completed();
+    fn package_platform_available(stream: bool) -> bool;
 }
 
 fn live(lock: &Lock, receipt: &CStr, id: &CStr) -> Option<*mut Json> {
@@ -138,13 +140,34 @@ impl Installer {
             result(receipt, id, c"error", NO_STREAM, None);
             return;
         }
+        const CHANGED: &CStr = /* i18n */ c"The package or drive changed. Reconnect its original drive and check the downloaded file before installing.";
+        // A ShadowMountPlus that installs from a stream is fed the file by
+        // Orbit, which frees what the PS5 has installed once the drive runs
+        // low: the package needs no second copy's worth of free space.
+        if unsafe { package_platform_available(true) } {
+            let Some(writable) = writable_package(record, package) else {
+                result(receipt, id, c"error", CHANGED, None);
+                unsafe { notify_install(text(record, c"title").as_ptr(), false, 0) };
+                return;
+            };
+            if !checkpoint(receipt, id, true) {
+                result(receipt, id, c"error", SAVE_FAILED, None);
+                unsafe { notify_install(text(record, c"title").as_ptr(), false, 0) };
+                return;
+            }
+            if !reclaim_install::start(receipt, id, text(record, c"title"), writable) {
+                result(receipt, id, c"error", /* i18n */ c"Could not start the installation. The downloaded package was kept.", None);
+                unsafe { notify_install(text(record, c"title").as_ptr(), false, 0) };
+            }
+            return;
+        }
         let Some(file) = checked_package(record, package) else {
-            result(receipt, id, c"error", /* i18n */ c"The package or drive changed. Reconnect its original drive and check the downloaded file before installing.", None);
+            result(receipt, id, c"error", CHANGED, None);
             unsafe { notify_install(text(record, c"title").as_ptr(), false, 0) };
             return;
         };
         let path = receipt_path_with_cap(record, text(package, c"filename"), SOURCE_CAP);
-        if !checkpoint(receipt, id) {
+        if !checkpoint(receipt, id, false) {
             result(receipt, id, c"error", SAVE_FAILED, None);
             unsafe { notify_install(text(record, c"title").as_ptr(), false, 0) };
             return;
@@ -156,6 +179,13 @@ impl Installer {
     pub(super) fn poll(&mut self, record: *const Json, package: *const Json) -> bool {
         let receipt = text(record, c"id");
         let id = text(package, c"id");
+        // Orbit's own installation thread reports its progress itself.
+        if yes(package, c"reclaim") {
+            if !reclaim_install::running(receipt, id) {
+                reclaim_install::recover(record, package);
+            }
+            return false;
+        }
         if yes(record, c"stream") {
             result(receipt, id, c"error", NO_STREAM, None);
             return false;
@@ -234,12 +264,17 @@ impl Installer {
     }
 }
 
-fn checkpoint(receipt: &CStr, id: &CStr) -> bool {
+fn checkpoint(receipt: &CStr, id: &CStr, reclaim: bool) -> bool {
     let lock = Lock::acquire();
     let Some(package) = live(&lock, receipt, id) else {
         return false;
     };
     remove(package, c"installJob");
+    remove(package, c"reclaim");
+    remove(package, c"consumed");
+    if reclaim {
+        unsafe { json::cJSON_AddBoolToObject(package, c"reclaim".as_ptr(), 1) };
+    }
     set(package, c"state", c"installing");
     set(package, c"message", INSTALLING);
     // Save before submitting to the PS5 so a restart cannot submit twice.

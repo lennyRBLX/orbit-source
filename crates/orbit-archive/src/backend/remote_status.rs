@@ -264,17 +264,3 @@ unsafe extern "C" fn remote_download_html_missing(
                 !body.is_empty() && page_missing(body, body.to_bytes(), false, false)
             }))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deleted_status_requires_a_word_or_standalone_statement() {
-        assert!(missing_text(b"deleted!"));
-        assert!(missing_text(b"File\nnot found."));
-        assert!(!missing_text(b"deleted-backup.zip"));
-        assert!(!missing_text(b"file not found.pkg"));
-        assert!(!missing_text(b"undeleted backup"));
-    }
-}

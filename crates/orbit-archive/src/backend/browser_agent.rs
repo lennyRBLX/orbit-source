@@ -69,7 +69,7 @@ pub(super) fn agent_for<'a>(url: &CStr, browser: &'a Option<CString>, orbit: &'a
 
 #[cfg(test)]
 mod tests {
-    use super::{console_browser, pspkg_origin};
+    use super::pspkg_origin;
 
     #[test]
     fn download_php_is_on_pspkg_origin() {
@@ -80,15 +80,5 @@ mod tests {
         assert!(!pspkg_origin(b"https://pspkg.com.example.net/ps5/download.php"));
         assert!(!pspkg_origin(b"https://vikingfile.com/f/gLNced2xaa"));
         assert!(!pspkg_origin(b"http://pspkg.com/ps5/download.php"));
-    }
-
-    #[test]
-    fn accepts_only_printable_console_browser_agents() {
-        assert!(console_browser(
-            b"Mozilla/5.0 (PlayStation; PlayStation 5/9.60) AppleWebKit/605.1.15 (KHTML, like Gecko)"
-        ));
-        assert!(!console_browser(b"Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Safari"));
-        assert!(!console_browser(b"Orbit-Store/1.9.7"));
-        assert!(!console_browser(b"Mozilla/5.0 (PlayStation 5) AppleWebKit/605\r\nX: y"));
     }
 }

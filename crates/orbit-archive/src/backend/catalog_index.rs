@@ -585,32 +585,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anchor_ids_match_the_persisted_catalogue_format() {
-        assert_eq!(
-            &anchor_identity(false, c"ps5", c"package-fixture"),
-            b"pc-7c4f52f67cc3c84dc122\0"
-        );
-        assert_eq!(
-            &anchor_identity(true, c"ps5", c"package-fixture"),
-            b"pc-fdef1956491c00e70dfb\0"
-        );
-    }
-
-    #[test]
-    fn repeated_links_select_the_first_wire_record() {
-        let mut rows = [c"same", c"before", c"same"];
-        let mut pointers = [ptr::null_mut(); 3];
-        let key = |row: *const &CStr| unsafe { (*row).as_ptr() };
-        unsafe {
-            build_index(
-                rows.as_mut_ptr(),
-                pointers.as_mut_ptr(),
-                rows.len(),
-                key,
-                false,
-            )
-        };
-        assert_eq!(lookup(&pointers, c"same", key), rows.as_ptr());
-        assert!(duplicate(&pointers, key));
+    fn index_keeps_persisted_anchor_ids_and_the_first_repeated_link() {
+        // anchor ids match the persisted catalogue format
+        {
+            assert_eq!(
+                &anchor_identity(false, c"ps5", c"package-fixture"),
+                b"pc-7c4f52f67cc3c84dc122\0"
+            );
+            assert_eq!(
+                &anchor_identity(true, c"ps5", c"package-fixture"),
+                b"pc-fdef1956491c00e70dfb\0"
+            );
+        }
+        // repeated links select the first wire record
+        {
+            let mut rows = [c"same", c"before", c"same"];
+            let mut pointers = [ptr::null_mut(); 3];
+            let key = |row: *const &CStr| unsafe { (*row).as_ptr() };
+            unsafe {
+                build_index(
+                    rows.as_mut_ptr(),
+                    pointers.as_mut_ptr(),
+                    rows.len(),
+                    key,
+                    false,
+                )
+            };
+            assert_eq!(lookup(&pointers, c"same", key), rows.as_ptr());
+            assert!(duplicate(&pointers, key));
+        }
     }
 }

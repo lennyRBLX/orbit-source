@@ -685,48 +685,50 @@ mod tests {
     }
 
     #[test]
-    fn content_ranges_and_saved_validators_gate_acceptance() {
-        let mut release = Release::empty();
-        release.size = 100;
-        set(&mut release.source, b"remote");
-        let request = Request {
-            release: &release,
-            etag: c"\"verified\"",
-            modified: c"",
-            offset: 20,
-            limit: 40,
-            guarded: true,
-            torbox: false,
-            has_owner: true,
-            probe: false,
-            range_probe: false,
-            capture_probe: false,
-            link_probe: false,
-        };
-        let mut response: Response = unsafe { std::mem::zeroed() };
-        response.reset(206);
-        let [start, end, total] = content_range::parse(b" bytes 20-39/100\r\n").unwrap();
-        (response.start, response.end, response.total) = (start, end, total);
-        response.length = c_number(b" 20\r\n");
-        set(&mut response.etag, header_value(b" \"verified\"\r\n"));
-        assert!(response.validate_or_explain(&request));
-        assert!(response.accepted);
-        set(&mut response.etag, b"\"changed\"");
-        assert!(response.validate_or_explain(&request));
-        assert!(!response.accepted);
-        assert_eq!(
-            text(&response.error),
-            c"Source changed during the request. Partial file preserved."
-        );
-        response.reset(302);
-        assert!(response.validate_or_explain(&request));
-        assert!(text(&response.error).is_empty());
-    }
-
-    #[test]
-    fn rejects_body_overruns_and_overflows() {
-        assert!(bounded_write(10, 4, 6, 20));
-        assert!(!bounded_write(10, 4, 7, 20));
-        assert!(!bounded_write(i64::MAX - 1, 1, 1, i64::MAX));
+    fn responses_accept_only_matching_ranges_and_bounded_bodies() {
+        // content ranges and saved validators gate acceptance
+        {
+            let mut release = Release::empty();
+            release.size = 100;
+            set(&mut release.source, b"remote");
+            let request = Request {
+                release: &release,
+                etag: c"\"verified\"",
+                modified: c"",
+                offset: 20,
+                limit: 40,
+                guarded: true,
+                torbox: false,
+                has_owner: true,
+                probe: false,
+                range_probe: false,
+                capture_probe: false,
+                link_probe: false,
+            };
+            let mut response: Response = unsafe { std::mem::zeroed() };
+            response.reset(206);
+            let [start, end, total] = content_range::parse(b" bytes 20-39/100\r\n").unwrap();
+            (response.start, response.end, response.total) = (start, end, total);
+            response.length = c_number(b" 20\r\n");
+            set(&mut response.etag, header_value(b" \"verified\"\r\n"));
+            assert!(response.validate_or_explain(&request));
+            assert!(response.accepted);
+            set(&mut response.etag, b"\"changed\"");
+            assert!(response.validate_or_explain(&request));
+            assert!(!response.accepted);
+            assert_eq!(
+                text(&response.error),
+                c"Source changed during the request. Partial file preserved."
+            );
+            response.reset(302);
+            assert!(response.validate_or_explain(&request));
+            assert!(text(&response.error).is_empty());
+        }
+        // rejects body overruns and overflows
+        {
+            assert!(bounded_write(10, 4, 6, 20));
+            assert!(!bounded_write(10, 4, 7, 20));
+            assert!(!bounded_write(i64::MAX - 1, 1, 1, i64::MAX));
+        }
     }
 }

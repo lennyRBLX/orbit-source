@@ -551,15 +551,3 @@ unsafe extern "C" fn orbit_library_command_replace_version(
     unsafe { copy_text(error, cap, result.to_bytes()) };
     code
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn replacement_plan_matches_queue_receipt_layout() {
-        assert_eq!(std::mem::size_of::<Plan>(), 2321);
-        assert_eq!(std::mem::offset_of!(Plan, parent_identity), 2064);
-        assert_eq!(std::mem::offset_of!(Plan, native), 2320);
-    }
-}

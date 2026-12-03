@@ -303,75 +303,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_base64_like_the_rfc_example() {
-        assert_eq!(base64(b"the sample nonce"), "dGhlIHNhbXBsZSBub25jZQ==");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b""), "");
-    }
+    fn speaks_the_installer_websocket_protocol() {
+        // encodes base64 like the rfc example
+        {
+            assert_eq!(base64(b"the sample nonce"), "dGhlIHNhbXBsZSBub25jZQ==");
+            assert_eq!(base64(b"ab"), "YWI=");
+            assert_eq!(base64(b""), "");
+        }
+        // builds the upgrade request
+        {
+            let request = handshake(4000, "abc", "KEY");
+            assert!(request.starts_with("GET /abc/ws HTTP/1.1\r\n"));
+            assert!(request.contains("Sec-WebSocket-Version: 13\r\n"));
+            assert!(request.ends_with("\r\n\r\n"));
+        }
+        // masks a range reply with its little endian id
+        {
+            let mut frame = Vec::new();
+            let mask = [1, 2, 3, 4];
+            encode(2, &[&7u64.to_le_bytes(), &[9; 200]], mask, &mut frame);
+            assert_eq!(frame[0], 0x82);
+            assert_eq!(frame[1], 0x80 | 126);
+            assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 208);
+            assert_eq!(&frame[4..8], &mask);
+            let payload: Vec<u8> = frame[8..]
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ mask[i & 3])
+                .collect();
+            assert_eq!(&payload[..8], &7u64.to_le_bytes());
+            assert!(payload[8..].iter().all(|byte| *byte == 9));
 
-    #[test]
-    fn builds_the_upgrade_request() {
-        let request = handshake(4000, "abc", "KEY");
-        assert!(request.starts_with("GET /abc/ws HTTP/1.1\r\n"));
-        assert!(request.contains("Sec-WebSocket-Version: 13\r\n"));
-        assert!(request.ends_with("\r\n\r\n"));
-    }
-
-    #[test]
-    fn masks_a_range_reply_with_its_little_endian_id() {
-        let mut frame = Vec::new();
-        let mask = [1, 2, 3, 4];
-        encode(2, &[&7u64.to_le_bytes(), &[9; 200]], mask, &mut frame);
-        assert_eq!(frame[0], 0x82);
-        assert_eq!(frame[1], 0x80 | 126);
-        assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 208);
-        assert_eq!(&frame[4..8], &mask);
-        let payload: Vec<u8> = frame[8..]
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ mask[i & 3])
-            .collect();
-        assert_eq!(&payload[..8], &7u64.to_le_bytes());
-        assert!(payload[8..].iter().all(|byte| *byte == 9));
-
-        encode(2, &[&[0; 70_000]], mask, &mut frame);
-        assert_eq!(frame[1], 0x80 | 127);
-        assert_eq!(u64::from_be_bytes(frame[2..10].try_into().unwrap()), 70_000);
-    }
-
-    #[test]
-    fn decodes_server_frames_once_complete() {
-        let text = br#"{"op":"range","id":3,"offset":1048576,"size":1048576}"#;
-        let mut frame = vec![0x81, text.len() as u8];
-        frame.extend_from_slice(text);
-        assert_eq!(decode(&frame[..5]), Ok(None));
-        let (opcode, payload, consumed) = decode(&frame).unwrap().unwrap();
-        assert_eq!((opcode, consumed), (1, frame.len()));
-        assert_eq!(
-            parse(&frame[payload]),
-            Message::Range {
-                id: 3,
-                offset: 1_048_576,
-                size: 1_048_576
-            }
-        );
-        assert_eq!(decode(&[0x01, 0x00]), Err(()), "fragments are refused");
-    }
-
-    #[test]
-    fn parses_ready_and_ack() {
-        assert_eq!(
-            parse(br#"{"op":"ready","window":2,"max_window":4}"#),
-            Message::Ready { max_window: 4 }
-        );
-        assert_eq!(
-            parse(br#"{"op":"ready","window":2}"#),
-            Message::Ready { max_window: 2 }
-        );
-        assert_eq!(parse(br#"{"op":"ack","id":9}"#), Message::Ack);
-        assert_eq!(
-            parse(br#"{"op":"range","id":0,"offset":0,"size":1}"#),
-            Message::Other
-        );
+            encode(2, &[&[0; 70_000]], mask, &mut frame);
+            assert_eq!(frame[1], 0x80 | 127);
+            assert_eq!(u64::from_be_bytes(frame[2..10].try_into().unwrap()), 70_000);
+        }
+        // decodes server frames once complete
+        {
+            let text = br#"{"op":"range","id":3,"offset":1048576,"size":1048576}"#;
+            let mut frame = vec![0x81, text.len() as u8];
+            frame.extend_from_slice(text);
+            assert_eq!(decode(&frame[..5]), Ok(None));
+            let (opcode, payload, consumed) = decode(&frame).unwrap().unwrap();
+            assert_eq!((opcode, consumed), (1, frame.len()));
+            assert_eq!(
+                parse(&frame[payload]),
+                Message::Range {
+                    id: 3,
+                    offset: 1_048_576,
+                    size: 1_048_576
+                }
+            );
+            assert_eq!(decode(&[0x01, 0x00]), Err(()), "fragments are refused");
+        }
+        // parses ready and ack
+        {
+            assert_eq!(
+                parse(br#"{"op":"ready","window":2,"max_window":4}"#),
+                Message::Ready { max_window: 4 }
+            );
+            assert_eq!(
+                parse(br#"{"op":"ready","window":2}"#),
+                Message::Ready { max_window: 2 }
+            );
+            assert_eq!(parse(br#"{"op":"ack","id":9}"#), Message::Ack);
+            assert_eq!(
+                parse(br#"{"op":"range","id":0,"offset":0,"size":1}"#),
+                Message::Other
+            );
+        }
     }
 }

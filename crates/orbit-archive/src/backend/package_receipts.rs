@@ -30,6 +30,8 @@ mod removal;
 mod tree;
 #[path = "package_worker.rs"]
 mod worker;
+#[path = "package_reclaim_install.rs"]
+mod reclaim_install;
 
 #[path = "package_installation.rs"]
 pub(super) mod installation;
@@ -294,7 +296,10 @@ fn restore_document(document: &Document) -> bool {
             if !relative(text(package, c"filename")) || text(package, c"id").count_bytes() != 12 {
                 return false;
             }
-            if restart_requires_confirmation(text(package, c"state")) {
+            // Orbit's own freeing installation stays "installing": its thread
+            // is gone, so the worker cleans up after it (reclaim_install::recover).
+            let reclaiming = yes(package, c"reclaim") && text(package, c"state") == c"installing";
+            if restart_requires_confirmation(text(package, c"state")) && !reclaiming {
                 set(package, c"state", c"unconfirmed");
                 set(
                     package,
@@ -701,48 +706,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retired_origins_and_interrupted_installations_are_classified_conservatively() {
-        assert!(queue_origin(c"12345678abcdefab"));
-        for value in [
-            c"12345678ABCDEFAB",
-            c"files-a100203040",
-            c"12345678abcdefab12345678abcdefab",
-        ] {
-            assert!(!queue_origin(value));
+    fn receipts_classify_interruptions_and_refuse_unsafe_staging() {
+        // retired origins and interrupted installations are classified conservatively
+        {
+            assert!(queue_origin(c"12345678abcdefab"));
+            for value in [
+                c"12345678ABCDEFAB",
+                c"files-a100203040",
+                c"12345678abcdefab12345678abcdefab",
+            ] {
+                assert!(!queue_origin(value));
+            }
+            assert!(restart_requires_confirmation(c"installing"));
+            assert!(restart_requires_confirmation(c"queued"));
+            assert!(!restart_requires_confirmation(c"unconfirmed"));
+            assert!(!restart_requires_confirmation(c"installed"));
+            assert!(relative(c"games/Example.pkg"));
+            assert!(!relative(c"games//Example.pkg"));
+            assert!(!relative(c"games/../Example.pkg"));
+            assert!(!relative(c".staging/Example.pkg"));
+            assert!(!relative(c"games/Example.pkg/"));
         }
-        assert!(restart_requires_confirmation(c"installing"));
-        assert!(restart_requires_confirmation(c"queued"));
-        assert!(!restart_requires_confirmation(c"unconfirmed"));
-        assert!(!restart_requires_confirmation(c"installed"));
-        assert!(relative(c"games/Example.pkg"));
-        assert!(!relative(c"games//Example.pkg"));
-        assert!(!relative(c"games/../Example.pkg"));
-        assert!(!relative(c".staging/Example.pkg"));
-        assert!(!relative(c"games/Example.pkg/"));
-    }
+        // receipt replacement refuses shared or symlinked staging without losing the database
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
 
-    #[test]
-    fn receipt_replacement_refuses_shared_or_symlinked_staging_without_losing_the_database() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let root = tempfile::tempdir().unwrap();
-        let dir = File::open(root.path()).unwrap();
-        let fd = dir.as_raw_fd();
-        write_database(fd, b"[]").unwrap();
-        let file = root.path().join("installations.json");
-        let pending = root.path().join("installations.tmp");
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        std::fs::hard_link(&file, &pending).unwrap();
-        assert!(write_database(fd, b"invalid").is_err());
-        std::fs::remove_file(&pending).unwrap();
-        symlink(&file, &pending).unwrap();
-        assert!(write_database(fd, b"invalid").is_err());
-        assert_eq!(read_database(fd).unwrap().unwrap(), b"[]\0");
-        std::fs::remove_file(pending).unwrap();
-        write_database(fd, b"[{}]").unwrap();
-        assert_eq!(read_database(fd).unwrap().unwrap(), b"[{}]\0");
+            let root = tempfile::tempdir().unwrap();
+            let dir = File::open(root.path()).unwrap();
+            let fd = dir.as_raw_fd();
+            write_database(fd, b"[]").unwrap();
+            let file = root.path().join("installations.json");
+            let pending = root.path().join("installations.tmp");
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            std::fs::hard_link(&file, &pending).unwrap();
+            assert!(write_database(fd, b"invalid").is_err());
+            std::fs::remove_file(&pending).unwrap();
+            symlink(&file, &pending).unwrap();
+            assert!(write_database(fd, b"invalid").is_err());
+            assert_eq!(read_database(fd).unwrap().unwrap(), b"[]\0");
+            std::fs::remove_file(pending).unwrap();
+            write_database(fd, b"[{}]").unwrap();
+            assert_eq!(read_database(fd).unwrap().unwrap(), b"[{}]\0");
+        }
     }
 }

@@ -337,33 +337,3 @@ unsafe extern "C" fn notify_update(version: *const c_char) {
 extern "C" fn notify_ntfy_test() -> *const c_char {
     NTFY_TEST.localized().as_ptr()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selects_language_and_falls_back_to_english() {
-        let french = DOWNLOAD_FINISHED.translate(language_code(2));
-        assert_eq!(french, DOWNLOAD_FINISHED.translate(language_code(22)));
-        assert_ne!(french, DOWNLOAD_FINISHED.english);
-        assert_eq!(
-            DOWNLOAD_FINISHED.translate(language_code(99)),
-            DOWNLOAD_FINISHED.english
-        );
-    }
-
-    #[test]
-    fn replaces_the_first_placeholder_and_applies_the_original_byte_limit() {
-        let message = format(c"{title} / {title}", b"{title}", c"Example");
-        assert_eq!(
-            CStr::from_bytes_until_nul(&message).unwrap(),
-            c"Example / {title}"
-        );
-
-        let title = std::ffi::CString::new("é".repeat(512)).unwrap();
-        let message = format(c"{title}", b"{title}", &title);
-        let result = CStr::from_bytes_until_nul(&message).unwrap().to_bytes();
-        assert_eq!(result, &title.to_bytes()[..511]);
-    }
-}

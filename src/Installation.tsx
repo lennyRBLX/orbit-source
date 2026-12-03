@@ -68,9 +68,8 @@ export function InstallationDialog({ job, close, run, busy, error, deletePackage
       onChange={setSelected} options={packages.map(p => ({value:p.id,label:p.filename}))} />}
     {pkg && <>
       <p className="download-location"><code dir="ltr">{pkg.filename}</code></p>
-      <p>{deletePackages
-        ? t("The PS5 installs the selected package to its configured installation storage. Once it’s installed, Orbit deletes the downloaded package.")
-        : t("The PS5 installs the selected package to its configured installation storage. Your downloaded file stays on its drive.")}</p>
+      <p>{t("The PS5 installs the selected package to its configured installation storage. Orbit streams the file to the installer, so it needs no second copy’s worth of free space: if the drive runs low, Orbit frees the parts the PS5 has already installed and removes the file afterwards.")}</p>
+      {deletePackages && <p className="fine">{t("Once it’s installed, Orbit deletes the downloaded package.")}</p>}
       {!i?.available && pkg.state === "ready" && <p>{t("Enable the local API on a ShadowMountPlus version that supports package installation.")}</p>}
       <p role="status">{pkg.state === "ready" && i && chainMessage(i) ? chainMessage(i) : t(pkg.message)}</p>
       {pkg.state === "installing" && pkg.total > 0 && <><progress max={pkg.total} value={Math.min(pkg.received, pkg.total)} />

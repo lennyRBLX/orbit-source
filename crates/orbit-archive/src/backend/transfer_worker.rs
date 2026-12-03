@@ -370,39 +370,41 @@ mod tests {
     }
 
     #[test]
-    fn caps_provider_connections_by_free_slots() {
-        let settings = settings();
-        assert_eq!(settings.budget(0, 8), 8);
-        assert_eq!(settings.budget(0, 32), 16);
-        assert_eq!(settings.budget(0, 4), 4);
-        assert_eq!(settings.budget(62, 8), 2);
-        assert_eq!(settings.budget(64, 8), 1);
-        assert_eq!(settings.budget(0, 0), 1);
-    }
-
-    #[test]
-    fn hands_long_provider_backoff_to_the_queue_but_keeps_cancellation_with_its_worker() {
-        let settings = settings();
-        let mut job = JobRow {
-            status: c"retrying".as_ptr(),
-            order: 1,
-            attempts: 2,
-            connections: 0,
-            retry_at: 105,
-            source_retry_at: 131,
-            active: false,
-            retry_worker: true,
-            awaiting_replacement: false,
-            browser: false,
-            torbox: false,
-            pause: false,
-            cancel: false,
-        };
-        assert!(matches!(retry(&settings, &job, 100), Retry::ReturnToQueue));
-        assert!(matches!(retry(&settings, &job, 101), Retry::Wait));
-        job.attempts = 4;
-        assert!(matches!(retry(&settings, &job, 101), Retry::Exhausted));
-        job.cancel = true;
-        assert!(matches!(retry(&settings, &job, 101), Retry::Run));
+    fn provider_connections_follow_free_slots_and_backoff() {
+        // caps provider connections by free slots
+        {
+            let settings = settings();
+            assert_eq!(settings.budget(0, 8), 8);
+            assert_eq!(settings.budget(0, 32), 16);
+            assert_eq!(settings.budget(0, 4), 4);
+            assert_eq!(settings.budget(62, 8), 2);
+            assert_eq!(settings.budget(64, 8), 1);
+            assert_eq!(settings.budget(0, 0), 1);
+        }
+        // hands long provider backoff to the queue but keeps cancellation with its worker
+        {
+            let settings = settings();
+            let mut job = JobRow {
+                status: c"retrying".as_ptr(),
+                order: 1,
+                attempts: 2,
+                connections: 0,
+                retry_at: 105,
+                source_retry_at: 131,
+                active: false,
+                retry_worker: true,
+                awaiting_replacement: false,
+                browser: false,
+                torbox: false,
+                pause: false,
+                cancel: false,
+            };
+            assert!(matches!(retry(&settings, &job, 100), Retry::ReturnToQueue));
+            assert!(matches!(retry(&settings, &job, 101), Retry::Wait));
+            job.attempts = 4;
+            assert!(matches!(retry(&settings, &job, 101), Retry::Exhausted));
+            job.cancel = true;
+            assert!(matches!(retry(&settings, &job, 101), Retry::Run));
+        }
     }
 }

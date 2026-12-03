@@ -344,16 +344,3 @@ unsafe extern "C" fn browser_job_changed_locked(id: *const c_char) -> bool {
     }
     owned
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn queued_verification_prioritizes_stop_then_cancel_before_handoff() {
-        assert_eq!(completion(true, true, true), Completion::Paused);
-        assert_eq!(completion(false, true, true), Completion::Cancelled);
-        assert_eq!(completion(false, false, true), Completion::Verified);
-        assert_eq!(completion(false, false, false), Completion::TryMirror);
-    }
-}

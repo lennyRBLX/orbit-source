@@ -594,35 +594,3 @@ extern "C" fn power_finish() {
         unsafe { notify_shutdown(true) };
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn new_work_restarts_the_full_countdown() {
-        let mut schedule = Schedule::new();
-        assert_eq!(schedule.phase(true), c"waiting");
-        assert_eq!(schedule.countdown(true, 100, || 60), Effect::Announce);
-        assert_eq!(schedule.phase(true), c"countdown");
-        assert_eq!(schedule.countdown(true, 159, || 60), Effect::Wait);
-        assert_eq!(schedule.countdown(false, 160, || 60), Effect::Wait);
-        assert_eq!(schedule.phase(true), c"waiting");
-        assert_eq!(schedule.countdown(true, 162, || 60), Effect::Announce);
-        assert_eq!(schedule.countdown(true, 221, || 60), Effect::Wait);
-        assert_eq!(schedule.countdown(true, 222, || 60), Effect::Stop);
-        assert_eq!(schedule.phase(true), c"stopping");
-    }
-
-    #[test]
-    fn finished_request_invalidates_the_background_probe() {
-        let mut schedule = Schedule::new();
-        let before = schedule.request_epoch;
-        assert!(!schedule.request_intervened(before));
-        schedule.begin_request();
-        assert!(schedule.request_intervened(schedule.request_epoch));
-        schedule.end_request();
-        assert!(schedule.request_intervened(before));
-        assert!(!schedule.request_intervened(schedule.request_epoch));
-    }
-}

@@ -129,6 +129,7 @@ enum Opt {
     PrerequisiteFunction = 20_312,
     PrerequisiteData = 10_313,
     Protocols = 10_318,
+    Share = 10_100,
     RedirectProtocols = 10_319,
 }
 
@@ -180,6 +181,8 @@ pub(super) struct SocketInput {
     pub(super) error: *mut c_int,
 }
 
+// The payload links libcurl from C; host tests that open real local connections need it here.
+#[cfg_attr(test, link(name = "curl"))]
 unsafe extern "C" {
     fn curl_easy_init() -> *mut c_void;
     fn curl_easy_getinfo(handle: *mut c_void, info: c_uint, ...) -> c_uint;
@@ -287,6 +290,16 @@ impl Drop for Easy {
 }
 
 impl Easy {
+    /// A handle that fetches `url` with no job (tests).
+    #[cfg(test)]
+    pub(super) fn plain(url: &CStr) -> Option<Self> {
+        let easy = Self::unconfigured()?;
+        string(easy.ptr(), Opt::Url, url.as_ptr());
+        long(easy.ptr(), Opt::NoSignal, 1);
+        long(easy.ptr(), Opt::NoProgress, 0);
+        Some(easy)
+    }
+
     pub(super) fn unconfigured() -> Option<Self> {
         NonNull::new(unsafe { curl_easy_init() }).map(Self)
     }
@@ -307,19 +320,16 @@ impl Easy {
         ] {
             string(handle, option, value.as_ptr());
         }
+        secure(handle, Pool::Other);
         for (option, value) in [
-            (Opt::VerifyPeer, 1),
-            (Opt::VerifyHost, 2),
             (Opt::FollowLocation, 0),
             (Opt::ConnectTimeout, 8),
             (Opt::Timeout, 30),
-            (Opt::NoSignal, 1),
             (Opt::NoProgress, 0),
         ] {
             long(handle, option, value);
         }
         unsafe {
-            curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob));
             curl_easy_setopt(handle, Opt::WriteFunction, collect);
             curl_easy_setopt(handle, Opt::HeaderFunction, header);
             curl_easy_setopt(handle, Opt::ProgressFunction, progress);
@@ -427,19 +437,16 @@ pub(super) unsafe fn account_fetch(
     ] {
         string(handle, option, value.as_ptr());
     }
+    secure(handle, Pool::Public);
     for (option, value) in [
-        (Opt::VerifyPeer, 1),
-        (Opt::VerifyHost, 2),
         (Opt::FollowLocation, 0),
         (Opt::ConnectTimeout, options.connect_timeout),
         (Opt::Timeout, options.timeout),
-        (Opt::NoSignal, 1),
         (Opt::NoProgress, 0),
     ] {
         long(handle, option, value);
     }
     unsafe {
-        curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob));
         curl_easy_setopt(
             handle,
             Opt::OpenSocket,
@@ -555,9 +562,9 @@ impl ProviderCurl {
         ] {
             string(handle, option, value.as_ptr());
         }
+        // `fetch` limits its sockets to public addresses.
+        secure(handle, Pool::Public);
         for (option, value) in [
-            (Opt::VerifyPeer, 1),
-            (Opt::VerifyHost, 2),
             (
                 Opt::FollowLocation,
                 c_long::from(!pspkg && options.headers.is_none() && options.post.is_none()),
@@ -565,7 +572,6 @@ impl ProviderCurl {
             (Opt::MaxRedirects, 3),
             (Opt::ConnectTimeout, 6),
             (Opt::Timeout, options.timeout),
-            (Opt::NoSignal, 1),
             (Opt::NoProgress, 0),
         ] {
             long(handle, option, value);
@@ -588,11 +594,8 @@ impl ProviderCurl {
                 string(handle, option, value.as_ptr());
             }
         }
-        unsafe {
-            curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob));
-            if options.archive_session {
-                archive_account_apply(handle);
-            }
+        if options.archive_session {
+            unsafe { archive_account_apply(handle) };
         }
         Some(curl)
     }
@@ -676,9 +679,10 @@ impl ProviderCurl {
     }
 }
 
-fn fixed_request(url: &CStr, protocols: &CStr, agent: &CStr) -> Option<Easy> {
-    let easy = Easy(NonNull::new(unsafe { curl_easy_init() })?);
+fn fixed_request(url: &CStr, protocols: &CStr, agent: &CStr, pool: Pool) -> Option<Easy> {
+    let easy = Easy::unconfigured()?;
     let handle = easy.ptr();
+    secure(handle, pool);
     for (option, value) in [
         (Opt::Url, url),
         (Opt::Protocols, protocols),
@@ -688,16 +692,12 @@ fn fixed_request(url: &CStr, protocols: &CStr, agent: &CStr) -> Option<Easy> {
         string(handle, option, value.as_ptr());
     }
     for (option, value) in [
-        (Opt::VerifyPeer, 1),
-        (Opt::VerifyHost, 2),
         (Opt::FollowLocation, 0),
         (Opt::ConnectTimeout, 5),
         (Opt::Timeout, 7),
-        (Opt::NoSignal, 1),
     ] {
         long(handle, option, value);
     }
-    unsafe { curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob)) };
     Some(easy)
 }
 
@@ -713,21 +713,16 @@ pub(super) unsafe fn public_feed_request(
         return 0;
     };
     let handle = easy.ptr();
-    unsafe {
-        curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob));
-    }
+    secure(handle, Pool::Other);
     let strings = [
         (Opt::Url, url),
         (Opt::Protocols, protocols),
         (Opt::UserAgent, agent),
     ];
     let settings = [
-        (Opt::VerifyPeer, 1),
-        (Opt::VerifyHost, 2),
         (Opt::FollowLocation, 0),
         (Opt::ConnectTimeout, 3),
         (Opt::Timeout, 6),
-        (Opt::NoSignal, 1),
     ];
     if strings
         .into_iter()
@@ -759,7 +754,7 @@ pub(super) unsafe fn archive_request(
     let Some(headers) = Headers::new(&[c"Accept: application/json"]) else {
         return 0;
     };
-    let Some(easy) = fixed_request(url, protocols, agent) else {
+    let Some(easy) = fixed_request(url, protocols, agent, Pool::Public) else {
         return 0;
     };
     let handle = easy.ptr();
@@ -794,8 +789,9 @@ pub(super) unsafe fn update_request(
     context: *mut c_void,
     cancel: &AtomicBool,
 ) -> Option<(c_uint, c_long)> {
-    let easy = Easy(NonNull::new(unsafe { curl_easy_init() })?);
+    let easy = Easy::unconfigured()?;
     let handle = easy.ptr();
+    secure(handle, Pool::Other);
     for (option, value) in [
         (Opt::Url, url),
         (Opt::Protocols, protocols),
@@ -804,18 +800,14 @@ pub(super) unsafe fn update_request(
         string(handle, option, value.as_ptr());
     }
     for (option, value) in [
-        (Opt::VerifyPeer, 1),
-        (Opt::VerifyHost, 2),
         (Opt::ConnectTimeout, 10),
         (Opt::Timeout, 180),
         (Opt::LowSpeedLimit, 1024),
         (Opt::LowSpeedTime, 30),
-        (Opt::NoSignal, 1),
     ] {
         long(handle, option, value);
     }
     unsafe {
-        curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob));
         curl_easy_setopt(handle, Opt::WriteFunction, collect);
         curl_easy_setopt(handle, Opt::HeaderFunction, header);
     }
@@ -899,7 +891,8 @@ pub(super) fn post_notification(
     let Some(headers) = Headers::new(headers) else {
         return 0;
     };
-    let Some(easy) = fixed_request(url, c"http,https", agent) else {
+    // ntfy servers may be on the LAN: nothing shared.
+    let Some(easy) = fixed_request(url, c"http,https", agent, Pool::Local) else {
         return 0;
     };
     let handle = easy.ptr();
@@ -985,6 +978,115 @@ pub(super) fn error_string(code: c_uint) -> &'static CStr {
     unsafe { CStr::from_ptr(curl_easy_strerror(code)) }
 }
 
+/// Which shared connection pool a handle joins (`share`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pool {
+    /// Sockets limited to public addresses (`provider_open_socket`).
+    Public,
+    /// Remote hosts without that check.
+    Other,
+    /// Loopback or LAN servers: nothing shared; connections close with the handle.
+    Local,
+}
+
+/// Verified TLS against Orbit's CA bundle and no signals, which every remote
+/// request uses, then the shared caches for `pool`. Call again after
+/// `curl_easy_reset`, which clears them.
+fn secure(handle: *mut c_void, pool: Pool) {
+    for (option, value) in [(Opt::VerifyPeer, 1), (Opt::VerifyHost, 2), (Opt::NoSignal, 1)] {
+        long(handle, option, value);
+    }
+    unsafe { curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob)) };
+    share::attach(handle, pool);
+}
+
+/// Process-wide connection, TLS session and DNS caches. A request reuses a
+/// kept-alive connection any earlier handle opened to the same host instead
+/// of a new TCP and TLS handshake: a provider page, its resolve call and the
+/// download itself ride one connection. Handles whose sockets are limited to
+/// public addresses pool apart from the rest, so a connection opened without
+/// that check is never handed to one that needs it. Cookies are never shared.
+mod share {
+    use super::{Opt, Pool, curl_easy_setopt};
+    use std::ffi::{c_int, c_uint, c_void};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    unsafe extern "C" {
+        fn curl_share_init() -> *mut c_void;
+        fn curl_share_setopt(share: *mut c_void, option: c_int, ...) -> c_uint;
+    }
+
+    const SHARE: c_int = 1;
+    const LOCK_FUNCTION: c_int = 3;
+    const UNLOCK_FUNCTION: c_int = 4;
+    const USER_DATA: c_int = 5;
+    /// CURL_LOCK_DATA_DNS, _SSL_SESSION and _CONNECT.
+    const SHARED: [c_int; 3] = [3, 4, 5];
+
+    /// One lock per curl_lock_data value, per pool.
+    type Locks = [AtomicBool; 8];
+    static LOCKS: [Locks; 2] = [const { [const { AtomicBool::new(false) }; 8] }; 2];
+    static POOLS: [OnceLock<usize>; 2] = [OnceLock::new(), OnceLock::new()];
+
+    fn slot(locks: *mut c_void, data: c_int) -> Option<&'static AtomicBool> {
+        let locks = unsafe { locks.cast::<Locks>().as_ref::<'static>()? };
+        locks.get(usize::try_from(data).ok()?)
+    }
+
+    unsafe extern "C" fn lock(_: *mut c_void, data: c_int, _: c_int, locks: *mut c_void) {
+        let Some(flag) = slot(locks, data) else {
+            return;
+        };
+        // Held only for curl's own bookkeeping, never across network waits.
+        while flag
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
+    }
+
+    unsafe extern "C" fn unlock(_: *mut c_void, data: c_int, locks: *mut c_void) {
+        if let Some(flag) = slot(locks, data) {
+            flag.store(false, Ordering::Release);
+        }
+    }
+
+    fn create(locks: &'static Locks) -> usize {
+        type Lock = unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_void);
+        type Unlock = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void);
+        let share = unsafe { curl_share_init() };
+        if share.is_null() {
+            return 0;
+        }
+        let user = std::ptr::from_ref(locks).cast::<c_void>();
+        let ready = unsafe {
+            curl_share_setopt(share, LOCK_FUNCTION, lock as Lock) == 0
+                && curl_share_setopt(share, UNLOCK_FUNCTION, unlock as Unlock) == 0
+                && curl_share_setopt(share, USER_DATA, user) == 0
+        };
+        let shared = SHARED
+            .iter()
+            .filter(|&&data| unsafe { curl_share_setopt(share, SHARE, data) } == 0)
+            .count();
+        // Never freed: handles may use it until the process exits.
+        if ready && shared > 0 { share as usize } else { 0 }
+    }
+
+    pub(super) fn attach(handle: *mut c_void, pool: Pool) {
+        let index = match pool {
+            Pool::Public => 0,
+            Pool::Other => 1,
+            Pool::Local => return,
+        };
+        let share = *POOLS[index].get_or_init(|| create(&LOCKS[index]));
+        if share != 0 {
+            unsafe { curl_easy_setopt(handle, Opt::Share, share as *mut c_void) };
+        }
+    }
+}
+
 fn long(handle: *mut c_void, option: Opt, value: c_long) {
     unsafe { curl_easy_setopt(handle, option, value) };
 }
@@ -1041,16 +1143,17 @@ impl ArtworkTransport {
         ] {
             string(handle, option, value.as_ptr());
         }
+        secure(
+            handle,
+            if request.local { Pool::Local } else { Pool::Public },
+        );
         for (option, value) in [
-            (Opt::VerifyPeer, 1),
-            (Opt::VerifyHost, 2),
             (Opt::DisallowUsername, 1),
             (Opt::FollowLocation, c_long::from(request.redirects)),
             (Opt::MaxRedirects, 3),
             (Opt::MaxConnects, if request.local { 1 } else { 4 }),
             (Opt::ConnectTimeout, if request.local { 1 } else { 8 }),
             (Opt::Timeout, if request.local { 3 } else { 25 }),
-            (Opt::NoSignal, 1),
             (Opt::NoProgress, 0),
         ] {
             long(handle, option, value);
@@ -1061,7 +1164,6 @@ impl ArtworkTransport {
             *const super::provider_network::CurlAddress,
         ) -> c_int = provider_open_socket;
         unsafe {
-            curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob));
             curl_easy_setopt(handle, Opt::MaxFileSizeLarge, request.limit);
             if !request.local {
                 curl_easy_setopt(handle, Opt::OpenSocket, open);
@@ -1101,13 +1203,11 @@ impl Easy {
         ] {
             string(handle, option, value.as_ptr());
         }
+        secure(handle, Pool::Public);
         for (option, value) in [
-            (Opt::VerifyPeer, 1),
-            (Opt::VerifyHost, 2),
             (Opt::FollowLocation, 0),
             (Opt::ConnectTimeout, 3),
             (Opt::Timeout, 6),
-            (Opt::NoSignal, 1),
             (Opt::NoProgress, 0),
         ] {
             long(handle, option, value);
@@ -1118,7 +1218,6 @@ impl Easy {
             *const super::provider_network::CurlAddress,
         ) -> c_int = provider_open_socket;
         unsafe {
-            curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob));
             curl_easy_setopt(handle, Opt::OpenSocket, open);
             curl_easy_setopt(handle, Opt::HeaderFunction, callbacks.header);
             curl_easy_setopt(handle, Opt::WriteFunction, callbacks.body);
@@ -1156,13 +1255,15 @@ impl Easy {
             release.url.as_ptr()
         };
         string(handle, Opt::Url, url);
-        unsafe { curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob)) };
+        // Probes, every attempt and each range connection of a download reuse
+        // the connections the ones before them opened.
+        secure(
+            handle,
+            if route.guarded(release) { Pool::Public } else { Pool::Other },
+        );
         for (option, value) in [
-            (Opt::VerifyPeer, 1),
-            (Opt::VerifyHost, 2),
             (Opt::FollowLocation, 1),
             (Opt::MaxRedirects, 5),
-            (Opt::NoSignal, 1),
             (Opt::ConnectTimeout, 20),
             (Opt::LowSpeedLimit, 1024),
             (
@@ -1306,6 +1407,13 @@ impl Easy {
     }
 }
 
+/// The status of the reply `handle` is receiving; usable from its callbacks.
+pub(super) fn response_status(handle: *mut c_void) -> c_long {
+    let mut status: c_long = 0;
+    unsafe { curl_easy_getinfo(handle, RESPONSE_CODE, ptr::from_mut(&mut status)) };
+    status
+}
+
 pub(super) fn effective(handle: *mut c_void) -> *const c_char {
     let mut address: *const c_char = ptr::null();
     if unsafe { curl_easy_getinfo(handle, EFFECTIVE_URL, &mut address as *mut *const c_char) } != 0
@@ -1410,4 +1518,77 @@ unsafe extern "C" fn socket_buffer(transfer: *mut Transfer, fd: c_int, _purpose:
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A keep-alive server answering "ok"; counts the connections it accepts.
+    fn server() -> (CString, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = CString::new(format!("http://{}/", listener.local_addr().expect("address")))
+            .expect("url");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut out = stream;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line == "\r\n"
+                            && out
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, accepted)
+    }
+
+    fn fetch_once(url: &CStr, pool: Pool) {
+        unsafe extern "C" fn discard(_: *mut c_char, a: usize, b: usize, _: *mut c_void) -> usize {
+            a * b
+        }
+        let easy = Easy::plain(url).expect("handle");
+        share::attach(easy.ptr(), pool);
+        unsafe { curl_easy_setopt(easy.ptr(), Opt::WriteFunction, discard as DataCallback) };
+        assert_eq!(easy.perform(), 0);
+        assert_eq!(easy.status(), 200);
+    }
+
+    #[test]
+    fn separate_handles_reuse_one_connection_through_the_shared_pool() {
+        // handles in a shared pool reuse the connection the first one opened
+        {
+            let (url, accepted) = server();
+            for _ in 0..3 {
+                fetch_once(&url, Pool::Other);
+            }
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        }
+        // local handles share nothing: each opens its own connection
+        {
+            let (url, accepted) = server();
+            for _ in 0..2 {
+                fetch_once(&url, Pool::Local);
+            }
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        }
+    }
 }

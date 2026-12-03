@@ -740,24 +740,26 @@ mod tests {
     }
 
     #[test]
-    fn ordered_failure_stops_and_skips_the_remaining_downloads() {
-        let mut bundle = bundle(true);
-        bundle.fail(c"Unavailable");
-        bundle.finish();
-        assert_eq!(bundle.state, c"stopped");
-        assert_eq!(bundle.message.as_c_str(), c"Unavailable");
-        assert_eq!(bundle.items[0].state, c"failed");
-        assert_eq!(bundle.items[1].state, c"skipped");
-        assert!(!bundle.active);
-    }
-
-    #[test]
-    fn unordered_failure_keeps_the_next_download_pending() {
-        let mut bundle = bundle(false);
-        bundle.fail(c"Unavailable");
-        assert_eq!(bundle.state, c"running");
-        assert_eq!(bundle.items[0].state, c"failed");
-        assert_eq!(bundle.items[1].state, c"pending");
-        assert_eq!(bundle.next, 1);
+    fn bundle_failure_stops_ordered_downloads_and_continues_unordered_ones() {
+        // ordered failure stops and skips the remaining downloads
+        {
+            let mut bundle = bundle(true);
+            bundle.fail(c"Unavailable");
+            bundle.finish();
+            assert_eq!(bundle.state, c"stopped");
+            assert_eq!(bundle.message.as_c_str(), c"Unavailable");
+            assert_eq!(bundle.items[0].state, c"failed");
+            assert_eq!(bundle.items[1].state, c"skipped");
+            assert!(!bundle.active);
+        }
+        // unordered failure keeps the next download pending
+        {
+            let mut bundle = bundle(false);
+            bundle.fail(c"Unavailable");
+            assert_eq!(bundle.state, c"running");
+            assert_eq!(bundle.items[0].state, c"failed");
+            assert_eq!(bundle.items[1].state, c"pending");
+            assert_eq!(bundle.next, 1);
+        }
     }
 }

@@ -67,6 +67,7 @@ mod links;
 mod notify;
 mod ntfy;
 mod package_platform;
+mod package_reclaim;
 mod package_stream;
 mod package_ws;
 mod package_receipts;

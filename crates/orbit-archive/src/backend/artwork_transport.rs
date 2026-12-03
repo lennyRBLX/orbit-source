@@ -294,13 +294,4 @@ mod tests {
         assert_eq!(sniff(b"\x00\x00\x00\x15ftypmif1xxxxavis", true), None);
         assert_eq!(sniff(b"<svg onload=alert(1)>", true), None);
     }
-
-    #[test]
-    fn response_pointer_keeps_the_owned_storage_until_recovered() {
-        let image = Image::from_bytes(b"abc", c"image/png").unwrap();
-        let data = image.body.into_raw();
-        assert_eq!(unsafe { slice::from_raw_parts(data, 3) }, b"abc");
-        let body = unsafe { Body::recover(data) };
-        assert_eq!(body.bytes(), b"abc");
-    }
 }

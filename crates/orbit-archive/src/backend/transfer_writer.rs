@@ -499,45 +499,47 @@ mod tests {
     }
 
     #[test]
-    fn flushes_range_data_before_saving_final_cursors() {
-        let fixture = Fixture::default();
-        let file = tempfile::tempfile().unwrap();
-        let writer = writer(&fixture, &file);
-        assert_eq!(
-            unsafe { transfer_writer_enqueue(writer, 1, b"second".as_ptr(), 6) },
-            0
-        );
-        assert_eq!(
-            unsafe { transfer_writer_enqueue(writer, 0, b"first".as_ptr(), 5) },
-            0
-        );
-        assert_eq!(
-            unsafe { transfer_writer_finish(writer, ptr::null_mut(), 0) },
-            0
-        );
-        assert_eq!(*fixture.saved.lock().unwrap(), [5, 6]);
-        let mut data = [0; 14];
-        file.read_exact_at(&mut data, 0).unwrap();
-        assert_eq!(&data, b"first\0\0\0second");
-    }
-
-    #[test]
-    fn failed_write_does_not_checkpoint_buffered_data() {
-        let fixture = Fixture::default();
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let read_only = File::open(file.path()).unwrap();
-        let writer = writer(&fixture, &read_only);
-        assert_eq!(
-            unsafe { transfer_writer_enqueue(writer, 0, b"bytes".as_ptr(), 5) },
-            0
-        );
-        let mut error = [0; 80];
-        assert_eq!(
-            unsafe { transfer_writer_finish(writer, error.as_mut_ptr(), error.len()) },
-            -1
-        );
-        assert!(fixture.saved.lock().unwrap().is_empty());
-        let error = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
-        assert_eq!(error.to_str().unwrap(), WRITE_FAILED);
+    fn checkpoints_only_data_that_reached_the_disk() {
+        // flushes range data before saving final cursors
+        {
+            let fixture = Fixture::default();
+            let file = tempfile::tempfile().unwrap();
+            let writer = writer(&fixture, &file);
+            assert_eq!(
+                unsafe { transfer_writer_enqueue(writer, 1, b"second".as_ptr(), 6) },
+                0
+            );
+            assert_eq!(
+                unsafe { transfer_writer_enqueue(writer, 0, b"first".as_ptr(), 5) },
+                0
+            );
+            assert_eq!(
+                unsafe { transfer_writer_finish(writer, ptr::null_mut(), 0) },
+                0
+            );
+            assert_eq!(*fixture.saved.lock().unwrap(), [5, 6]);
+            let mut data = [0; 14];
+            file.read_exact_at(&mut data, 0).unwrap();
+            assert_eq!(&data, b"first\0\0\0second");
+        }
+        // failed write does not checkpoint buffered data
+        {
+            let fixture = Fixture::default();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let read_only = File::open(file.path()).unwrap();
+            let writer = writer(&fixture, &read_only);
+            assert_eq!(
+                unsafe { transfer_writer_enqueue(writer, 0, b"bytes".as_ptr(), 5) },
+                0
+            );
+            let mut error = [0; 80];
+            assert_eq!(
+                unsafe { transfer_writer_finish(writer, error.as_mut_ptr(), error.len()) },
+                -1
+            );
+            assert!(fixture.saved.lock().unwrap().is_empty());
+            let error = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
+            assert_eq!(error.to_str().unwrap(), WRITE_FAILED);
+        }
     }
 }

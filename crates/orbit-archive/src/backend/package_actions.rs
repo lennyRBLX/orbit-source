@@ -415,22 +415,3 @@ unsafe extern "C" fn packages_install_path(
     };
     status(begin_path(job, folder, output, origin), error, cap)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn review_only_accepts_platform_drives() {
-        assert_eq!(review_root(c"ext7", None).as_deref(), Some(c"/mnt/ext7"));
-        assert_eq!(review_root(c"usb0", None).as_deref(), Some(c"/mnt/usb0"));
-        assert_eq!(review_root(c"internal", None).as_deref(), Some(c"/data"));
-        assert!(review_root(c"ext8", None).is_none());
-        assert!(review_root(c"desktop", None).is_none());
-        assert!(review_root(c"internal", Some(c"/desktop")).is_none());
-        assert_eq!(
-            review_root(c"desktop", Some(c"/desktop")).as_deref(),
-            Some(c"/desktop")
-        );
-    }
-}

@@ -702,25 +702,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mirror_reserve_prefers_a_first_alternate_per_visible_group() {
-        let keys = ["a", "a", "a", "b", "b", "", "c", "c"];
-        assert_eq!(
-            retained(keys.into_iter(), 2, 2),
-            [true, true, false, true, true, false, false, false]
-        );
-    }
-
-    #[test]
-    fn only_the_matching_provider_is_removed_from_variant() {
-        let provider = provider_index(b"datanodes.to").unwrap();
-        assert_eq!(
-            variant("Datanodes.to — Deluxe + DLC".as_bytes(), provider),
-            Some(b"deluxe + dlc".to_vec())
-        );
-        assert_eq!(
-            variant(b"Deluxe Data Nodes", provider),
-            Some(b"deluxe".to_vec())
-        );
-        assert_eq!(variant(b"Deluxe Rootz", provider), None);
+    fn variants_reserve_one_mirror_per_group_and_drop_only_the_failed_provider() {
+        // mirror reserve prefers a first alternate per visible group
+        {
+            let keys = ["a", "a", "a", "b", "b", "", "c", "c"];
+            assert_eq!(
+                retained(keys.into_iter(), 2, 2),
+                [true, true, false, true, true, false, false, false]
+            );
+        }
+        // only the matching provider is removed from variant
+        {
+            let provider = provider_index(b"datanodes.to").unwrap();
+            assert_eq!(
+                variant("Datanodes.to — Deluxe + DLC".as_bytes(), provider),
+                Some(b"deluxe + dlc".to_vec())
+            );
+            assert_eq!(
+                variant(b"Deluxe Data Nodes", provider),
+                Some(b"deluxe".to_vec())
+            );
+            assert_eq!(variant(b"Deluxe Rootz", provider), None);
+        }
     }
 }

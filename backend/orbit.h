@@ -22,7 +22,7 @@
 /* Connections per download: the setting's range (1–64), and its default. */
 #define ORBIT_MAX_RANGES 64
 #define ORBIT_DEFAULT_CONNECTIONS 8
-#define ORBIT_VERSION "1.9.7-community.12"
+#define ORBIT_VERSION "1.9.7-community.13"
 #define ORBIT_DIRECT_SOURCE "direct-url"
 typedef struct {
 #define RELEASE_TEXT(name, size) char name[size];

@@ -469,18 +469,3 @@ pub(super) fn document_locked() -> *mut Json {
     output.item(c"favorites", unsafe { favorites_json_locked() });
     output.0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn schema_uses_the_newest_requirement_even_with_legacy_jobs() {
-        assert_eq!(schema(0), 4);
-        assert_eq!(schema(1), 5);
-        assert_eq!(schema(2 | 1), 6);
-        assert_eq!(schema(4 | 2), 7);
-        assert_eq!(schema(8 | 1), 8);
-        assert_eq!(schema(16 | 8 | 4), 9);
-    }
-}

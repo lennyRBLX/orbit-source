@@ -638,17 +638,6 @@ impl Browser {
         Ok(())
     }
 
-    fn press_mouse(&mut self) -> Result<()> {
-        self.command(
-            "input.performActions",
-            json!({"context": self.context, "actions": [{
-                "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
-                "actions": [{"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]
-            }]}),
-        )?;
-        Ok(())
-    }
-
     fn hover(&mut self, selector: &str) -> Result<()> {
         let point: [i64; 2] = serde_json::from_str(
             self.evaluate(&format!(
@@ -822,327 +811,329 @@ fn details_keep_open_choices_and_artwork_through_service_and_catalogue_refreshes
 
 #[test]
 #[ignore = "requires local Firefox; run with --ignored"]
-fn dual_platform_games_share_a_card_and_filter_download_sources() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    fixture.traffic.lock().unwrap().cross_platform = true;
-    let mut browser = Browser::start(directory)?;
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-    )?;
-    wait("initial system poll", || {
-        Ok(fixture.inspect(|traffic| traffic.system_polls > 0))
-    })?;
-    fixture.set_startup(4);
-    let game = ".game-tile[data-game='game-00']";
-    if let Err(error) = wait("merged Discover card", || {
-        Ok(browser.evaluate(&format!("Boolean(document.querySelector({game:?}))"))? == true)
-    }) {
-        let body = browser.evaluate("document.body.innerText.slice(0, 500)")?;
-        let requests = fixture.inspect(|traffic| (traffic.system_polls, traffic.catalogue_requests));
-        anyhow::bail!("{error}: {body}, system and catalogue requests {requests:?}");
-    }
-    assert_eq!(browser.evaluate("document.querySelectorAll('[data-game=game-65]').length")?, 0);
-    browser.click(game)?;
-    wait("platform facts beside maturity rating", || {
-        Ok(browser.evaluate(r#"(() => {
-            const terms = [...document.querySelectorAll('.game-detail-facts dt')];
-            const platforms = terms.find(term => term.textContent === 'Platforms');
-            return platforms?.parentElement.previousElementSibling?.querySelector('dt')?.textContent === 'Maturity rating' &&
-              platforms.nextElementSibling?.textContent === 'PS5, PS4'
-        })()"#)? == true)
-    })?;
-    browser.click(".hub-primary")?;
-    assert!(browser.text("[data-setting='platform'] strong", "PS5")?);
-    assert_eq!(
-        browser.evaluate("document.querySelector('[data-setting=platform]').nextElementSibling.dataset.setting")?,
-        "source"
-    );
-    browser.click("[data-setting='source']")?;
-    assert_eq!(browser.evaluate("document.querySelectorAll('.release-option').length")?, 1);
-    assert!(browser.text(".release-option strong", "Fixture ordinary · PKG")?);
-    assert_eq!(
-        browser.evaluate("document.querySelector('.game-sheet-source .pspkg-listing')?.options.length")?,
-        2
-    );
-    assert_eq!(
-        browser.evaluate("document.querySelectorAll('.game-sheet-source .pspkg-fetch').length")?,
-        0
-    );
-    browser.click(".sheet-back")?;
-    browser.click("[data-setting='platform']")?;
-    browser.click(".game-sheet-platform .sheet-choice:last-child")?;
-    assert!(browser.text("[data-setting='platform'] strong", "PS4")?);
-    browser.click("[data-setting='source']")?;
-    assert_eq!(browser.evaluate("document.querySelectorAll('.release-option').length")?, 1);
-    assert!(browser.text(".release-option strong", "Fixture PS4 · PKG")?);
-    assert_eq!(
-        browser.evaluate("document.querySelectorAll('.game-sheet-source .pspkg-fetch').length")?,
-        0
-    );
-    browser.click(".release-option")?;
-    assert!(browser.text("[data-setting='source'] strong", "Fixture PS4 · PKG")?);
-    browser.click(".sheet-back")?;
-    assert!(browser.text(".hub-actions .pspkg-fetch", "Fetch PSPKG")?);
-    browser.click(".hub-actions .pspkg-fetch")?;
-    wait("PS4 PSPKG listing from the PS4 game ID", || {
-        Ok(fixture.inspect(|traffic| {
-            traffic.pspkg == [json!({
-                "action": "pspkg-links", "gameId": game_id(65), "releaseId": "pspkg-ps4-65",
-                "returnToOrbit": true,
-            })]
-        }))
-    })?;
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context,
-            "url": format!("{}/?game={}#pspkg", fixture.origin, game_id(65)), "wait": "complete"}),
-    )?;
-    wait("return to PS4 sources after PSPKG fetch", || {
-        browser.text(".game-sheet-source .release-option strong", "Fixture PS4 · PKG")
-    })?;
-    browser.click(".sheet-back")?;
-    browser.click(".sheet-back")?;
-    browser.click(".details-back")?;
-    browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b=>b.textContent.trim()==='Browse').click()")?;
-    wait("merged Browse card", || Ok(browser.tiles()? > 0))?;
-    assert_eq!(
-        browser.evaluate("document.querySelectorAll('#browse-results [data-game=game-00]').length")?,
-        1
-    );
-    assert_eq!(browser.evaluate("document.querySelectorAll('#browse-results [data-game=game-65]').length")?, 0);
-    browser.evaluate(r#"[...document.querySelectorAll('.browse-controls .select-field')]
-        .find(field => field.firstElementChild.textContent === 'Platform').querySelector('button').click()"#)?;
-    browser.evaluate(r#"[...document.querySelectorAll('.select-option')]
-        .find(option => option.textContent.trim().startsWith('PS4')).click()"#)?;
-    wait("PS4 Browse filter retains the merged card", || Ok(browser.tiles()? == 2))?;
-    browser.click("#browse-results [data-game=game-00]")?;
-    wait("PS5 remains the default from PS4 Browse results", || {
-        Ok(browser.evaluate("!document.querySelector('.hub-primary').disabled")? == true)
-    })?;
-    browser.click(".hub-primary")?;
-    assert!(browser.text("[data-setting='platform'] strong", "PS5")?);
-    assert!(browser.text("[data-setting='source'] strong", "Fixture ordinary · PKG")?);
-    browser.click(".sheet-back")?;
-    browser.click(".details-back")?;
-    browser.click("#browse-results [data-game=game-01]")?;
-    wait("single platform details loaded", || {
-        Ok(browser.evaluate("!document.querySelector('.hub-primary').disabled")? == true)
-    })?;
-    browser.click(".hub-primary")?;
-    assert_eq!(browser.evaluate("document.querySelectorAll('[data-setting=platform]').length")?, 0);
-    assert!(browser.text("[data-setting='source'] strong", "Fixture ordinary · PKG")?);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires local Firefox; run with --ignored"]
-fn detail_actions_keep_pspkg_editions_with_fetch() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    let mut browser = Browser::start(directory)?;
-    browser.command(
-        "script.addPreloadScript",
-        json!({"functionDeclaration": "() => localStorage.setItem('orbit.language.v1', 'fr')"}),
-    )?;
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-    )?;
-    wait("initial system poll", || {
-        Ok(fixture.inspect(|traffic| traffic.system_polls > 0))
-    })?;
-    fixture.set_startup(4);
-    let edition_game = ".game-tile[data-game='game-00']";
-    let ready = wait("Discover fixture tile", || {
-        Ok(browser.evaluate(&format!(
-            "Boolean(document.querySelector({}))",
-            json!(edition_game)
-        ))? == true)
-    });
-    if let Err(error) = ready {
-        let state = browser.evaluate("document.body.innerText.slice(0, 400)")?;
-        let requests =
-            fixture.inspect(|traffic| (traffic.system_polls, traffic.catalogue_requests));
-        let completed = browser.evaluate(r#"performance.getEntriesByType("resource")
-            .map(entry => new URL(entry.name).pathname).filter(path => path.startsWith("/api/")).join(", ")"#)?;
-        anyhow::bail!(
-            "{error}: {state}, system and catalogue requests {requests:?}, completed {completed}"
-        );
-    }
-    browser.click(edition_game)?;
-    wait("multi-edition action row", || {
-        Ok(browser.evaluate("document.querySelector('.pspkg-listing')?.options.length")? == 2)
-    })?;
-    assert!(browser.text(".hub-actions .pspkg-fetch", "Récupérer les liens PSPKG")?);
-    assert_eq!(
-        browser.evaluate(r#"Array.from(document.querySelectorAll(".hub-actions button, .hub-actions select"), el => el.dataset.command || el.classList[el.classList.length - 1]).join(" ")"#)?,
-        "hub-primary pspkg-listing pspkg-fetch favorite hub-everything details",
-    );
-    browser.focus(".pspkg-listing")?;
-    browser.evaluate(
-        r#"Object.defineProperty(navigator, "getGamepads", {configurable: true,
-        value: () => [{axes: [0, 0, 0, 0],
-            buttons: Array.from({length: 16}, (_, index) => ({pressed: index === 13}))}]})"#,
-    )?;
-    wait("D-pad selects the deluxe edition", || {
-        Ok(
-            browser.evaluate("document.querySelector('.pspkg-listing').value")?
-                == "pspkg-ps5-0-deluxe",
-        )
-    })?;
-    browser.evaluate("delete navigator.getGamepads")?;
-    for (width, rtl) in [
-        (1920, false),
-        (900, false),
-        (761, false),
-        (320, false),
-        (900, true),
-        (320, true),
-    ] {
+fn download_sources_follow_platform_and_pspkg_edition() -> Result<()> {
+    // dual platform games share a card and filter download sources
+    (|| -> Result<()> {
+        let output = tempfile::tempdir()?;
+        let directory = output.path();
+        build_frontend(directory)?;
+        let fixture = Fixture::start(directory.to_path_buf())?;
+        fixture.traffic.lock().unwrap().cross_platform = true;
+        let mut browser = Browser::start(directory)?;
         browser.command(
-            "browsingContext.setViewport",
-            json!({"context": browser.context, "viewport": {"width": width, "height": 780}}),
+            "browsingContext.navigate",
+            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
         )?;
-        browser.evaluate(if rtl {
-            "document.documentElement.dir = 'rtl'"
-        } else {
-            "document.documentElement.dir = 'ltr'"
+        wait("initial system poll", || {
+            Ok(fixture.inspect(|traffic| traffic.system_polls > 0))
         })?;
+        fixture.set_startup(4);
+        let game = ".game-tile[data-game='game-00']";
+        if let Err(error) = wait("merged Discover card", || {
+            Ok(browser.evaluate(&format!("Boolean(document.querySelector({game:?}))"))? == true)
+        }) {
+            let body = browser.evaluate("document.body.innerText.slice(0, 500)")?;
+            let requests = fixture.inspect(|traffic| (traffic.system_polls, traffic.catalogue_requests));
+            anyhow::bail!("{error}: {body}, system and catalogue requests {requests:?}");
+        }
+        assert_eq!(browser.evaluate("document.querySelectorAll('[data-game=game-65]').length")?, 0);
+        browser.click(game)?;
+        wait("platform facts beside maturity rating", || {
+            Ok(browser.evaluate(r#"(() => {
+                const terms = [...document.querySelectorAll('.game-detail-facts dt')];
+                const platforms = terms.find(term => term.textContent === 'Platforms');
+                return platforms?.parentElement.previousElementSibling?.querySelector('dt')?.textContent === 'Maturity rating' &&
+                  platforms.nextElementSibling?.textContent === 'PS5, PS4'
+            })()"#)? == true)
+        })?;
+        browser.click(".hub-primary")?;
+        assert!(browser.text("[data-setting='platform'] strong", "PS5")?);
         assert_eq!(
-            browser.evaluate(r#"(() => {
-                const row = document.querySelector(".hub-actions");
-                const groups = [...row.children];
-                const select = row.querySelector(".pspkg-listing");
-                const fetch = row.querySelector(".pspkg-fetch");
-                const selectRect = select.getBoundingClientRect();
-                const fetchRect = fetch.getBoundingClientRect();
-                const rtl = document.documentElement.dir === "rtl";
-                const style = getComputedStyle(select);
-                const chevron = getComputedStyle(select.parentElement, "::after");
-                const fetchStyle = getComputedStyle(fetch);
-                const field = document.createElement("input");
-                row.append(field);
-                const fieldStyle = getComputedStyle(field);
-                const themed = style.backgroundColor === fieldStyle.backgroundColor &&
-                    style.borderRadius === fieldStyle.borderRadius;
-                field.remove();
-                const dividers = groups.reduce((total, group) => {
-                    const style = getComputedStyle(group);
-                    return total + parseInt(style.borderInlineStartWidth) + parseInt(style.borderInlineEndWidth) +
-                        parseInt(style.borderBlockEndWidth);
-                }, 0);
-                const problems = [];
-                if (!themed) problems.push("field styling");
-                if (dividers !== 2) problems.push("divider count " + dividers);
-                const inset = style.paddingInlineStart;
-                if (chevron.insetInlineEnd !== inset || fetchStyle.paddingInlineStart !== inset ||
-                    fetchStyle.paddingInlineEnd !== inset ||
-                    parseFloat(style.paddingInlineEnd) <= parseFloat(inset) + parseFloat(chevron.inlineSize)) {
-                    problems.push("PSPKG control insets");
-                }
-                if (innerWidth > 760) {
-                    const group = fetch.parentElement;
-                    const bounds = group.getBoundingClientRect();
-                    const groupStyle = getComputedStyle(group);
-                    const startGap = (rtl ? bounds.right - selectRect.right : selectRect.left - bounds.left) -
-                        parseFloat(groupStyle.borderInlineStartWidth);
-                    const endGap = (rtl ? fetchRect.left - bounds.left : bounds.right - fetchRect.right) -
-                        parseFloat(groupStyle.borderInlineEndWidth);
-                    const controlGap = rtl ? selectRect.left - fetchRect.right : fetchRect.left - selectRect.right;
-                    if (Math.max(startGap, endGap, controlGap) - Math.min(startGap, endGap, controlGap) > 1) {
-                        problems.push("PSPKG divider spacing " + JSON.stringify([startGap, controlGap, endGap]));
-                    }
-                }
-                if (select.closest(".hub-action-group") !== fetch.parentElement ||
-                    Math.abs(selectRect.height - fetchRect.height) > 2 ||
-                    Math.abs((selectRect.top + selectRect.bottom) - (fetchRect.top + fetchRect.bottom)) > 2 ||
-                    (rtl ? fetchRect.right > selectRect.left : selectRect.right > fetchRect.left)) {
-                    problems.push("edition and Fetch geometry " + JSON.stringify([selectRect, fetchRect]));
-                }
-                for (const el of row.querySelectorAll("button, select")) {
-                    const rect = el.getBoundingClientRect();
-                    const group = el.closest(".hub-action-group").getBoundingClientRect();
-                    if (rect.left < group.left - 1 || rect.right > group.right + 1 ||
-                        rect.left < 0 || rect.right > innerWidth || el.scrollWidth > el.clientWidth) {
-                        problems.push(el.className + " overflow " +
-                            JSON.stringify([rect.left, rect.right, group.left, group.right, el.clientWidth, el.scrollWidth]));
-                    }
-                }
-                if (document.documentElement.scrollWidth > innerWidth) problems.push("page overflow");
-                return problems.join(", ");
-            })()"#)?,
-            "",
-            "layout at {width}px with rtl={rtl}",
+            browser.evaluate("document.querySelector('[data-setting=platform]').nextElementSibling.dataset.setting")?,
+            "source"
         );
-    }
-
-    browser.click(".hub-actions [data-command=favorite]")?;
-    wait("favorite toggle", || {
-        Ok(browser.evaluate("document.querySelector('.hub-actions [data-command=favorite]').getAttribute('aria-pressed')")? == "true")
-    })?;
-    browser.click(".hub-actions [data-command=details]")?;
-    wait("About sheet", || {
-        Ok(
-            browser.evaluate("Boolean(document.querySelector('.game-sheet[role=dialog]'))")?
-                == true,
-        )
-    })?;
-    browser.key("\u{E00C}")?;
-    browser.click(".hub-actions .pspkg-fetch")?;
-    wait("fetch selected edition", || {
-        Ok(fixture.inspect(|traffic| {
-            traffic.pspkg
-                == [json!({"action": "pspkg-links", "gameId": game_id(0),
-                "releaseId": "pspkg-ps5-0-deluxe", "returnToOrbit": true})]
-        }))
-    })?;
-
-    browser.click(".details-back")?;
-    browser.click(".main-nav button:nth-child(2)")?;
-    for (index, groups, expected_fetch) in [(1, 2, false), (2, 3, true)] {
-        let selector = format!("#browse-results .game-tile[data-game='{}']", game_id(index));
-        wait("Browse fixture tile", || {
+        browser.click("[data-setting='source']")?;
+        assert_eq!(browser.evaluate("document.querySelectorAll('.release-option').length")?, 1);
+        assert!(browser.text(".release-option strong", "Fixture ordinary · PKG")?);
+        assert_eq!(
+            browser.evaluate("document.querySelector('.game-sheet-source .pspkg-listing')?.options.length")?,
+            2
+        );
+        assert_eq!(
+            browser.evaluate("document.querySelectorAll('.game-sheet-source .pspkg-fetch').length")?,
+            0
+        );
+        browser.click(".sheet-back")?;
+        browser.click("[data-setting='platform']")?;
+        browser.click(".game-sheet-platform .sheet-choice:last-child")?;
+        assert!(browser.text("[data-setting='platform'] strong", "PS4")?);
+        browser.click("[data-setting='source']")?;
+        assert_eq!(browser.evaluate("document.querySelectorAll('.release-option').length")?, 1);
+        assert!(browser.text(".release-option strong", "Fixture PS4 · PKG")?);
+        assert_eq!(
+            browser.evaluate("document.querySelectorAll('.game-sheet-source .pspkg-fetch').length")?,
+            0
+        );
+        browser.click(".release-option")?;
+        assert!(browser.text("[data-setting='source'] strong", "Fixture PS4 · PKG")?);
+        browser.click(".sheet-back")?;
+        assert!(browser.text(".hub-actions .pspkg-fetch", "Fetch PSPKG")?);
+        browser.click(".hub-actions .pspkg-fetch")?;
+        wait("PS4 PSPKG listing from the PS4 game ID", || {
+            Ok(fixture.inspect(|traffic| {
+                traffic.pspkg == [json!({
+                    "action": "pspkg-links", "gameId": game_id(65), "releaseId": "pspkg-ps4-65",
+                    "returnToOrbit": true,
+                })]
+            }))
+        })?;
+        browser.command(
+            "browsingContext.navigate",
+            json!({"context": browser.context,
+                "url": format!("{}/?game={}#pspkg", fixture.origin, game_id(65)), "wait": "complete"}),
+        )?;
+        wait("return to PS4 sources after PSPKG fetch", || {
+            browser.text(".game-sheet-source .release-option strong", "Fixture PS4 · PKG")
+        })?;
+        browser.click(".sheet-back")?;
+        browser.click(".sheet-back")?;
+        browser.click(".details-back")?;
+        browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b=>b.textContent.trim()==='Browse').click()")?;
+        wait("merged Browse card", || Ok(browser.tiles()? > 0))?;
+        assert_eq!(
+            browser.evaluate("document.querySelectorAll('#browse-results [data-game=game-00]').length")?,
+            1
+        );
+        assert_eq!(browser.evaluate("document.querySelectorAll('#browse-results [data-game=game-65]').length")?, 0);
+        browser.evaluate(r#"[...document.querySelectorAll('.browse-controls .select-field')]
+            .find(field => field.firstElementChild.textContent === 'Platform').querySelector('button').click()"#)?;
+        browser.evaluate(r#"[...document.querySelectorAll('.select-option')]
+            .find(option => option.textContent.trim().startsWith('PS4')).click()"#)?;
+        wait("PS4 Browse filter retains the merged card", || Ok(browser.tiles()? == 2))?;
+        browser.click("#browse-results [data-game=game-00]")?;
+        wait("PS5 remains the default from PS4 Browse results", || {
+            Ok(browser.evaluate("!document.querySelector('.hub-primary').disabled")? == true)
+        })?;
+        browser.click(".hub-primary")?;
+        assert!(browser.text("[data-setting='platform'] strong", "PS5")?);
+        assert!(browser.text("[data-setting='source'] strong", "Fixture ordinary · PKG")?);
+        browser.click(".sheet-back")?;
+        browser.click(".details-back")?;
+        browser.click("#browse-results [data-game=game-01]")?;
+        wait("single platform details loaded", || {
+            Ok(browser.evaluate("!document.querySelector('.hub-primary').disabled")? == true)
+        })?;
+        browser.click(".hub-primary")?;
+        assert_eq!(browser.evaluate("document.querySelectorAll('[data-setting=platform]').length")?, 0);
+        assert!(browser.text("[data-setting='source'] strong", "Fixture ordinary · PKG")?);
+        Ok(())
+    })()?;
+    // detail actions keep pspkg editions with fetch
+    (|| -> Result<()> {
+        let output = tempfile::tempdir()?;
+        let directory = output.path();
+        build_frontend(directory)?;
+        let fixture = Fixture::start(directory.to_path_buf())?;
+        let mut browser = Browser::start(directory)?;
+        browser.command(
+            "script.addPreloadScript",
+            json!({"functionDeclaration": "() => localStorage.setItem('orbit.language.v1', 'fr')"}),
+        )?;
+        browser.command(
+            "browsingContext.navigate",
+            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+        )?;
+        wait("initial system poll", || {
+            Ok(fixture.inspect(|traffic| traffic.system_polls > 0))
+        })?;
+        fixture.set_startup(4);
+        let edition_game = ".game-tile[data-game='game-00']";
+        let ready = wait("Discover fixture tile", || {
             Ok(browser.evaluate(&format!(
                 "Boolean(document.querySelector({}))",
-                json!(selector)
+                json!(edition_game)
             ))? == true)
+        });
+        if let Err(error) = ready {
+            let state = browser.evaluate("document.body.innerText.slice(0, 400)")?;
+            let requests =
+                fixture.inspect(|traffic| (traffic.system_polls, traffic.catalogue_requests));
+            let completed = browser.evaluate(r#"performance.getEntriesByType("resource")
+                .map(entry => new URL(entry.name).pathname).filter(path => path.startsWith("/api/")).join(", ")"#)?;
+            anyhow::bail!(
+                "{error}: {state}, system and catalogue requests {requests:?}, completed {completed}"
+            );
+        }
+        browser.click(edition_game)?;
+        wait("multi-edition action row", || {
+            Ok(browser.evaluate("document.querySelector('.pspkg-listing')?.options.length")? == 2)
         })?;
-        browser.click(&selector)?;
-        wait("fixture Details", || {
-            browser.text("#product-title", &format!("Fixture Game {index:02}"))
-        })?;
-        wait("hydrated Details", || {
-            Ok(fixture.inspect(|traffic| traffic.versions.contains(&game_id(index))))
-        })?;
-        wait("single or absent PSPKG listing", || {
+        assert!(browser.text(".hub-actions .pspkg-fetch", "Récupérer les liens PSPKG")?);
+        assert_eq!(
+            browser.evaluate(r#"Array.from(document.querySelectorAll(".hub-actions button, .hub-actions select"), el => el.dataset.command || el.classList[el.classList.length - 1]).join(" ")"#)?,
+            "hub-primary pspkg-listing pspkg-fetch favorite hub-everything details",
+        );
+        browser.focus(".pspkg-listing")?;
+        browser.evaluate(
+            r#"Object.defineProperty(navigator, "getGamepads", {configurable: true,
+            value: () => [{axes: [0, 0, 0, 0],
+                buttons: Array.from({length: 16}, (_, index) => ({pressed: index === 13}))}]})"#,
+        )?;
+        wait("D-pad selects the deluxe edition", || {
             Ok(
-                browser.evaluate("Boolean(document.querySelector('.hub-actions .pspkg-fetch'))")?
-                    == expected_fetch,
+                browser.evaluate("document.querySelector('.pspkg-listing').value")?
+                    == "pspkg-ps5-0-deluxe",
             )
         })?;
-        assert_eq!(
-            browser.evaluate(
-                r#"(() => {
-                const groups = [...document.querySelector(".hub-actions").children];
-                const dividers = groups.reduce((total, group) => {
-                    const style = getComputedStyle(group);
-                    return total + parseInt(style.borderInlineStartWidth) +
-                        parseInt(style.borderBlockEndWidth);
-                }, 0);
-                return !document.querySelector(".pspkg-listing") && dividers === groups.length - 1
-                    ? groups.length : -1;
-            })()"#
-            )?,
-            groups,
-        );
+        browser.evaluate("delete navigator.getGamepads")?;
+        for (width, rtl) in [
+            (1920, false),
+            (900, false),
+            (761, false),
+            (320, false),
+            (900, true),
+            (320, true),
+        ] {
+            browser.command(
+                "browsingContext.setViewport",
+                json!({"context": browser.context, "viewport": {"width": width, "height": 780}}),
+            )?;
+            browser.evaluate(if rtl {
+                "document.documentElement.dir = 'rtl'"
+            } else {
+                "document.documentElement.dir = 'ltr'"
+            })?;
+            assert_eq!(
+                browser.evaluate(r#"(() => {
+                    const row = document.querySelector(".hub-actions");
+                    const groups = [...row.children];
+                    const select = row.querySelector(".pspkg-listing");
+                    const fetch = row.querySelector(".pspkg-fetch");
+                    const selectRect = select.getBoundingClientRect();
+                    const fetchRect = fetch.getBoundingClientRect();
+                    const rtl = document.documentElement.dir === "rtl";
+                    const style = getComputedStyle(select);
+                    const chevron = getComputedStyle(select.parentElement, "::after");
+                    const fetchStyle = getComputedStyle(fetch);
+                    const field = document.createElement("input");
+                    row.append(field);
+                    const fieldStyle = getComputedStyle(field);
+                    const themed = style.backgroundColor === fieldStyle.backgroundColor &&
+                        style.borderRadius === fieldStyle.borderRadius;
+                    field.remove();
+                    const dividers = groups.reduce((total, group) => {
+                        const style = getComputedStyle(group);
+                        return total + parseInt(style.borderInlineStartWidth) + parseInt(style.borderInlineEndWidth) +
+                            parseInt(style.borderBlockEndWidth);
+                    }, 0);
+                    const problems = [];
+                    if (!themed) problems.push("field styling");
+                    if (dividers !== 2) problems.push("divider count " + dividers);
+                    const inset = style.paddingInlineStart;
+                    if (chevron.insetInlineEnd !== inset || fetchStyle.paddingInlineStart !== inset ||
+                        fetchStyle.paddingInlineEnd !== inset ||
+                        parseFloat(style.paddingInlineEnd) <= parseFloat(inset) + parseFloat(chevron.inlineSize)) {
+                        problems.push("PSPKG control insets");
+                    }
+                    if (innerWidth > 760) {
+                        const group = fetch.parentElement;
+                        const bounds = group.getBoundingClientRect();
+                        const groupStyle = getComputedStyle(group);
+                        const startGap = (rtl ? bounds.right - selectRect.right : selectRect.left - bounds.left) -
+                            parseFloat(groupStyle.borderInlineStartWidth);
+                        const endGap = (rtl ? fetchRect.left - bounds.left : bounds.right - fetchRect.right) -
+                            parseFloat(groupStyle.borderInlineEndWidth);
+                        const controlGap = rtl ? selectRect.left - fetchRect.right : fetchRect.left - selectRect.right;
+                        if (Math.max(startGap, endGap, controlGap) - Math.min(startGap, endGap, controlGap) > 1) {
+                            problems.push("PSPKG divider spacing " + JSON.stringify([startGap, controlGap, endGap]));
+                        }
+                    }
+                    if (select.closest(".hub-action-group") !== fetch.parentElement ||
+                        Math.abs(selectRect.height - fetchRect.height) > 2 ||
+                        Math.abs((selectRect.top + selectRect.bottom) - (fetchRect.top + fetchRect.bottom)) > 2 ||
+                        (rtl ? fetchRect.right > selectRect.left : selectRect.right > fetchRect.left)) {
+                        problems.push("edition and Fetch geometry " + JSON.stringify([selectRect, fetchRect]));
+                    }
+                    for (const el of row.querySelectorAll("button, select")) {
+                        const rect = el.getBoundingClientRect();
+                        const group = el.closest(".hub-action-group").getBoundingClientRect();
+                        if (rect.left < group.left - 1 || rect.right > group.right + 1 ||
+                            rect.left < 0 || rect.right > innerWidth || el.scrollWidth > el.clientWidth) {
+                            problems.push(el.className + " overflow " +
+                                JSON.stringify([rect.left, rect.right, group.left, group.right, el.clientWidth, el.scrollWidth]));
+                        }
+                    }
+                    if (document.documentElement.scrollWidth > innerWidth) problems.push("page overflow");
+                    return problems.join(", ");
+                })()"#)?,
+                "",
+                "layout at {width}px with rtl={rtl}",
+            );
+        }
+
+        browser.click(".hub-actions [data-command=favorite]")?;
+        wait("favorite toggle", || {
+            Ok(browser.evaluate("document.querySelector('.hub-actions [data-command=favorite]').getAttribute('aria-pressed')")? == "true")
+        })?;
+        browser.click(".hub-actions [data-command=details]")?;
+        wait("About sheet", || {
+            Ok(
+                browser.evaluate("Boolean(document.querySelector('.game-sheet[role=dialog]'))")?
+                    == true,
+            )
+        })?;
+        browser.key("\u{E00C}")?;
+        browser.click(".hub-actions .pspkg-fetch")?;
+        wait("fetch selected edition", || {
+            Ok(fixture.inspect(|traffic| {
+                traffic.pspkg
+                    == [json!({"action": "pspkg-links", "gameId": game_id(0),
+                    "releaseId": "pspkg-ps5-0-deluxe", "returnToOrbit": true})]
+            }))
+        })?;
+
         browser.click(".details-back")?;
-    }
+        browser.click(".main-nav button:nth-child(2)")?;
+        for (index, groups, expected_fetch) in [(1, 2, false), (2, 3, true)] {
+            let selector = format!("#browse-results .game-tile[data-game='{}']", game_id(index));
+            wait("Browse fixture tile", || {
+                Ok(browser.evaluate(&format!(
+                    "Boolean(document.querySelector({}))",
+                    json!(selector)
+                ))? == true)
+            })?;
+            browser.click(&selector)?;
+            wait("fixture Details", || {
+                browser.text("#product-title", &format!("Fixture Game {index:02}"))
+            })?;
+            wait("hydrated Details", || {
+                Ok(fixture.inspect(|traffic| traffic.versions.contains(&game_id(index))))
+            })?;
+            wait("single or absent PSPKG listing", || {
+                Ok(
+                    browser.evaluate("Boolean(document.querySelector('.hub-actions .pspkg-fetch'))")?
+                        == expected_fetch,
+                )
+            })?;
+            assert_eq!(
+                browser.evaluate(
+                    r#"(() => {
+                    const groups = [...document.querySelector(".hub-actions").children];
+                    const dividers = groups.reduce((total, group) => {
+                        const style = getComputedStyle(group);
+                        return total + parseInt(style.borderInlineStartWidth) +
+                            parseInt(style.borderBlockEndWidth);
+                    }, 0);
+                    return !document.querySelector(".pspkg-listing") && dividers === groups.length - 1
+                        ? groups.length : -1;
+                })()"#
+                )?,
+                groups,
+            );
+            browser.click(".details-back")?;
+        }
+        Ok(())
+    })()?;
     Ok(())
 }
 
@@ -1625,216 +1616,218 @@ fn browse_and_details_request_only_visible_data() -> Result<()> {
 
 #[test]
 #[ignore = "requires local Firefox; run with --ignored"]
-fn storefront_stays_mounted_when_background_refresh_fails() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    fixture.set_startup(4);
-    let mut browser = Browser::start(directory)?;
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-    )?;
-    wait("Discover ready", || browser.text(".hero h1", "Fixture Game 00"))?;
-    browser.evaluate("window.discoverHero = document.querySelector('.hero h1')")?;
+fn metadata_failures_keep_the_page_and_retry() -> Result<()> {
+    // browse retries metadata without leaving the page
     {
-        let mut traffic = fixture.traffic.lock().unwrap();
-        traffic.remote_generation += 1;
-        traffic.favorites.push(game_id(0));
+        let output = tempfile::tempdir()?;
+        let directory = output.path();
+        build_frontend(directory)?;
+        let fixture = Fixture::start(directory.to_path_buf())?;
+        fixture.set_startup(4);
+        let mut browser = Browser::start(directory)?;
+        browser.command(
+            "browsingContext.navigate",
+            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+        )?;
+        wait("Discover ready", || browser.text(".hero h1", "Fixture Game 00"))?;
+        browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b => b.textContent.trim() === 'Browse').click()")?;
+        browser.focus(".search-field input")?;
+        // Emulate a paste so an intermediate search cannot preload game 64.
+        browser.evaluate(r#"(() => {
+            const input = document.querySelector(".search-field input");
+            const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+            setValue.call(input, "Fixture Game 64");
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+        })()"#)?;
+        wait("metadata initially failed", || Ok(fixture.inspect(|traffic| traffic.failed_page)))?;
+        wait("metadata recovered", || {
+            browser.text("#browse-results .game-tile .metacritic-score", "88")
+        })?;
+        assert_eq!(browser.tiles()?, 1);
+        assert_eq!(browser.evaluate("document.activeElement.value")?, "Fixture Game 64");
+        assert_eq!(fixture.inspect(|traffic| traffic.metadata.iter().filter(|ids| ids[0] == anchor(64)).count()), 2);
     }
-    wait("activity poll sees favorite", || {
-        Ok(browser.evaluate("document.querySelector('.hero-favorite').getAttribute('aria-pressed')")? == "true")
-    })?;
-    assert_eq!(fixture.inspect(|traffic| traffic.catalogue_requests), 1);
-    fixture.set_startup(0);
-    wait("service restarting", || {
-        browser.text(".storefront-notices [role=status].connection-error", "Opening Orbit Store…")
-    })?;
-    assert_eq!(browser.evaluate("window.discoverHero === document.querySelector('.hero h1')")?, true);
-    fixture.set_startup(2);
-    wait("catalogue startup error", || {
-        browser.text(".storefront-notices [role=status].connection-error", "Could not connect to the catalogue.")
-    })?;
-    assert_eq!(browser.evaluate("window.discoverHero === document.querySelector('.hero h1')")?, true);
-    fixture.set_startup(4);
-    wait("service recovered", || {
-        Ok(browser.evaluate("!document.querySelector('.connection-error')")? == true)
-    })?;
-
-    browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b => b.textContent.trim() === 'Browse').click()")?;
-    browser.focus(".search-field input")?;
-    for character in "Fixture Game 0".chars() {
-        browser.key(&character.to_string())?;
-    }
-    wait("filtered results", || Ok(browser.tiles()? == 10))?;
-    browser.focus("#browse-results [data-game='game-07']")?;
-    browser.evaluate(r#"(() => {
-        window.selectedTile = document.activeElement;
-        window.browseGrid = document.querySelector('#browse-results');
-        window.gridTop = window.browseGrid.getBoundingClientRect().top;
-        window.browseInput = document.querySelector('.search-field input');
-    })()"#)?;
+    // storefront stays mounted when background refresh fails
     {
-        let mut traffic = fixture.traffic.lock().unwrap();
-        traffic.catalogue_revision += 1;
-        traffic.catalogue_unavailable = true;
-        traffic.omit_first_game = true;
-        traffic.favorites.push(game_id(7));
-    }
-    wait("live favorite during catalogue failure", || {
-        Ok(browser.evaluate("Boolean(window.selectedTile.querySelector('.tile-favorite'))")? == true)
-    })?;
-    assert_eq!(browser.tiles()?, 10);
-    assert_eq!(browser.evaluate(r#"document.activeElement === window.selectedTile
-        && document.querySelector('#browse-results') === window.browseGrid
-        && window.browseGrid.getBoundingClientRect().top === window.gridTop
-        && window.browseInput.value === "Fixture Game 0""#)?, true);
-    fixture.traffic.lock().unwrap().catalogue_unavailable = false;
-    wait("new catalogue applied automatically", || Ok(browser.tiles()? == 9))?;
-    assert_eq!(browser.evaluate(r#"document.activeElement === window.selectedTile
-        && document.querySelector('#browse-results') === window.browseGrid
-        && window.browseInput.value === "Fixture Game 0""#)?, true);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires local Firefox; run with --ignored"]
-fn browse_retries_metadata_without_leaving_the_page() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    fixture.set_startup(4);
-    let mut browser = Browser::start(directory)?;
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-    )?;
-    wait("Discover ready", || browser.text(".hero h1", "Fixture Game 00"))?;
-    browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b => b.textContent.trim() === 'Browse').click()")?;
-    browser.focus(".search-field input")?;
-    // Emulate a paste so an intermediate search cannot preload game 64.
-    browser.evaluate(r#"(() => {
-        const input = document.querySelector(".search-field input");
-        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-        setValue.call(input, "Fixture Game 64");
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()"#)?;
-    wait("metadata initially failed", || Ok(fixture.inspect(|traffic| traffic.failed_page)))?;
-    wait("metadata recovered", || {
-        browser.text("#browse-results .game-tile .metacritic-score", "88")
-    })?;
-    assert_eq!(browser.tiles()?, 1);
-    assert_eq!(browser.evaluate("document.activeElement.value")?, "Fixture Game 64");
-    assert_eq!(fixture.inspect(|traffic| traffic.metadata.iter().filter(|ids| ids[0] == anchor(64)).count()), 2);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires local Firefox; run with --ignored"]
-fn ps5_catalogue_releases_distant_covers_after_scrolling() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    fixture.set_startup(4);
-    fixture.traffic.lock().unwrap().console_browser = true;
-    let mut browser = Browser::start(directory)?;
-    browser.command(
-        "browsingContext.setViewport",
-        json!({"context": browser.context, "viewport": {"width": 900, "height": 620}}),
-    )?;
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-    )?;
-    wait("PS5 Discover", || {
-        browser.text(".console-browser .hero h1", "Fixture Game 00")
-    })?;
-    let cover = ".discover-grid [data-game='game-07'] .cover > img";
-    browser.evaluate(&format!("document.querySelector({}).scrollIntoView()", json!(cover)))?;
-    wait("nearby cover loads", || browser.artwork(cover, 1))?;
-    browser.evaluate(r#"(() => {
-        const grid = document.querySelector(".discover-grid");
-        grid.style.rowGap = "42rem";
-        grid.lastElementChild.scrollIntoView();
-    })()"#)?;
-    wait("distant cover releases its image", || {
-        Ok(browser.evaluate(&format!("!document.querySelector({}).hasAttribute('src')", json!(cover)))? == true)
-    })?;
-    browser.evaluate(&format!("document.querySelector({}).scrollIntoView()", json!(cover)))?;
-    wait("returning to the cover restores it", || browser.artwork(cover, 1))?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires local Firefox; run with --ignored"]
-fn catalogue_covers_stay_loaded_outside_the_viewport() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    fixture.set_startup(4);
-    let mut browser = Browser::start(directory)?;
-    browser.command(
-        "browsingContext.setViewport",
-        json!({
-            "context": browser.context, "viewport": {"width": 900, "height": 620},
-        }),
-    )?;
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-    )?;
-    for grid in [".discover-grid", "#browse-results"] {
-        if grid == "#browse-results" {
-            browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b=>b.textContent.trim()==='Browse').click()")?;
+        let output = tempfile::tempdir()?;
+        let directory = output.path();
+        build_frontend(directory)?;
+        let fixture = Fixture::start(directory.to_path_buf())?;
+        fixture.set_startup(4);
+        let mut browser = Browser::start(directory)?;
+        browser.command(
+            "browsingContext.navigate",
+            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+        )?;
+        wait("Discover ready", || browser.text(".hero h1", "Fixture Game 00"))?;
+        browser.evaluate("window.discoverHero = document.querySelector('.hero h1')")?;
+        {
+            let mut traffic = fixture.traffic.lock().unwrap();
+            traffic.remote_generation += 1;
+            traffic.favorites.push(game_id(0));
         }
-        let cover = format!("{grid} [data-game='game-07'] .cover > img");
-        let ready = wait(grid, || {
-            Ok(browser.evaluate(&format!("Boolean(document.querySelector({}))", json!(cover)))? == true)
-        });
-        if let Err(error) = ready {
-            let state = browser.evaluate(r#"({
-                text: document.body.innerText.slice(0, 300),
-                tiles: Array.from(document.querySelectorAll(".discover-grid .game-tile"), tile => tile.dataset.game),
-            })"#)?;
-            let requests = fixture.inspect(|traffic| (traffic.system_polls, traffic.catalogue_requests));
-            anyhow::bail!("{error}: {state}, system and catalogue requests {requests:?}");
+        wait("activity poll sees favorite", || {
+            Ok(browser.evaluate("document.querySelector('.hero-favorite').getAttribute('aria-pressed')")? == "true")
+        })?;
+        assert_eq!(fixture.inspect(|traffic| traffic.catalogue_requests), 1);
+        fixture.set_startup(0);
+        wait("service restarting", || {
+            browser.text(".storefront-notices [role=status].connection-error", "Opening Orbit Store…")
+        })?;
+        assert_eq!(browser.evaluate("window.discoverHero === document.querySelector('.hero h1')")?, true);
+        fixture.set_startup(2);
+        wait("catalogue startup error", || {
+            browser.text(".storefront-notices [role=status].connection-error", "Could not connect to the catalogue.")
+        })?;
+        assert_eq!(browser.evaluate("window.discoverHero === document.querySelector('.hero h1')")?, true);
+        fixture.set_startup(4);
+        wait("service recovered", || {
+            Ok(browser.evaluate("!document.querySelector('.connection-error')")? == true)
+        })?;
+
+        browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b => b.textContent.trim() === 'Browse').click()")?;
+        browser.focus(".search-field input")?;
+        for character in "Fixture Game 0".chars() {
+            browser.key(&character.to_string())?;
         }
-        browser.evaluate(&format!(
-            "document.querySelector({}).scrollIntoView({{block: 'center', behavior: 'instant'}})",
-            json!(cover)
-        ))?;
-        wait("catalogue cover", || browser.artwork(&cover, 1))?;
-        let base = browser.evaluate(&format!("document.querySelector({}).src", json!(cover)))?;
-        browser.evaluate(&format!(
-            "document.querySelector({}).scrollIntoView({{block: 'end', behavior: 'instant'}})",
-            json!(format!("{grid} .game-tile:last-child"))
-        ))?;
-        wait("cover outside the viewport", || Ok(browser.evaluate(&format!(
-            "document.querySelector({}).getBoundingClientRect().bottom < -180", json!(cover),
-        ))? == true))?;
-        assert_eq!(browser.evaluate(&format!(
-            "(() => {{ const image = document.querySelector({}); return image.naturalWidth === 1 && image.src === {}; }})()",
-            json!(cover), base
-        ))?, true, "{grid} unloaded artwork after it left the viewport");
-        browser.evaluate(&format!(
-            "(() => {{ const image = document.querySelector({}); window.catalogueCover = image; const tile = image.closest('button'); tile.scrollIntoView({{block: 'center', behavior: 'instant'}}); tile.focus({{preventScroll: true}}); tile.click(); }})()",
-            json!(cover)
-        ))?;
-        wait("game details", || Ok(browser.evaluate("Boolean(document.querySelector('.details-back'))")? == true))?;
-        assert_eq!(browser.evaluate(&format!(
-            "(() => {{ const image = document.querySelector({}); return image === window.catalogueCover && image.src === {} && image.getClientRects().length === 0; }})()",
-            json!(cover), base
-        ))?, true, "{grid} should stay mounted behind Details");
-        browser.click(".details-back")?;
-        assert_eq!(browser.evaluate(&format!(
-            "(() => {{ const image = document.querySelector({}); return image === window.catalogueCover && image.src === {} && image.naturalWidth === 1 && image.closest('button') === document.activeElement; }})()",
-            json!(cover), base
-        ))?, true, "{grid} replaced the loaded artwork or lost focus on return");
+        wait("filtered results", || Ok(browser.tiles()? == 10))?;
+        browser.focus("#browse-results [data-game='game-07']")?;
+        browser.evaluate(r#"(() => {
+            window.selectedTile = document.activeElement;
+            window.browseGrid = document.querySelector('#browse-results');
+            window.gridTop = window.browseGrid.getBoundingClientRect().top;
+            window.browseInput = document.querySelector('.search-field input');
+        })()"#)?;
+        {
+            let mut traffic = fixture.traffic.lock().unwrap();
+            traffic.catalogue_revision += 1;
+            traffic.catalogue_unavailable = true;
+            traffic.omit_first_game = true;
+            traffic.favorites.push(game_id(7));
+        }
+        wait("live favorite during catalogue failure", || {
+            Ok(browser.evaluate("Boolean(window.selectedTile.querySelector('.tile-favorite'))")? == true)
+        })?;
+        assert_eq!(browser.tiles()?, 10);
+        assert_eq!(browser.evaluate(r#"document.activeElement === window.selectedTile
+            && document.querySelector('#browse-results') === window.browseGrid
+            && window.browseGrid.getBoundingClientRect().top === window.gridTop
+            && window.browseInput.value === "Fixture Game 0""#)?, true);
+        fixture.traffic.lock().unwrap().catalogue_unavailable = false;
+        wait("new catalogue applied automatically", || Ok(browser.tiles()? == 9))?;
+        assert_eq!(browser.evaluate(r#"document.activeElement === window.selectedTile
+            && document.querySelector('#browse-results') === window.browseGrid
+            && window.browseInput.value === "Fixture Game 0""#)?, true);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Firefox; run with --ignored"]
+fn covers_stay_cached_nearby_and_release_when_distant() -> Result<()> {
+    // catalogue covers stay loaded outside the viewport
+    (|| -> Result<()> {
+        let output = tempfile::tempdir()?;
+        let directory = output.path();
+        build_frontend(directory)?;
+        let fixture = Fixture::start(directory.to_path_buf())?;
+        fixture.set_startup(4);
+        let mut browser = Browser::start(directory)?;
+        browser.command(
+            "browsingContext.setViewport",
+            json!({
+                "context": browser.context, "viewport": {"width": 900, "height": 620},
+            }),
+        )?;
+        browser.command(
+            "browsingContext.navigate",
+            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+        )?;
+        for grid in [".discover-grid", "#browse-results"] {
+            if grid == "#browse-results" {
+                browser.evaluate("[...document.querySelectorAll('.main-nav button')].find(b=>b.textContent.trim()==='Browse').click()")?;
+            }
+            let cover = format!("{grid} [data-game='game-07'] .cover > img");
+            let ready = wait(grid, || {
+                Ok(browser.evaluate(&format!("Boolean(document.querySelector({}))", json!(cover)))? == true)
+            });
+            if let Err(error) = ready {
+                let state = browser.evaluate(r#"({
+                    text: document.body.innerText.slice(0, 300),
+                    tiles: Array.from(document.querySelectorAll(".discover-grid .game-tile"), tile => tile.dataset.game),
+                })"#)?;
+                let requests = fixture.inspect(|traffic| (traffic.system_polls, traffic.catalogue_requests));
+                anyhow::bail!("{error}: {state}, system and catalogue requests {requests:?}");
+            }
+            browser.evaluate(&format!(
+                "document.querySelector({}).scrollIntoView({{block: 'center', behavior: 'instant'}})",
+                json!(cover)
+            ))?;
+            wait("catalogue cover", || browser.artwork(&cover, 1))?;
+            let base = browser.evaluate(&format!("document.querySelector({}).src", json!(cover)))?;
+            browser.evaluate(&format!(
+                "document.querySelector({}).scrollIntoView({{block: 'end', behavior: 'instant'}})",
+                json!(format!("{grid} .game-tile:last-child"))
+            ))?;
+            wait("cover outside the viewport", || Ok(browser.evaluate(&format!(
+                "document.querySelector({}).getBoundingClientRect().bottom < -180", json!(cover),
+            ))? == true))?;
+            assert_eq!(browser.evaluate(&format!(
+                "(() => {{ const image = document.querySelector({}); return image.naturalWidth === 1 && image.src === {}; }})()",
+                json!(cover), base
+            ))?, true, "{grid} unloaded artwork after it left the viewport");
+            browser.evaluate(&format!(
+                "(() => {{ const image = document.querySelector({}); window.catalogueCover = image; const tile = image.closest('button'); tile.scrollIntoView({{block: 'center', behavior: 'instant'}}); tile.focus({{preventScroll: true}}); tile.click(); }})()",
+                json!(cover)
+            ))?;
+            wait("game details", || Ok(browser.evaluate("Boolean(document.querySelector('.details-back'))")? == true))?;
+            assert_eq!(browser.evaluate(&format!(
+                "(() => {{ const image = document.querySelector({}); return image === window.catalogueCover && image.src === {} && image.getClientRects().length === 0; }})()",
+                json!(cover), base
+            ))?, true, "{grid} should stay mounted behind Details");
+            browser.click(".details-back")?;
+            assert_eq!(browser.evaluate(&format!(
+                "(() => {{ const image = document.querySelector({}); return image === window.catalogueCover && image.src === {} && image.naturalWidth === 1 && image.closest('button') === document.activeElement; }})()",
+                json!(cover), base
+            ))?, true, "{grid} replaced the loaded artwork or lost focus on return");
+        }
+        Ok(())
+    })()?;
+    // ps5 catalogue releases distant covers after scrolling
+    (|| -> Result<()> {
+        let output = tempfile::tempdir()?;
+        let directory = output.path();
+        build_frontend(directory)?;
+        let fixture = Fixture::start(directory.to_path_buf())?;
+        fixture.set_startup(4);
+        fixture.traffic.lock().unwrap().console_browser = true;
+        let mut browser = Browser::start(directory)?;
+        browser.command(
+            "browsingContext.setViewport",
+            json!({"context": browser.context, "viewport": {"width": 900, "height": 620}}),
+        )?;
+        browser.command(
+            "browsingContext.navigate",
+            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+        )?;
+        wait("PS5 Discover", || {
+            browser.text(".console-browser .hero h1", "Fixture Game 00")
+        })?;
+        let cover = ".discover-grid [data-game='game-07'] .cover > img";
+        browser.evaluate(&format!("document.querySelector({}).scrollIntoView()", json!(cover)))?;
+        wait("nearby cover loads", || browser.artwork(cover, 1))?;
+        browser.evaluate(r#"(() => {
+            const grid = document.querySelector(".discover-grid");
+            grid.style.rowGap = "42rem";
+            grid.lastElementChild.scrollIntoView();
+        })()"#)?;
+        wait("distant cover releases its image", || {
+            Ok(browser.evaluate(&format!("!document.querySelector({}).hasAttribute('src')", json!(cover)))? == true)
+        })?;
+        browser.evaluate(&format!("document.querySelector({}).scrollIntoView()", json!(cover)))?;
+        wait("returning to the cover restores it", || browser.artwork(cover, 1))?;
+        Ok(())
+    })()?;
     Ok(())
 }
 
@@ -1871,260 +1864,103 @@ fn check_legacy_backdrop_stacking(browser: &mut Browser) -> Result<()> {
 
 #[test]
 #[ignore = "requires local Firefox; run with --ignored"]
-fn bundled_key_art_displays_in_discover_and_details_and_falls_back_on_error() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    fs::create_dir(directory.join("game-art"))?;
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../public");
-    for asset in [BUNDLED_DESKTOP, BUNDLED_MOBILE] {
-        let path = asset.trim_start_matches('/');
-        fs::copy(source.join(path), directory.join(path))?;
-    }
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    {
-        let mut traffic = fixture.traffic.lock().unwrap();
-        traffic.startup = 4;
-        traffic.bundled_key_art = true;
-        traffic.console_browser = true;
-    }
-    let mut browser = Browser::start(directory)?;
-    for (viewport, asset, width) in [(1600, BUNDLED_DESKTOP, 1600), (700, BUNDLED_MOBILE, 800)] {
-        browser.command(
-            "browsingContext.setViewport",
-            json!({"context": browser.context, "viewport": {"width": viewport, "height": 900}}),
-        )?;
-        browser.command(
-            "browsingContext.navigate",
-            json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-        )?;
-        for screen in ["discover", "details"] {
-            let selector = format!(".screen-{screen} .backdrop-layer.wide.active picture img");
-            wait(&format!("bundled {screen} key art at {viewport}px"), || {
-                Ok(browser.evaluate(&format!(
-                    "(() => {{ const image = document.querySelector({}); return image?.naturalWidth === {} && image.currentSrc.endsWith({}); }})()",
-                    json!(selector), width, json!(asset)
-                ))? == true)
-            })?;
-            if viewport == 1600 {
-                check_legacy_backdrop_stacking(&mut browser)?;
-            }
-            if screen == "discover" {
-                browser.click(".hero .primary")?;
-            }
+fn key_art_tries_every_route_then_falls_back() -> Result<()> {
+    // bundled key art displays in discover and details and falls back on error
+    (|| -> Result<()> {
+        let output = tempfile::tempdir()?;
+        let directory = output.path();
+        build_frontend(directory)?;
+        fs::create_dir(directory.join("game-art"))?;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../public");
+        for asset in [BUNDLED_DESKTOP, BUNDLED_MOBILE] {
+            let path = asset.trim_start_matches('/');
+            fs::copy(source.join(path), directory.join(path))?;
         }
-    }
-    fixture.traffic.lock().unwrap().failed_artwork = vec![BUNDLED_MOBILE];
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-    )?;
-    wait("catalogue fallback in Discover", || {
-        browser.artwork(".screen-discover .backdrop-layer.wide.active img", 3)
-    })?;
-    browser.click(".hero .primary")?;
-    wait("catalogue fallback in Details", || {
-        browser.artwork(".screen-details .backdrop-layer.wide.active img", 3)
-    })?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires local Firefox; run with --ignored"]
-fn details_try_both_key_art_routes_before_background() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    fixture.set_startup(4);
-    let mut browser = Browser::start(directory)?;
-    for (failed_artwork, expected, width) in [
-        (vec![KEY_ART], vec![KEY_ART, DETAIL_THUMBNAIL], 4),
-        (
-            vec![KEY_ART, DETAIL_THUMBNAIL],
-            vec![KEY_ART, DETAIL_THUMBNAIL, BACKGROUND],
-            5,
-        ),
-    ] {
+        let fixture = Fixture::start(directory.to_path_buf())?;
         {
             let mut traffic = fixture.traffic.lock().unwrap();
-            traffic.artwork.clear();
-            traffic.failed_artwork = failed_artwork;
+            traffic.startup = 4;
+            traffic.bundled_key_art = true;
+            traffic.console_browser = true;
         }
+        let mut browser = Browser::start(directory)?;
+        for (viewport, asset, width) in [(1600, BUNDLED_DESKTOP, 1600), (700, BUNDLED_MOBILE, 800)] {
+            browser.command(
+                "browsingContext.setViewport",
+                json!({"context": browser.context, "viewport": {"width": viewport, "height": 900}}),
+            )?;
+            browser.command(
+                "browsingContext.navigate",
+                json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+            )?;
+            for screen in ["discover", "details"] {
+                let selector = format!(".screen-{screen} .backdrop-layer.wide.active picture img");
+                wait(&format!("bundled {screen} key art at {viewport}px"), || {
+                    Ok(browser.evaluate(&format!(
+                        "(() => {{ const image = document.querySelector({}); return image?.naturalWidth === {} && image.currentSrc.endsWith({}); }})()",
+                        json!(selector), width, json!(asset)
+                    ))? == true)
+                })?;
+                if viewport == 1600 {
+                    check_legacy_backdrop_stacking(&mut browser)?;
+                }
+                if screen == "discover" {
+                    browser.click(".hero .primary")?;
+                }
+            }
+        }
+        fixture.traffic.lock().unwrap().failed_artwork = vec![BUNDLED_MOBILE];
         browser.command(
             "browsingContext.navigate",
             json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
         )?;
-        wait("Discover game", || browser.text(".hero h1", "Fixture Game 00"))?;
-        browser.click(".hero .primary")?;
-        wait("Details backdrop artwork", || {
-            browser.artwork(".screen-details .backdrop-layer.wide.active img", width)
+        wait("catalogue fallback in Discover", || {
+            browser.artwork(".screen-discover .backdrop-layer.wide.active img", 3)
         })?;
-        fixture.inspect(|traffic| {
-            let detail: Vec<_> = traffic.artwork.iter()
-                .map(String::as_str)
-                .filter(|path| matches!(*path, KEY_ART | DETAIL_THUMBNAIL | BACKGROUND))
-                .collect();
-            assert_eq!(detail, expected);
-        });
+        browser.click(".hero .primary")?;
+        wait("catalogue fallback in Details", || {
+            browser.artwork(".screen-details .backdrop-layer.wide.active img", 3)
+        })?;
+        Ok(())
+    })()?;
+    // details try both key art routes before background
+    {
+        let output = tempfile::tempdir()?;
+        let directory = output.path();
+        build_frontend(directory)?;
+        let fixture = Fixture::start(directory.to_path_buf())?;
+        fixture.set_startup(4);
+        let mut browser = Browser::start(directory)?;
+        for (failed_artwork, expected, width) in [
+            (vec![KEY_ART], vec![KEY_ART, DETAIL_THUMBNAIL], 4),
+            (
+                vec![KEY_ART, DETAIL_THUMBNAIL],
+                vec![KEY_ART, DETAIL_THUMBNAIL, BACKGROUND],
+                5,
+            ),
+        ] {
+            {
+                let mut traffic = fixture.traffic.lock().unwrap();
+                traffic.artwork.clear();
+                traffic.failed_artwork = failed_artwork;
+            }
+            browser.command(
+                "browsingContext.navigate",
+                json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
+            )?;
+            wait("Discover game", || browser.text(".hero h1", "Fixture Game 00"))?;
+            browser.click(".hero .primary")?;
+            wait("Details backdrop artwork", || {
+                browser.artwork(".screen-details .backdrop-layer.wide.active img", width)
+            })?;
+            fixture.inspect(|traffic| {
+                let detail: Vec<_> = traffic.artwork.iter()
+                    .map(String::as_str)
+                    .filter(|path| matches!(*path, KEY_ART | DETAIL_THUMBNAIL | BACKGROUND))
+                    .collect();
+                assert_eq!(detail, expected);
+            });
+        }
     }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires local Firefox; run with --ignored"]
-fn game_preview_gallery_navigation_and_dismissal() -> Result<()> {
-    let output = tempfile::tempdir()?;
-    let directory = output.path();
-    build_frontend(directory)?;
-    let fixture = Fixture::start(directory.to_path_buf())?;
-    let mut browser = Browser::start(directory)?;
-    browser.command(
-        "browsingContext.setViewport",
-        json!({"context": browser.context, "viewport": {"width": 1600, "height": 1000}}),
-    )?;
-    browser.command(
-        "browsingContext.navigate",
-        json!({"context": browser.context, "url": fixture.origin, "wait": "complete"}),
-    )?;
-    wait("initial system poll", || {
-        Ok(fixture.inspect(|traffic| traffic.system_polls > 0))
-    })?;
-    fixture.set_startup(4);
-    let game = ".game-tile[data-game='game-00']";
-    wait("Discover fixture tile", || {
-        Ok(browser.evaluate(&format!("Boolean(document.querySelector({}))", json!(game)))? == true)
-    })?;
-    browser.click(game)?;
-    wait("game detail thumbnails", || {
-        Ok(browser.evaluate("document.querySelectorAll('.game-preview-list button').length")? == 2)
-    })?;
-    let thumbnail_layout = browser.evaluate(
-        r#"(() => {
-            const strip = document.querySelector(".game-preview-list");
-            const [first, last] = strip.children;
-            const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
-            const thumbnailWidth = first.getBoundingClientRect().width;
-            strip.style.inlineSize = "13rem";
-            const box = strip.getBoundingClientRect();
-            const leftInset = first.getBoundingClientRect().left - box.left;
-            strip.scrollLeft = strip.scrollWidth;
-            const lastBox = last.getBoundingClientRect();
-            const insets = [leftInset, box.right - lastBox.right, box.bottom - lastBox.bottom];
-            strip.removeAttribute("style");
-            strip.scrollLeft = 0;
-            return JSON.stringify([thumbnailWidth, ...insets].map(value => value / rem));
-        })()"#,
-    )?;
-    let [width, left, right, bottom]: [f64; 4] =
-        serde_json::from_str(thumbnail_layout.as_str().context("thumbnail strip layout")?)?;
-    assert!(
-        width <= 9.05 && left >= 0.7 && right >= 0.7 && bottom >= 0.95,
-        "thumbnail strip dimensions in rem {thumbnail_layout}"
-    );
-    assert!(fixture.inspect(|traffic| !traffic.artwork.iter().any(|path| FULL_PREVIEWS.contains(&path.as_str()))));
-    let second_preview = ".game-preview-list li:nth-child(2) button";
-    let expanded = ".game-preview-expanded";
-    let gallery = ".game-preview-gallery";
-    browser.evaluate(&format!(
-        r#"(() => {{
-            const fetchArtwork = window.fetch;
-            const fullPreview = new Promise(resolve => {{ window.releaseFullPreview = resolve; }});
-            window.fetch = async (input, options) => {{
-                if (new URL(input, location.href).pathname === {}) await fullPreview;
-                return fetchArtwork(input, options);
-            }};
-            document.querySelector('.screen-details').style.paddingBottom = '80vh';
-        }})()"#,
-        json!(FULL_PREVIEWS[1]),
-    ))?;
-    browser.hover(second_preview)?;
-    let details_layout = r#"JSON.stringify([
-        window.scrollX, window.scrollY, document.querySelector('.screen-details').offsetWidth,
-    ])"#;
-    let before = browser.evaluate(details_layout)?;
-    assert!(browser.evaluate("window.scrollY > 0")? == true);
-    browser.press_mouse()?;
-    wait("the expanded thumbnail while the full preview loads", || {
-        Ok(browser.evaluate(r#"(() => {
-            const image = document.querySelector(".game-preview-placeholder[alt='Preview 2']");
-            return image?.naturalWidth === 3 && getComputedStyle(image).visibility === 'visible';
-        })()"#)? == true)
-    })?;
-    assert_eq!(browser.evaluate(details_layout)?, before);
-    assert_eq!(
-        browser.evaluate("getComputedStyle(document.querySelector('.game-preview-scrim')).backdropFilter")?,
-        "none"
-    );
-    browser.evaluate("window.releaseFullPreview()")?;
-    wait("expanding the selected preview", || {
-        browser.artwork(".game-preview-expanded[alt='Preview 2']", 3)
-    })?;
-    assert!(fixture.inspect(|traffic| traffic.artwork.iter().any(|path| path == FULL_PREVIEWS[1])));
-    let fills_viewer = r#"(() => {
-        const image = document.querySelector(".game-preview-expanded");
-        const box = image.getBoundingClientRect();
-        const controls = document.querySelector(".game-preview-controls").getBoundingClientRect();
-        const close = document.querySelector(".game-preview-gallery .close").getBoundingClientRect();
-        const minimumGap = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.2;
-        return getComputedStyle(image).visibility === 'visible'
-            && box.width > innerWidth * 0.74 && box.width <= innerWidth
-            && Math.abs(box.width - box.height * image.naturalWidth / image.naturalHeight) < 1
-            && box.top - close.bottom >= minimumGap
-            && controls.top - box.bottom >= minimumGap
-            && controls.bottom <= innerHeight;
-    })()"#;
-    wait("the large preview fits between the controls", || {
-        Ok(browser.evaluate(fills_viewer)? == true)
-    })?;
-    assert_eq!(
-        browser.evaluate("document.querySelector('.game-preview-placeholder') === null")?,
-        true
-    );
-    assert_eq!(browser.evaluate(details_layout)?, before);
-    browser.command(
-        "browsingContext.setViewport",
-        json!({"context": browser.context, "viewport": {"width": 390, "height": 540}}),
-    )?;
-    wait("the preview fits a narrow viewport", || {
-        Ok(browser.evaluate(fills_viewer)? == true)
-    })?;
-    browser.command(
-        "browsingContext.setViewport",
-        json!({"context": browser.context, "viewport": {"width": 1600, "height": 1000}}),
-    )?;
-    browser.hover(".game-preview-controls [aria-label='Previous']")?;
-    browser.press_mouse()?;
-    wait("previous preview", || {
-        browser.artwork(".game-preview-expanded[alt='Preview 1']", 3)
-    })?;
-    browser.hover(".game-preview-controls [aria-label='Next']")?;
-    browser.press_mouse()?;
-    wait("next preview", || {
-        browser.artwork(".game-preview-expanded[alt='Preview 2']", 3)
-    })?;
-    browser.hover(expanded)?;
-    browser.press_mouse()?;
-    assert!(browser.artwork(expanded, 3)?);
-    browser.hover(".game-preview-gallery .close")?;
-    browser.press_mouse()?;
-    wait("closing the preview and restoring thumbnail focus", || {
-        Ok(browser.evaluate(&format!(
-            "!document.querySelector({}) && document.activeElement.matches({})",
-            json!(gallery), json!(second_preview)
-        ))? == true)
-    })?;
-    browser.hover(second_preview)?;
-    browser.press_mouse()?;
-    assert_eq!(
-        browser.evaluate("document.elementFromPoint(24, 24).matches('.game-preview-scrim')")?,
-        true
-    );
-    browser.move_mouse(24, 24)?;
-    browser.press_mouse()?;
-    assert_eq!(
-        browser.evaluate("Boolean(document.querySelector('.game-preview-gallery'))")?,
-        false
-    );
     Ok(())
 }

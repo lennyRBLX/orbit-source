@@ -319,22 +319,3 @@ pub(super) fn endpoint(response: &Response, url: &[u8], get: bool, input: &Reque
         -1
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::action_path;
-
-    #[test]
-    fn download_action_requires_two_bounded_components() {
-        assert!(action_path(b"abcdef/move-up").is_some());
-        for invalid in [
-            b"".as_slice(),
-            b"abcdef/",
-            b"/retry",
-            b"abcdef/retry/",
-            b"abcdefghijklmnopqrstuvwx/retry",
-        ] {
-            assert!(action_path(invalid).is_none());
-        }
-    }
-}

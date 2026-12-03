@@ -56,18 +56,21 @@ mod tests {
     use super::{complete_prefix, parse};
 
     #[test]
-    fn reads_ranges_from_a_bounded_header_slice() {
-        assert_eq!(parse(b" bytes 123-456/987\r\n"), Some([123, 456, 987]));
-        assert_eq!(parse(b"bytes 0-99/*"), None);
-        assert_eq!(parse(b"bytes 0-99/9223372036854775808"), None);
-        assert_eq!(parse(b"bytes 0 /500"), None);
-    }
-    #[test]
-    fn initial_sample_requires_zero_start_minimum_bytes_and_an_exact_total() {
-        assert_eq!(complete_prefix(b"bytes 0-7/100"), Some(100));
-        assert_eq!(complete_prefix(b"bytes 01-8/100"), None);
-        assert_eq!(complete_prefix(b"bytes 0-6/100"), None);
-        assert_eq!(complete_prefix(b"bytes 0-7/7"), None);
-        assert_eq!(complete_prefix(b"bytes 0-7/100 extra"), None);
+    fn content_range_reads_bounded_headers_and_exact_initial_samples() {
+        // reads ranges from a bounded header slice
+        {
+            assert_eq!(parse(b" bytes 123-456/987\r\n"), Some([123, 456, 987]));
+            assert_eq!(parse(b"bytes 0-99/*"), None);
+            assert_eq!(parse(b"bytes 0-99/9223372036854775808"), None);
+            assert_eq!(parse(b"bytes 0 /500"), None);
+        }
+        // initial sample requires zero start minimum bytes and an exact total
+        {
+            assert_eq!(complete_prefix(b"bytes 0-7/100"), Some(100));
+            assert_eq!(complete_prefix(b"bytes 01-8/100"), None);
+            assert_eq!(complete_prefix(b"bytes 0-6/100"), None);
+            assert_eq!(complete_prefix(b"bytes 0-7/7"), None);
+            assert_eq!(complete_prefix(b"bytes 0-7/100 extra"), None);
+        }
     }
 }

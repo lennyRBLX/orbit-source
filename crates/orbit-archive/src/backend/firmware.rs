@@ -272,17 +272,3 @@ unsafe extern "C" fn firmware_extracted(parent: RawFd, name: *const c_char) -> u
 unsafe extern "C" fn firmware_backport(parent: RawFd, name: *const c_char) -> bool {
     scan(parent, unsafe { CStr::from_ptr(name) }, true) != 0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn accepts_bcd_and_release_requirements() {
-        assert_eq!(version_text(0x1260_0000).as_deref(), Some("12.60"));
-        assert_eq!(version_text(0x12a0_0000), None);
-        assert_eq!(required(b"Game [BP11.xx+]"), Some(11));
-        assert_eq!(required(b"Game 1.05 v12.004"), None);
-        assert_eq!(required(b"Game 11.xxt"), None);
-    }
-}

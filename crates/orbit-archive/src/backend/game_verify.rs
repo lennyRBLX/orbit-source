@@ -863,106 +863,107 @@ mod tests {
     }
 
     #[test]
-    fn scan_and_repair_share_case_resolution_and_leave_an_exact_backup() {
-        let game = tempfile::tempdir().unwrap();
-        let path = game.path();
-        let root = File::open(path).unwrap();
-        let fd = root.as_raw_fd();
-        std::fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
-        write(&path.join("eboot.bin"), b"fixture", 0o644);
-        write(&path.join("Engine.prx"), b"fixture", 0o755);
-        let script = path.join("launch.lua");
-        let original = b"-- 'ignored.bin'\n--[=['ignored.bin']=]\nlocal s = [['skip.elf']]\nreturn './engine.prx'\n";
-        write(&script, original, 0o644);
+    fn verify_and_repair_resolve_case_and_refuse_unsafe_sources() {
+        // scan and repair share case resolution and leave an exact backup
+        {
+            let game = tempfile::tempdir().unwrap();
+            let path = game.path();
+            let root = File::open(path).unwrap();
+            let fd = root.as_raw_fd();
+            std::fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+            write(&path.join("eboot.bin"), b"fixture", 0o644);
+            write(&path.join("Engine.prx"), b"fixture", 0o755);
+            let script = path.join("launch.lua");
+            let original = b"-- 'ignored.bin'\n--[=['ignored.bin']=]\nlocal s = [['skip.elf']]\nreturn './engine.prx'\n";
+            write(&script, original, 0o644);
 
-        let check = inspect(fd, &|| false).unwrap();
-        assert_eq!(check.report.entries, 3);
-        assert_eq!(check.report.fixes, 2);
-        assert_eq!(check.report.warnings, 0);
-        assert_eq!(check.report.token.count_bytes(), 64);
-        assert!(check.valid_preview(&check.report.token));
-        assert!(!check.valid_preview(c"old-preview"));
-        assert_eq!(std::fs::read(&script).unwrap(), original);
-        check.repair(fd, &|| false).unwrap();
-        assert_eq!(
-            std::fs::read(&script).unwrap(),
-            b"-- 'ignored.bin'\n--[=['ignored.bin']=]\nlocal s = [['skip.elf']]\nreturn './Engine.prx'\n"
-        );
-        assert_eq!(
-            std::fs::metadata(path.join("eboot.bin"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
-        let token = check.report.token.to_str().unwrap();
-        assert_eq!(
-            std::fs::read(path.join(format!(".orbit-repair-{}-1.bak", &token[..20]))).unwrap(),
-            original
-        );
-        let verified = inspect(fd, &|| false).unwrap();
-        assert_eq!(verified.report.entries, 3);
-        assert!(verified.report.complete);
-        assert!(!verified.report.can_repair());
-        assert_ne!(verified.report.token, check.report.token);
-    }
+            let check = inspect(fd, &|| false).unwrap();
+            assert_eq!(check.report.entries, 3);
+            assert_eq!(check.report.fixes, 2);
+            assert_eq!(check.report.warnings, 0);
+            assert_eq!(check.report.token.count_bytes(), 64);
+            assert!(check.valid_preview(&check.report.token));
+            assert!(!check.valid_preview(c"old-preview"));
+            assert_eq!(std::fs::read(&script).unwrap(), original);
+            check.repair(fd, &|| false).unwrap();
+            assert_eq!(
+                std::fs::read(&script).unwrap(),
+                b"-- 'ignored.bin'\n--[=['ignored.bin']=]\nlocal s = [['skip.elf']]\nreturn './Engine.prx'\n"
+            );
+            assert_eq!(
+                std::fs::metadata(path.join("eboot.bin"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            let token = check.report.token.to_str().unwrap();
+            assert_eq!(
+                std::fs::read(path.join(format!(".orbit-repair-{}-1.bak", &token[..20]))).unwrap(),
+                original
+            );
+            let verified = inspect(fd, &|| false).unwrap();
+            assert_eq!(verified.report.entries, 3);
+            assert!(verified.report.complete);
+            assert!(!verified.report.can_repair());
+            assert_ne!(verified.report.token, check.report.token);
+        }
+        // repair rejects replaced sources and keeps a preexisting staging file
+        {
+            let game = tempfile::tempdir().unwrap();
+            let path = game.path();
+            let root = File::open(path).unwrap();
+            let fd = root.as_raw_fd();
+            std::fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+            write(&path.join("Foo.bin"), b"fixture", 0o644);
+            let script = path.join("launch.lua");
+            let original = b"return 'foo.bin'";
+            write(&script, original, 0o644);
 
-    #[test]
-    fn symlinks_and_unsafe_or_ambiguous_references_are_reported() {
-        let game = tempfile::tempdir().unwrap();
-        let path = game.path();
-        let root = File::open(path).unwrap();
-        std::fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir(path.join("nested")).unwrap();
-        write(&path.join("Foo.bin"), b"root", 0o644);
-        write(&path.join("nested/Foo.bin"), b"local", 0o644);
-        symlink("../Foo.bin", path.join("outside.bin")).unwrap();
-        write(
-            &path.join("nested/launch.lua"),
-            b"return 'foo.bin', '../Foo.bin', 'outside.bin', 'Foo.bin'",
-            0o644,
-        );
-        let check = inspect(root.as_raw_fd(), &|| false).unwrap();
-        assert!(check.report.complete);
-        assert_eq!(check.report.fixes, 0);
-        let issues: Vec<_> = check.report.issues.iter().map(|issue| issue.kind).collect();
-        assert_eq!(
-            issues,
-            [
-                c"ambiguous-reference",
-                c"unsupported-reference",
-                c"missing-reference",
-                c"unsupported-entry"
-            ]
-        );
-    }
+            let check = inspect(fd, &|| false).unwrap();
+            let token = check.report.token.to_str().unwrap();
+            let temp = path.join(format!(".orbit-repair-{}-0.tmp", &token[..20]));
+            write(&temp, b"unrelated file", 0o600);
+            assert!(check.repair(fd, &|| false).is_err());
+            assert_eq!(std::fs::read(&temp).unwrap(), b"unrelated file");
+            assert_eq!(std::fs::read(&script).unwrap(), original);
 
-    #[test]
-    fn repair_rejects_replaced_sources_and_keeps_a_preexisting_staging_file() {
-        let game = tempfile::tempdir().unwrap();
-        let path = game.path();
-        let root = File::open(path).unwrap();
-        let fd = root.as_raw_fd();
-        std::fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
-        write(&path.join("Foo.bin"), b"fixture", 0o644);
-        let script = path.join("launch.lua");
-        let original = b"return 'foo.bin'";
-        write(&script, original, 0o644);
-
-        let check = inspect(fd, &|| false).unwrap();
-        let token = check.report.token.to_str().unwrap();
-        let temp = path.join(format!(".orbit-repair-{}-0.tmp", &token[..20]));
-        write(&temp, b"unrelated file", 0o600);
-        assert!(check.repair(fd, &|| false).is_err());
-        assert_eq!(std::fs::read(&temp).unwrap(), b"unrelated file");
-        assert_eq!(std::fs::read(&script).unwrap(), original);
-
-        std::fs::rename(&script, path.join("displaced")).unwrap();
-        write(&script, original, 0o644);
-        assert!(check.repair(fd, &|| false).is_err());
-        let cancelled = inspect(fd, &|| true).unwrap();
-        assert!(!cancelled.report.complete);
-        assert!(!cancelled.report.can_repair());
+            std::fs::rename(&script, path.join("displaced")).unwrap();
+            write(&script, original, 0o644);
+            assert!(check.repair(fd, &|| false).is_err());
+            let cancelled = inspect(fd, &|| true).unwrap();
+            assert!(!cancelled.report.complete);
+            assert!(!cancelled.report.can_repair());
+        }
+        // symlinks and unsafe or ambiguous references are reported
+        {
+            let game = tempfile::tempdir().unwrap();
+            let path = game.path();
+            let root = File::open(path).unwrap();
+            std::fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+            std::fs::create_dir(path.join("nested")).unwrap();
+            write(&path.join("Foo.bin"), b"root", 0o644);
+            write(&path.join("nested/Foo.bin"), b"local", 0o644);
+            symlink("../Foo.bin", path.join("outside.bin")).unwrap();
+            write(
+                &path.join("nested/launch.lua"),
+                b"return 'foo.bin', '../Foo.bin', 'outside.bin', 'Foo.bin'",
+                0o644,
+            );
+            let check = inspect(root.as_raw_fd(), &|| false).unwrap();
+            assert!(check.report.complete);
+            assert_eq!(check.report.fixes, 0);
+            let issues: Vec<_> = check.report.issues.iter().map(|issue| issue.kind).collect();
+            assert_eq!(
+                issues,
+                [
+                    c"ambiguous-reference",
+                    c"unsupported-reference",
+                    c"missing-reference",
+                    c"unsupported-entry"
+                ]
+            );
+        }
     }
 }

@@ -465,39 +465,41 @@ mod tests {
     }
 
     #[test]
-    fn approximate_sizes_round_to_decimal_tenths() {
-        assert_eq!(size_bucket(999_999), 999_999);
-        assert_eq!(size_bucket(1_049_999), 1_000_000);
-        assert_eq!(size_bucket(1_050_000), 1_100_000);
-        assert_eq!(size_bucket(1_050_000_000), 1_100_000_000);
-    }
-
-    #[test]
-    fn exact_and_approximate_mirror_evidence_disagree_at_different_boundaries() {
-        let a = Group {
-            parent: 0,
-            alias: None,
-            checksum: c"",
-            version: b"1.25",
-            size: 1_000_000,
-            exact: true,
-            shared: false,
-        };
-        let mut b = Group {
-            parent: 1,
-            alias: None,
-            checksum: c"",
-            version: b"1.25",
-            size: 1_049_999,
-            exact: false,
-            shared: false,
-        };
-        assert!(!conflict(&a, &b));
-        b.exact = true;
-        assert!(conflict(&a, &b));
-        b.size = a.size;
-        assert!(!conflict(&a, &b));
-        b.version = b"1.24";
-        assert!(conflict(&a, &b));
+    fn mirror_sizes_round_and_disagree_at_the_right_boundaries() {
+        // approximate sizes round to decimal tenths
+        {
+            assert_eq!(size_bucket(999_999), 999_999);
+            assert_eq!(size_bucket(1_049_999), 1_000_000);
+            assert_eq!(size_bucket(1_050_000), 1_100_000);
+            assert_eq!(size_bucket(1_050_000_000), 1_100_000_000);
+        }
+        // exact and approximate mirror evidence disagree at different boundaries
+        {
+            let a = Group {
+                parent: 0,
+                alias: None,
+                checksum: c"",
+                version: b"1.25",
+                size: 1_000_000,
+                exact: true,
+                shared: false,
+            };
+            let mut b = Group {
+                parent: 1,
+                alias: None,
+                checksum: c"",
+                version: b"1.25",
+                size: 1_049_999,
+                exact: false,
+                shared: false,
+            };
+            assert!(!conflict(&a, &b));
+            b.exact = true;
+            assert!(conflict(&a, &b));
+            b.size = a.size;
+            assert!(!conflict(&a, &b));
+            b.version = b"1.24";
+            assert!(conflict(&a, &b));
+        }
     }
 }

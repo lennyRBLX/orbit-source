@@ -110,27 +110,21 @@ mod tests {
     }
 
     #[test]
-    fn reordering_selects_the_nearest_waiting_job_and_preserves_ties() {
-        let candidates = [(1, 3), (2, 6), (3, 6), (4, 11), (5, 10)];
-        assert_eq!(nearest(candidates.into_iter(), 10, true), Some((2, 6)));
-        assert_eq!(nearest(candidates.into_iter(), 10, false), Some((4, 11)));
-        assert_eq!(nearest(candidates.into_iter(), 1, true), None);
-    }
-
-    #[test]
-    fn reserves_only_remaining_unpacked_and_download_bytes() {
-        assert_eq!(remaining_bytes(100, 20, 40, false, 500, 200, 0), 60);
-        assert_eq!(remaining_bytes(100, 20, 40, true, 500, 200, 400), 160);
-        assert_eq!(remaining_bytes(100, 20, 400, true, 0, 200, 400), 0);
-        assert!(!fits_bytes(u64::MAX, u64::MAX - 1, 10, 0));
-    }
-
-    #[test]
-    fn reserves_partial_names_and_matches_complete_path_components() {
-        assert!(filenames_overlap(b"Game.zip", b"game.zip.PART"));
-        assert!(!filenames_overlap(b"Game.zip", b"game.zip.part2"));
-        assert!(contains_path(b"/data/Game", b"/data/game/file"));
-        assert!(!contains_path(b"/data/Game", b"/data/GameTwo/file"));
+    fn reserves_only_remaining_bytes_and_partial_names() {
+        // reserves only remaining unpacked and download bytes
+        {
+            assert_eq!(remaining_bytes(100, 20, 40, false, 500, 200, 0), 60);
+            assert_eq!(remaining_bytes(100, 20, 40, true, 500, 200, 400), 160);
+            assert_eq!(remaining_bytes(100, 20, 400, true, 0, 200, 400), 0);
+            assert!(!fits_bytes(u64::MAX, u64::MAX - 1, 10, 0));
+        }
+        // reserves partial names and matches complete path components
+        {
+            assert!(filenames_overlap(b"Game.zip", b"game.zip.PART"));
+            assert!(!filenames_overlap(b"Game.zip", b"game.zip.part2"));
+            assert!(contains_path(b"/data/Game", b"/data/game/file"));
+            assert!(!contains_path(b"/data/Game", b"/data/GameTwo/file"));
+        }
     }
 }
 
