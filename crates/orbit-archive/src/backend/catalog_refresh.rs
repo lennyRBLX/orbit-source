@@ -164,18 +164,16 @@ fn fetch(
 }
 
 fn write_cache(dir: RawFd, parts: [&[u8]; FILES]) -> io::Result<()> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(CACHE_HEADER + parts.iter().map(|part| part.len()).sum::<usize>())
-        .map_err(io::Error::other)?;
-    data.extend_from_slice(CACHE_MAGIC);
-    for part in parts {
+    let mut header = [0; CACHE_HEADER];
+    let (magic, lengths) = header.split_at_mut(CACHE_MAGIC.len());
+    magic.copy_from_slice(CACHE_MAGIC);
+    for (field, part) in lengths.chunks_exact_mut(4).zip(parts) {
         let length = u32::try_from(part.len()).map_err(io::Error::other)?;
-        data.extend_from_slice(&length.to_le_bytes());
+        field.copy_from_slice(&length.to_le_bytes());
     }
-    for part in parts {
-        data.extend_from_slice(part);
-    }
-    state_file::replace_and_sync(dir, CACHE_NAME, c"catalogue.pb.new", &data)
+    let mut slices = [&header[..]; FILES + 1];
+    slices[1..].copy_from_slice(&parts);
+    state_file::replace_parts_and_sync(dir, CACHE_NAME, c"catalogue.pb.new", &slices)
 }
 
 fn cache_parts(bytes: &[u8]) -> Option<[&[u8]; FILES]> {
@@ -280,7 +278,23 @@ mod tests {
         let parts: [&[u8]; FILES] = [b"manifest", b"one", b"two", b"three", b"four"];
         write_cache(fd.as_raw_fd(), parts).unwrap();
         let mut bytes = std::fs::read(directory.path().join("catalogue.pb.cache")).unwrap();
+        // The sliced writer must preserve every byte of the previous format.
+        let mut expected = b"ORBITPB1".to_vec();
+        for part in parts {
+            expected.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        }
+        expected.extend(parts.concat());
+        assert_eq!(bytes, expected);
         assert_eq!(cache_parts(&bytes), Some(parts));
+
+        // A blocked staging path leaves the last good catalogue readable.
+        std::fs::create_dir(directory.path().join("catalogue.pb.new")).unwrap();
+        assert!(write_cache(fd.as_raw_fd(), [b"different"; FILES]).is_err());
+        assert_eq!(
+            std::fs::read(directory.path().join("catalogue.pb.cache")).unwrap(),
+            bytes
+        );
+
         assert!(cache_parts(&bytes[..bytes.len() - 1]).is_none());
         bytes.push(0);
         assert!(cache_parts(&bytes).is_none());

@@ -206,7 +206,6 @@ unsafe extern "C" {
     fn orbit_transfer_socket_input(transfer: *mut Transfer) -> SocketInput;
     fn orbit_transfer_clock() -> f64;
     fn archive_account_apply(handle: *mut c_void) -> bool;
-    fn viking_apply_download(handle: *mut c_void, release: *const Release) -> bool;
     fn provider_browser_source(source: *const c_char) -> bool;
     fn link_url_allowed(url: *const c_char) -> bool;
 }
@@ -356,6 +355,21 @@ impl Easy {
 pub(super) struct Headers(pub(super) *mut c_void);
 
 impl Headers {
+    /// The previous request has finished. Clear its conditions even if
+    /// this response supplies no validator or allocating a new list fails.
+    pub(super) fn replace_validator(&mut self, etag: &CStr, modified: &CStr) -> bool {
+        *self = Self(ptr::null_mut());
+        let (name, value) = if !etag.is_empty() {
+            (b"If-Match: ".as_slice(), etag)
+        } else if !modified.is_empty() {
+            (b"If-Unmodified-Since: ".as_slice(), modified)
+        } else {
+            return true;
+        };
+        let header = std::ffi::CString::new([name, value.to_bytes()].concat()).expect("C string");
+        self.append(&header).is_some()
+    }
+
     pub(super) fn new(lines: &[&CStr]) -> Option<Self> {
         let mut headers = Self(ptr::null_mut());
         for line in lines {
@@ -527,7 +541,8 @@ impl ProviderCurl {
                     headers.append(header)?;
                 }
             } else {
-                headers.append(c"Content-Type: application/x-www-form-urlencoded; charset=UTF-8")?;
+                headers
+                    .append(c"Content-Type: application/x-www-form-urlencoded; charset=UTF-8")?;
                 headers.append(c"Accept: application/json")?;
             }
         } else if pspkg {
@@ -681,6 +696,11 @@ impl ProviderCurl {
 
 fn fixed_request(url: &CStr, protocols: &CStr, agent: &CStr, pool: Pool) -> Option<Easy> {
     let easy = Easy::unconfigured()?;
+    configure_fixed(&easy, url, protocols, agent, pool);
+    Some(easy)
+}
+
+fn configure_fixed(easy: &Easy, url: &CStr, protocols: &CStr, agent: &CStr, pool: Pool) {
     let handle = easy.ptr();
     secure(handle, pool);
     for (option, value) in [
@@ -698,7 +718,6 @@ fn fixed_request(url: &CStr, protocols: &CStr, agent: &CStr, pool: Pool) -> Opti
     ] {
         long(handle, option, value);
     }
-    Some(easy)
 }
 
 /// The collector and context must be valid while libcurl runs the request.
@@ -877,7 +896,41 @@ pub(super) struct PageCallbacks {
     pub(super) progress: unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> c_int,
 }
 
+/// Owned by one serial worker. A failed send retires the connection without
+/// repeating the request. Keys are the local service port or sender revision.
+#[derive(Default)]
+pub(super) struct WorkerHandle<K> {
+    current: Option<(K, Easy)>,
+}
+
+impl<K: Eq> WorkerHandle<K> {
+    pub(super) fn retire(&mut self) {
+        self.current = None;
+    }
+
+    // The send operation resets options before its borrowed request data expires.
+    pub(super) fn send<T>(&mut self, key: K, send: impl FnOnce(&Easy) -> (T, bool)) -> Option<T> {
+        if self.current.as_ref().is_none_or(|(old, _)| *old != key) {
+            self.retire();
+            self.current = Some((key, Easy::unconfigured()?));
+        }
+        let (value, reusable) = send(&self.current.as_ref()?.1);
+        if !reusable {
+            self.retire();
+        }
+        Some(value)
+    }
+}
+
+fn perform_and_reset(handle: *mut c_void) -> (c_uint, c_long) {
+    let result = unsafe { curl_easy_perform(handle) };
+    let status = response_status(handle);
+    unsafe { curl_easy_reset(handle) };
+    (result, status)
+}
+
 pub(super) fn post_notification(
+    easy: &Easy,
     url: &CStr,
     message: &CStr,
     agent: &CStr,
@@ -892,9 +945,7 @@ pub(super) fn post_notification(
         return 0;
     };
     // ntfy servers may be on the LAN: nothing shared.
-    let Some(easy) = fixed_request(url, c"http,https", agent, Pool::Local) else {
-        return 0;
-    };
+    configure_fixed(easy, url, c"http,https", agent, Pool::Local);
     let handle = easy.ptr();
     string(handle, Opt::PostFields, message.as_ptr());
     unsafe { curl_easy_setopt(handle, Opt::WriteFunction, discard as DataCallback) };
@@ -907,11 +958,8 @@ pub(super) fn post_notification(
     if let Some(cancel) = cancel {
         cancel_with(handle, cancel);
     }
-    if easy.perform() == 0 {
-        easy.status()
-    } else {
-        0
-    }
+    let (code, status) = perform_and_reset(handle);
+    if code == 0 { status } else { 0 }
 }
 
 pub(super) struct LoopbackPost<'a> {
@@ -964,13 +1012,7 @@ pub(super) unsafe fn loopback_post(
         curl_easy_setopt(handle, Opt::WriteFunction, collect);
     }
     pointer(handle, Opt::WriteData, context);
-    let result = unsafe { curl_easy_perform(handle) };
-    let mut status: c_long = 0;
-    unsafe {
-        curl_easy_getinfo(handle, RESPONSE_CODE, &mut status);
-        curl_easy_reset(handle);
-    }
-    (result, status)
+    perform_and_reset(handle)
 }
 
 pub(super) fn error_string(code: c_uint) -> &'static CStr {
@@ -993,7 +1035,11 @@ pub(super) enum Pool {
 /// request uses, then the shared caches for `pool`. Call again after
 /// `curl_easy_reset`, which clears them.
 fn secure(handle: *mut c_void, pool: Pool) {
-    for (option, value) in [(Opt::VerifyPeer, 1), (Opt::VerifyHost, 2), (Opt::NoSignal, 1)] {
+    for (option, value) in [
+        (Opt::VerifyPeer, 1),
+        (Opt::VerifyHost, 2),
+        (Opt::NoSignal, 1),
+    ] {
         long(handle, option, value);
     }
     unsafe { curl_easy_setopt(handle, Opt::TrustBlob, ptr::addr_of!(orbit_ca_blob)) };
@@ -1006,14 +1052,15 @@ fn secure(handle: *mut c_void, pool: Pool) {
 /// download itself ride one connection. Handles whose sockets are limited to
 /// public addresses pool apart from the rest, so a connection opened without
 /// that check is never handed to one that needs it. Cookies are never shared.
-mod share {
+pub(super) mod share {
     use super::{Opt, Pool, curl_easy_setopt};
     use std::ffi::{c_int, c_uint, c_void};
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     unsafe extern "C" {
         fn curl_share_init() -> *mut c_void;
+        fn curl_share_cleanup(share: *mut c_void) -> c_uint;
         fn curl_share_setopt(share: *mut c_void, option: c_int, ...) -> c_uint;
     }
 
@@ -1027,7 +1074,32 @@ mod share {
     /// One lock per curl_lock_data value, per pool.
     type Locks = [AtomicBool; 8];
     static LOCKS: [Locks; 2] = [const { [const { AtomicBool::new(false) }; 8] }; 2];
-    static POOLS: [OnceLock<usize>; 2] = [OnceLock::new(), OnceLock::new()];
+    static POOLS: [OnceLock<SharedPool>; 2] = [OnceLock::new(), OnceLock::new()];
+
+    #[derive(Default)]
+    struct SharedPool {
+        handle: usize,
+        features: u8,
+        failures: AtomicUsize,
+    }
+
+    pub(super) fn enabled(mut enable: impl FnMut(c_int) -> bool) -> u8 {
+        let mut features = 0;
+        for (index, option) in SHARED.into_iter().enumerate() {
+            if enable(option) {
+                features |= 1 << index;
+            }
+        }
+        features
+    }
+
+    /// A snapshot never initializes an unused pool.
+    pub(in super::super) fn diagnostics() -> [Option<(u8, usize)>; 2] {
+        POOLS.each_ref().map(|slot| {
+            slot.get()
+                .map(|pool| (pool.features, pool.failures.load(Ordering::Relaxed)))
+        })
+    }
 
     fn slot(locks: *mut c_void, data: c_int) -> Option<&'static AtomicBool> {
         let locks = unsafe { locks.cast::<Locks>().as_ref::<'static>()? };
@@ -1053,12 +1125,12 @@ mod share {
         }
     }
 
-    fn create(locks: &'static Locks) -> usize {
+    fn create(locks: &'static Locks) -> SharedPool {
         type Lock = unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_void);
         type Unlock = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void);
         let share = unsafe { curl_share_init() };
         if share.is_null() {
-            return 0;
+            return SharedPool::default();
         }
         let user = std::ptr::from_ref(locks).cast::<c_void>();
         let ready = unsafe {
@@ -1066,12 +1138,21 @@ mod share {
                 && curl_share_setopt(share, UNLOCK_FUNCTION, unlock as Unlock) == 0
                 && curl_share_setopt(share, USER_DATA, user) == 0
         };
-        let shared = SHARED
-            .iter()
-            .filter(|&&data| unsafe { curl_share_setopt(share, SHARE, data) } == 0)
-            .count();
-        // Never freed: handles may use it until the process exits.
-        if ready && shared > 0 { share as usize } else { 0 }
+        let features = if ready {
+            enabled(|data| unsafe { curl_share_setopt(share, SHARE, data) == 0 })
+        } else {
+            0
+        };
+        if features == 0 {
+            unsafe { curl_share_cleanup(share) };
+            return SharedPool::default();
+        }
+        // Published handles live until process exit.
+        SharedPool {
+            handle: share as usize,
+            features,
+            failures: AtomicUsize::new(0),
+        }
     }
 
     pub(super) fn attach(handle: *mut c_void, pool: Pool) {
@@ -1080,9 +1161,12 @@ mod share {
             Pool::Other => 1,
             Pool::Local => return,
         };
-        let share = *POOLS[index].get_or_init(|| create(&LOCKS[index]));
-        if share != 0 {
-            unsafe { curl_easy_setopt(handle, Opt::Share, share as *mut c_void) };
+        let pool = POOLS[index].get_or_init(|| create(&LOCKS[index]));
+        if pool.handle != 0
+            && unsafe { curl_easy_setopt(handle, Opt::Share, pool.handle as *mut c_void) } != 0
+        {
+            // Fall back to the easy handle's own caches.
+            pool.failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1145,7 +1229,11 @@ impl ArtworkTransport {
         }
         secure(
             handle,
-            if request.local { Pool::Local } else { Pool::Public },
+            if request.local {
+                Pool::Local
+            } else {
+                Pool::Public
+            },
         );
         for (option, value) in [
             (Opt::DisallowUsername, 1),
@@ -1242,6 +1330,16 @@ impl Easy {
     }
 
     pub(super) fn new(transfer: *mut Transfer) -> Option<Self> {
+        Self::for_batch(
+            transfer,
+            &mut super::viking_session::DownloadCookies::default(),
+        )
+    }
+
+    pub(super) fn for_batch(
+        transfer: *mut Transfer,
+        cookies: &mut super::viking_session::DownloadCookies,
+    ) -> Option<Self> {
         let input = unsafe { orbit_transfer_request_input(transfer) };
         let easy = Self(NonNull::new(unsafe { curl_easy_init() })?);
         let handle = easy.0.as_ptr();
@@ -1259,7 +1357,11 @@ impl Easy {
         // the connections the ones before them opened.
         secure(
             handle,
-            if route.guarded(release) { Pool::Public } else { Pool::Other },
+            if route.guarded(release) {
+                Pool::Public
+            } else {
+                Pool::Other
+            },
         );
         for (option, value) in [
             (Opt::FollowLocation, 1),
@@ -1292,7 +1394,7 @@ impl Easy {
             if source == c"vikingfile" {
                 string(handle, Opt::UserAgent, input.viking_agent);
                 string(handle, Opt::Referer, c"https://vikingfile.com/".as_ptr());
-                if !unsafe { viking_apply_download(handle, release) } {
+                if !cookies.apply(handle, release) {
                     unsafe {
                         set(&mut (*input.response).error, b"Vikingfile sign-in is unavailable. Sign in again and refresh the download link.")
                     };
@@ -1423,6 +1525,36 @@ pub(super) fn effective(handle: *mut c_void) -> *const c_char {
     address
 }
 
+/// The handle has been removed from the multi before a range is retried.
+pub(super) fn refresh_range_cookies(
+    transfer: *mut Transfer,
+    handle: *mut c_void,
+    cookies: &mut super::viking_session::DownloadCookies,
+) -> bool {
+    let input = unsafe { orbit_transfer_request_input(transfer) };
+    let release = unsafe { &*input.release };
+    if input.torbox || text(&release.source) != c"vikingfile" || release.viking_context == 0 {
+        return true;
+    }
+    if unsafe { cookie_record(handle, c"ALL") } && cookies.apply(handle, release) {
+        return true;
+    }
+    unsafe {
+        set(
+            &mut (*input.response).error,
+            b"Vikingfile sign-in is unavailable. Sign in again and refresh the download link.",
+        )
+    };
+    false
+}
+
+/// A transient storage redirect is an independent route. Do a fresh
+/// preflight if one is selected at either end of a streaming fallback.
+pub(super) fn has_storage_redirect(transfer: *const Transfer) -> bool {
+    let input = unsafe { orbit_transfer_request_input(transfer) };
+    !input.direct.is_null() && unsafe { *input.direct != 0 }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn orbit_transfer_effective_url(transfer: *const Transfer) -> *const c_char {
     let input = unsafe { orbit_transfer_request_input(transfer) };
@@ -1529,15 +1661,21 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A keep-alive server answering "ok"; counts the connections it accepts.
-    fn server() -> (CString, Arc<AtomicUsize>) {
+    fn server() -> (CString, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let url = CString::new(format!("http://{}/", listener.local_addr().expect("address")))
-            .expect("url");
+        let url = CString::new(format!(
+            "http://{}/",
+            listener.local_addr().expect("address")
+        ))
+        .expect("url");
         let accepted = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&accepted);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&requests);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 count.fetch_add(1, Ordering::SeqCst);
+                let calls = calls.clone();
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().expect("clone"));
                     let mut out = stream;
@@ -1547,10 +1685,13 @@ mod tests {
                         if reader.read_line(&mut line).unwrap_or(0) == 0 {
                             return;
                         }
-                        if line == "\r\n"
-                            && out
-                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                                .is_err()
+                        if line != "\r\n" {
+                            continue;
+                        }
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if out
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .is_err()
                         {
                             return;
                         }
@@ -1558,14 +1699,16 @@ mod tests {
                 });
             }
         });
-        (url, accepted)
+        (url, accepted, requests)
     }
 
-    fn fetch_once(url: &CStr, pool: Pool) {
+    fn fetch(easy: &Easy, url: &CStr, pool: Pool) {
         unsafe extern "C" fn discard(_: *mut c_char, a: usize, b: usize, _: *mut c_void) -> usize {
             a * b
         }
-        let easy = Easy::plain(url).expect("handle");
+        unsafe { curl_easy_reset(easy.ptr()) };
+        string(easy.ptr(), Opt::Url, url.as_ptr());
+        long(easy.ptr(), Opt::NoSignal, 1);
         share::attach(easy.ptr(), pool);
         unsafe { curl_easy_setopt(easy.ptr(), Opt::WriteFunction, discard as DataCallback) };
         assert_eq!(easy.perform(), 0);
@@ -1574,21 +1717,63 @@ mod tests {
 
     #[test]
     fn separate_handles_reuse_one_connection_through_the_shared_pool() {
-        // handles in a shared pool reuse the connection the first one opened
-        {
-            let (url, accepted) = server();
-            for _ in 0..3 {
-                fetch_once(&url, Pool::Other);
-            }
-            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        // Partial and failed share options must not advertise socket reuse.
+        assert_eq!(share::enabled(|option| option == 3), 1);
+        assert_eq!(share::enabled(|_| false), 0);
+
+        // Keep the same origin across pools. Reset and fresh handles should reuse
+        // sockets within each remote pool but never across the two.
+        let (url, accepted, calls) = server();
+        for pool in [Pool::Other, Pool::Public] {
+            let first = Easy::plain(&url).expect("handle");
+            fetch(&first, &url, pool);
+            fetch(&first, &url, pool);
+            drop(first);
+            fetch(&Easy::plain(&url).expect("handle"), &url, pool);
         }
-        // local handles share nothing: each opens its own connection
-        {
-            let (url, accepted) = server();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        for status in share::diagnostics() {
+            let (features, failures) = status.expect("initialized");
+            assert_ne!(features & 4, 0);
+            assert_eq!(failures, 0);
+        }
+
+        // Overlapping local handles each open their own connection.
+        std::thread::scope(|scope| {
             for _ in 0..2 {
-                fetch_once(&url, Pool::Local);
+                scope.spawn(|| fetch(&Easy::plain(&url).expect("handle"), &url, Pool::Local));
             }
-            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        });
+        assert_eq!(accepted.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
+
+        // A private worker retains one socket across resets. A different endpoint
+        // or a failed response retires it without an implicit extra request.
+        let mut worker = WorkerHandle::default();
+        for (key, keep) in [(1, true), (1, true), (2, false), (2, true)] {
+            worker
+                .send(key, |easy| {
+                    string(easy.ptr(), Opt::Url, url.as_ptr());
+                    long(easy.ptr(), Opt::NoSignal, 1);
+                    unsafe extern "C" fn discard(
+                        _: *mut c_char,
+                        a: usize,
+                        b: usize,
+                        _: *mut c_void,
+                    ) -> usize {
+                        a * b
+                    }
+                    unsafe {
+                        curl_easy_setopt(easy.ptr(), Opt::WriteFunction, discard as DataCallback)
+                    };
+                    let result = perform_and_reset(easy.ptr());
+                    assert_eq!(result, (0, 200));
+                    ((), keep)
+                })
+                .unwrap();
         }
+        assert_eq!(accepted.load(Ordering::SeqCst), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 12);
     }
 }

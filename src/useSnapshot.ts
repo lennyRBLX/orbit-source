@@ -13,5 +13,6 @@ export function useSnapshot<T>(initial: T) {
       setValue(shared);
     }
   }, []);
-  return [value, publish] as const;
+  // Conditional replies need the latest shared arrays even before React renders.
+  return [value, publish, current] as const;
 }

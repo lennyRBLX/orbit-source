@@ -36,6 +36,9 @@ impl Snapshot {
     }
 
     fn write(&mut self) -> Option<c_int> {
+        if state_file::already_durable(self.generation) {
+            return Some(0);
+        }
         let document = std::mem::replace(&mut self.document, std::ptr::null_mut());
         let printed = unsafe { json::cJSON_PrintUnformatted(document) };
         unsafe { json::cJSON_Delete(document) };

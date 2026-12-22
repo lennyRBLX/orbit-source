@@ -8,11 +8,12 @@ pub enum Platform {
 impl Platform {
     /// Parse an uppercase CUSA or PPSA prefix followed by exactly five digits.
     pub fn from_title_id(id: &[u8]) -> Option<Self> {
+        Self::from_prefix(Self::title_prefix(id)?)
+    }
+
+    pub(crate) fn title_prefix(id: &[u8]) -> Option<&[u8]> {
         let (prefix, digits) = id.split_at_checked(4)?;
-        if digits.len() != 5 || !digits.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        Self::from_prefix(prefix)
+        (digits.len() == 5 && digits.iter().all(u8::is_ascii_digit)).then_some(prefix)
     }
 
     fn from_prefix(prefix: &[u8]) -> Option<Self> {

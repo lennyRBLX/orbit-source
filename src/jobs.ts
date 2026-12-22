@@ -60,15 +60,44 @@ export function jobTiming(job: Job, done: number, total: number) {
 
 export const inactive = (job: Job) => ["complete", "cancelled"].includes(job.status);
 export const waiting = (job: Job) => ["queued", "paused", "retrying"].includes(job.status);
-export const running = (job: Job) =>
-  ["queued", "downloading", "retrying", "verifying", "waiting-extraction", "inspecting", "extracting"].includes(job.status);
+const runningStatuses = new Set<Job["status"]>([
+  "queued", "downloading", "retrying", "verifying", "waiting-extraction", "inspecting", "extracting",
+]);
+export const running = (job: Job) => runningStatuses.has(job.status);
+
+function progressPercent(done: number, total: number) {
+  return total > 0 ? Math.min(100, Math.max(0, (100 * done) / total)) : 0;
+}
 
 // While extracting, progress is the extraction's.
 export function progressOf(job: Job) {
   const extracting = job.status === "extracting";
   const done = extracting ? job.extracted || 0 : job.received;
   const total = extracting ? job.extractTotal || 0 : job.total;
-  return { extracting, done, total, percent: total > 0 ? Math.min(100, Math.max(0, (100 * done) / total)) : 0 };
+  return { extracting, done, total, percent: progressPercent(done, total) };
+}
+
+export type DownloadSummary = ReturnType<typeof summarizeDownloads>;
+
+export function summarizeDownloads(jobs: Job[], includeMean: boolean) {
+  let count = 0, downloading = 0, received = 0, total = 0, speed = 0, percent = 0;
+  for (const job of jobs) {
+    if (!running(job)) continue;
+    count++;
+    total += job.total || 0;
+    received += Math.min(job.received || 0, job.total || 0);
+    if (job.status !== "downloading") continue;
+    downloading++;
+    speed += job.speed || 0;
+    if (includeMean) percent += progressPercent(job.received, job.total);
+  }
+  // Shell rings count bytes across all running jobs. The Crossbar card
+  // gives each downloading job equal weight, including unknown lengths.
+  return {
+    count, downloading, speed,
+    fraction: total ? received / total : 0,
+    mean: includeMean && downloading ? percent / downloading / 100 : 0,
+  };
 }
 
 export type JobCommand =
@@ -97,14 +126,23 @@ export function unpackShort(job: Job) {
   return job.status === "paused" && job.error.startsWith("Not enough free space to unpack");
 }
 
-// The same buttons, in the same order and with the same conditions, as a row
-// in Store's Downloads list.
-export function jobActions(job: Job, { busy, drives, queuePositions, power }: { busy: boolean; drives: Storage[]; queuePositions: ReadonlyMap<string, number>; power?: System["power"] }): JobAction[] {
+// Store and Cinema share the list layout. Keep its history and streamed
+// package exclusions separate from the Crossbar and Panorama menu policy.
+export function jobActions(job: Job, {
+  busy, drive, drives, queuePositions, power, list = false,
+}: {
+  busy: boolean;
+  drive?: Storage;
+  drives?: Storage[];
+  queuePositions: ReadonlyMap<string, number>;
+  power?: System["power"];
+  list?: boolean;
+}): JobAction[] {
   const actions: JobAction[] = [];
-  busy = busy || !!job.removingFiles;
-  if (job.status === "complete") actions.push({ command: "packages", label: job.installation?.packages.some(p => ["ready", "error"].includes(p.state)) ? /* i18n */ "Install on PS5" : /* i18n */ "Downloaded files", disabled: busy, primary: true });
+  drive ??= drives?.find(d => d.id === job.storageId);
+  if (!list && job.removingFiles) busy = true;
+  if (job.status === "complete" && !(list && job.streamInstall)) actions.push({ command: "packages", label: job.installation?.packages.some(p => ["ready", "error"].includes(p.state)) ? /* i18n */ "Install on PS5" : /* i18n */ "Downloaded files", disabled: busy, primary: true });
   const active = running(job);
-  const drive = drives.find((d) => d.id === job.storageId);
   if (job.canEnterArchivePassword)
     actions.push({ command: "password", label: /* i18n */ "Enter archive password", disabled: busy || !drive });
   if (job.status !== "complete") {
@@ -134,7 +172,7 @@ export function jobActions(job: Job, { busy, drives, queuePositions, power }: { 
     actions.push({ command: "move-up", label: /* i18n */ "↑ Move up", disabled: busy || position <= 0 });
     actions.push({ command: "move-down", label: /* i18n */ "↓ Move down", disabled: busy || position === queuePositions.size - 1 });
   }
-  if (inactive(job))
+  if (inactive(job) && (!list || job.status === "complete" || job.received === 0))
     actions.push({ command: "remove", label: /* i18n */ "Remove from history", disabled: busy });
   const shutdown = powerJobAction(job, power, busy);
   if (shutdown) actions.push(shutdown);

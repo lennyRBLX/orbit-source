@@ -59,10 +59,8 @@ unsafe extern "C" {
     fn job_find(id: *const c_char) -> *mut c_void;
     fn links_busy() -> bool;
     fn space_busy() -> bool;
-    fn packages_status() -> *mut Json;
-    fn files_status() -> *mut Json;
-    fn updates_status() -> *mut Json;
-    fn browser_status() -> *mut Json;
+    fn orbit_files_blocks_shutdown() -> bool;
+    fn orbit_browser_busy_locked() -> bool;
     fn orbit_is_stopping() -> bool;
     fn orbit_request_stop();
     fn notify_shutdown(failed: bool);
@@ -446,49 +444,18 @@ unsafe extern "C" fn power_client_work(
     unsafe { reply(client_work(input, owner), error, cap) }
 }
 
-fn packages_busy(status: *const Json) -> bool {
-    unsafe {
-        json::children(member(status, c"downloads")).any(|download| {
-            let state = json::text(download, c"state");
-            let mount = json::text(download, c"shadowMount");
-            state == c"checking"
-                || matches!(mount.to_bytes(), b"pending" | b"requested")
-                || json::children(member(download, c"packages")).any(|package| {
-                    matches!(
-                        json::text(package, c"state").to_bytes(),
-                        b"queued" | b"installing" | b"unconfirmed"
-                    )
-                })
-        })
-    }
-}
-
-fn files_busy(status: *const Json) -> bool {
-    let state = unsafe { json::text(member(status, c"operation"), c"state") };
-    !matches!(state.to_bytes(), b"" | b"complete" | b"cancelled")
-}
-
 fn background_busy() -> bool {
-    let mut busy = unsafe { links_busy() || space_busy() };
-    // Probe each status source outside orbit.mutex. These calls take their own locks.
-    for (status, check) in [
-        (
-            packages_status as unsafe extern "C" fn() -> *mut Json,
-            packages_busy as fn(*const Json) -> bool,
-        ),
-        (files_status, files_busy),
-        (updates_status, |status| unsafe {
-            json::cJSON_IsTrue(member(status, c"busy")) != 0
-        }),
-        (browser_status, |status| unsafe {
-            json::cJSON_IsTrue(member(status, c"active")) != 0
-        }),
-    ] {
-        let snapshot = unsafe { status() };
-        busy |= check(snapshot);
-        unsafe { json::cJSON_Delete(snapshot) };
+    // No owner lock may be held across another owner's check. The caller
+    // rechecks the schedule and queue under Orbit after these observations.
+    if unsafe { links_busy() || space_busy() }
+        || super::package_receipts::blocks_shutdown()
+        || unsafe { orbit_files_blocks_shutdown() }
+        || super::updates::blocks_shutdown()
+    {
+        return true;
     }
-    busy
+    let _lock = OrbitLock::acquire();
+    unsafe { orbit_browser_busy_locked() }
 }
 
 fn tick_locked(orbit: &OrbitLock, schedule: &mut Schedule, before: u64, busy: bool) -> Effect {
@@ -555,7 +522,13 @@ extern "C" fn power_tick() {
     if !power_available() || stopping {
         return;
     }
-    let before = schedule().request_epoch;
+    let before = {
+        let orbit = OrbitLock::acquire();
+        if !Settings::read(&orbit).native.enabled {
+            return;
+        }
+        schedule().request_epoch
+    };
     let busy = background_busy();
     let effect = {
         let orbit = OrbitLock::acquire();

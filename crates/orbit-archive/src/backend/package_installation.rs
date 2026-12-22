@@ -244,6 +244,15 @@ struct Selection {
 
 impl Selection {
     fn snapshot(self) -> Option<Work> {
+        if let Operation::Poll = self.operation {
+            let package = self.package?;
+            if !yes(package, c"reclaim") {
+                return Some(Work::Poll(super::worker::Poll::capture(
+                    self.record,
+                    package,
+                )));
+            }
+        }
         let record = Document::copy(self.record)?;
         let package = if let Some(package) = self.package {
             let id = text(package, c"id");
@@ -251,18 +260,21 @@ impl Selection {
         } else {
             None
         };
-        Some(Work {
-            record,
-            package,
-            operation: self.operation,
+        Some(match self.operation {
+            Operation::Inspect => Work::Inspect(record),
+            Operation::Scan => Work::Scan(record),
+            Operation::Submit => Work::Submit(record, package?),
+            Operation::Poll => Work::Reclaim(record, package?),
         })
     }
 }
 
-struct Work {
-    record: Document,
-    package: Option<*mut Json>,
-    operation: Operation,
+enum Work {
+    Inspect(Document),
+    Scan(Document),
+    Submit(Document, *mut Json),
+    Reclaim(Document, *mut Json),
+    Poll(super::worker::Poll),
 }
 
 fn select(receipts: *mut Json, cursor: &mut u32, now: i64) -> Option<Selection> {
@@ -367,35 +379,34 @@ fn update_scan(copy: *mut Json) {
 
 impl Work {
     fn run(self, installer: &mut super::worker::Installer) -> bool {
-        let record = self.record.ptr();
-        match self.operation {
-            Operation::Inspect => {
-                super::tree::inspect(record);
-                update_inspection(record)
+        match self {
+            Self::Inspect(record) => {
+                super::tree::inspect(record.ptr());
+                return update_inspection(record.ptr());
             }
-            Operation::Submit => {
-                if let Some(package) = self.package {
-                    installer.submit(record, package);
+            Self::Submit(record, package) => installer.submit(record.ptr(), package),
+            Self::Poll(poll) => return installer.poll(poll),
+            Self::Reclaim(record, package) => {
+                if !super::reclaim_install::running(text(record.ptr(), c"id"), text(package, c"id"))
+                {
+                    super::reclaim_install::recover(record.ptr(), package);
                 }
-                false
             }
-            Operation::Poll => self
-                .package
-                .is_some_and(|package| installer.poll(record, package)),
-            Operation::Scan => {
-                super::scan::scan(record);
-                update_scan(record);
-                false
+            Self::Scan(record) => {
+                super::scan::scan(record.ptr());
+                update_scan(record.ptr());
             }
         }
+        false
     }
 }
 
 fn worker() {
     let mut cursor = 0;
     let mut installer = super::worker::Installer::new();
+    let mut pruned = 0;
     loop {
-        prune_history();
+        prune_history(&mut pruned);
         advance_chains();
         let work = {
             let lock = Lock::acquire();

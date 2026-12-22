@@ -77,8 +77,69 @@ impl Test {
     }
 }
 
+// Each range owns a fixed byte budget, including the block currently on disk.
+// Fill the tail in the curl callback and move full or drained blocks to the writer.
+struct RangeQueue {
+    blocks: VecDeque<Vec<u8>>,
+    free: Vec<Vec<u8>>,
+    available: usize,
+}
+
+impl RangeQueue {
+    fn new(capacity: usize) -> io::Result<Self> {
+        let count = capacity.div_ceil(WRITE_BYTES);
+        let mut free = Vec::with_capacity(count);
+        for i in 0..count {
+            let size = capacity / count + usize::from(i < capacity % count);
+            let mut block = Vec::new();
+            block
+                .try_reserve_exact(size)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            free.push(block);
+        }
+        Ok(Self {
+            blocks: VecDeque::with_capacity(count),
+            free,
+            available: capacity,
+        })
+    }
+
+    fn append(&mut self, mut bytes: &[u8]) {
+        self.available -= bytes.len();
+        while !bytes.is_empty() {
+            if self.blocks.back().is_none_or(|b| b.len() == b.capacity()) {
+                self.blocks
+                    .push_back(self.free.pop().expect("reserved range capacity"));
+            }
+            let block = self.blocks.back_mut().unwrap();
+            let n = bytes.len().min(block.capacity() - block.len());
+            block.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+        }
+    }
+
+    fn ready(&self, threshold: usize) -> bool {
+        self.blocks
+            .front()
+            .is_some_and(|b| b.len() >= threshold || b.len() == b.capacity())
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        let block = self.blocks.pop_front().unwrap();
+        self.available -= block.capacity() - block.len();
+        block
+    }
+
+    fn recycle(&mut self, mut block: Vec<u8>) {
+        block.clear();
+        self.available += block.capacity();
+        self.free.push(block);
+    }
+}
+
 struct Queue {
-    ranges: Vec<VecDeque<u8>>,
+    ranges: Vec<RangeQueue>,
+    draining: bool,
     buffered: usize,
     closing: bool,
     writing: bool,
@@ -226,8 +287,8 @@ fn ready_range(queue: &Queue, next: usize, threshold: usize) -> Option<usize> {
     let mut indices = (0..queue.ranges.len()).map(|index| (index + next) % queue.ranges.len());
     indices
         .clone()
-        .find(|&index| queue.ranges[index].len() >= threshold)
-        .or_else(|| indices.find(|&index| !queue.ranges[index].is_empty()))
+        .find(|&index| queue.ranges[index].ready(threshold))
+        .or_else(|| indices.find(|&index| !queue.ranges[index].blocks.is_empty()))
 }
 
 fn write_loop(disk: &mut Disk, shared: &Shared) -> Result<(), &'static str> {
@@ -246,7 +307,8 @@ fn write_loop(disk: &mut Disk, shared: &Shared) -> Result<(), &'static str> {
         }
         let coalesce = Instant::now();
         let mut index = ready_range(&queue, next, threshold);
-        while index.is_some_and(|index| queue.ranges[index].len() < threshold)
+        while index.is_some_and(|index| !queue.ranges[index].ready(threshold))
+            && !queue.draining
             && !queue.closing
             && coalesce.elapsed() < WAIT
         {
@@ -254,13 +316,9 @@ fn write_loop(disk: &mut Disk, shared: &Shared) -> Result<(), &'static str> {
             index = ready_range(&queue, next, threshold);
         }
         if let Some(index) = index {
-            let range = &mut queue.ranges[index];
-            let size = range.len().min(WRITE_BYTES);
-            disk.block.clear();
-            disk.block.extend(range.drain(..size));
-            queue.buffered -= size;
+            disk.block = queue.ranges[index].take();
+            queue.buffered -= disk.block.len();
             queue.writing = true;
-            shared.changed.notify_all();
             drop(queue);
 
             if last_storage.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1)) {
@@ -272,7 +330,10 @@ fn write_loop(disk: &mut Disk, shared: &Shared) -> Result<(), &'static str> {
             disk.write(index, shared.driver)?;
             dirty = true;
             next = (index + 1) % disk.written.len();
-            shared.queue().writing = false;
+            let mut queue = shared.queue();
+            queue.ranges[index].recycle(std::mem::take(&mut disk.block));
+            queue.writing = false;
+            drop(queue);
             shared.changed.notify_all();
         } else if queue.closing {
             break;
@@ -303,17 +364,9 @@ pub(super) fn start_job(
     let capacity = BUFFER_BYTES / count;
     let mut ranges = Vec::with_capacity(count);
     for _ in 0..count {
-        let mut range = VecDeque::new();
-        range
-            .try_reserve_exact(capacity)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        ranges.push(range);
+        ranges.push(RangeQueue::new(capacity)?);
     }
     let initial = written.iter().sum();
-    let mut block = Vec::new();
-    block
-        .try_reserve_exact(WRITE_BYTES)
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     let mut disk = Disk {
         fd,
         started,
@@ -321,7 +374,7 @@ pub(super) fn start_job(
         written: written.to_vec(),
         initial,
         total: initial,
-        block,
+        block: Vec::new(),
         test: Test::read(test),
         stats: Stats::default(),
     };
@@ -330,6 +383,7 @@ pub(super) fn start_job(
         capacity,
         queue: Mutex::new(Queue {
             ranges,
+            draining: false,
             buffered: 0,
             closing: false,
             writing: false,
@@ -391,11 +445,8 @@ pub(super) unsafe extern "C" fn transfer_writer_enqueue(
         return -1;
     }
     let waited = Instant::now();
-    if shared.capacity - queue.ranges[range].len() < size {
-        while shared.capacity - queue.ranges[range].len() < size
-            && !queue.closing
-            && !shared.stopped()
-        {
+    if queue.ranges[range].available < size {
+        while queue.ranges[range].available < size && !queue.closing && !shared.stopped() {
             queue = shared.wait(queue);
         }
         queue.wait_seconds += waited.elapsed().as_secs_f64();
@@ -404,7 +455,7 @@ pub(super) unsafe extern "C" fn transfer_writer_enqueue(
         return -1;
     }
     if size != 0 {
-        queue.ranges[range].extend(unsafe { std::slice::from_raw_parts(input, size) });
+        queue.ranges[range].append(unsafe { std::slice::from_raw_parts(input, size) });
         queue.buffered += size;
         queue.peak = queue.peak.max(queue.buffered);
         shared.changed.notify_all();
@@ -416,9 +467,12 @@ pub(super) unsafe extern "C" fn transfer_writer_enqueue(
 pub(super) unsafe extern "C" fn transfer_writer_drain(writer: *mut TransferWriter) -> c_int {
     let shared = &unsafe { &*writer }.shared;
     let mut queue = shared.queue();
+    queue.draining = true;
+    shared.changed.notify_all();
     while (queue.buffered != 0 || queue.writing) && !shared.stopped() {
         queue = shared.wait(queue);
     }
+    queue.draining = false;
     if shared.stopped() { -1 } else { 0 }
 }
 
@@ -521,6 +575,28 @@ mod tests {
             let mut data = [0; 14];
             file.read_exact_at(&mut data, 0).unwrap();
             assert_eq!(&data, b"first\0\0\0second");
+        }
+        // Split a callback across blocks, drain the tail, then reuse the full quota.
+        {
+            let fixture = Fixture::default();
+            let file = tempfile::tempfile().unwrap();
+            let writer = writer(&fixture, &file);
+            let payload = vec![0x6d; BUFFER_BYTES / 2 + 1];
+            let enqueue = |n| unsafe { transfer_writer_enqueue(writer, 0, payload.as_ptr(), n) };
+            assert_eq!(enqueue(payload.len()), -1);
+            assert_eq!(enqueue(17), 0);
+            assert_eq!(enqueue(WRITE_BYTES + 3), 0);
+            assert_eq!(unsafe { transfer_writer_drain(writer) }, 0);
+            assert_eq!(enqueue(payload.len() - 1), 0);
+            assert_eq!(
+                unsafe { transfer_writer_finish(writer, ptr::null_mut(), 0) },
+                0
+            );
+            let n = WRITE_BYTES + 20 + BUFFER_BYTES / 2;
+            let mut data = vec![0; n];
+            file.read_exact_at(&mut data, 0).unwrap();
+            assert!(data.iter().all(|&byte| byte == 0x6d));
+            assert_eq!(*fixture.saved.lock().unwrap(), [n as i64, 0]);
         }
         // failed write does not checkpoint buffered data
         {

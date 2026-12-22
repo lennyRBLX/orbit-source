@@ -10,7 +10,7 @@ use super::{
     release::{Release, set, text},
     remote_metadata::now,
     state_lock::OrbitLock,
-    transfer_curl::{Easy, orbit_transfer_head},
+    transfer_curl::{Easy, Headers, orbit_transfer_head},
     transfer_disk::{orbit_transfer_open_partial, orbit_transfer_verify_and_publish},
     transfer_finish::{
         DEBRID_PROCESSING, DEBRID_READY, DEBRID_TRANSIENT, DEBRID_UNTRIED, Finish,
@@ -130,8 +130,52 @@ unsafe extern "C" {
     fn orbit_transfer_received_locked(job: *const Job) -> i64;
     fn orbit_transfer_reset_attempts_locked(job: *mut Job);
     fn provider_browser_source(source: *const c_char) -> bool;
-    fn curl_slist_append(list: *mut c_void, header: *const c_char) -> *mut c_void;
     fn curl_easy_strerror(result: c_uint) -> *const c_char;
+}
+
+// A fallback is local to one call to run(). The partial-file checks still
+// happen before any use of this result and may clear saved validators.
+struct Fallback {
+    resolved: bool,
+    checked: Option<CheckedSource>,
+}
+
+struct CheckedSource {
+    url: Vec<u8>,
+    source: CString,
+    size: i64,
+    etag: CString,
+    modified: CString,
+    gated: bool,
+    ranges: c_int,
+}
+
+impl Drop for CheckedSource {
+    fn drop(&mut self) {
+        super::private_state::scrub(&mut self.url);
+    }
+}
+
+impl CheckedSource {
+    fn matches(&self, attempt: &Attempt, state: &JobState, gated: bool) -> bool {
+        let release = unsafe { &*attempt.frame.release };
+        let response = unsafe { &*attempt.frame.response };
+        let etag = unsafe { CStr::from_ptr(state.etag) };
+        let modified = unsafe { CStr::from_ptr(state.modified) };
+        !state.segmented
+            && state.ranges == 0
+            && unsafe { *attempt.frame.offset } == 0
+            && !super::transfer_curl::has_storage_redirect(attempt.transfer)
+            && self.gated == gated
+            && self.size == release.size
+            && self.size == response.length
+            && self.source.as_c_str() == attempt.source()
+            && self.url == text(&release.url).to_bytes()
+            && self.etag.as_c_str() == text(&response.etag)
+            && self.modified.as_c_str() == text(&response.modified)
+            && (etag.is_empty() || etag == self.etag.as_c_str())
+            && (modified.is_empty() || modified == self.modified.as_c_str())
+    }
 }
 
 struct Attempt {
@@ -144,7 +188,7 @@ struct Attempt {
     dir: c_int,
     partial: [c_char; 192],
     note: [c_char; 256],
-    headers: *mut c_void,
+    headers: Headers,
     code: c_uint,
     debrid_result: c_uint,
     unpacked: c_int,
@@ -381,7 +425,7 @@ impl Attempt {
         Some(-1)
     }
 
-    fn source_identity(&mut self, state: &JobState) -> bool {
+    fn source_identity(&mut self, state: &JobState, reuse_headers: bool) -> bool {
         let response = unsafe { &*self.frame.response };
         let size = unsafe { (*self.frame.release).size };
         if response.length != size {
@@ -428,21 +472,9 @@ impl Attempt {
         }
         let etag = unsafe { CStr::from_ptr(state.etag) };
         let modified = unsafe { CStr::from_ptr(state.modified) };
-        let header = if !etag.is_empty() {
-            Some([b"If-Match: ".as_slice(), etag.to_bytes()].concat())
-        } else if !modified.is_empty() {
-            Some([b"If-Unmodified-Since: ".as_slice(), modified.to_bytes()].concat())
-        } else {
-            None
-        };
-        if let Some(header) = header {
-            let header = CString::new(header).expect("NUL-free file validators");
-            self.headers = unsafe { curl_slist_append(ptr::null_mut(), header.as_ptr()) };
-            if self.headers.is_null() {
-                return self.error(b"Could not prepare source identity check.");
-            }
-        }
-        true
+        reuse_headers
+            || self.headers.replace_validator(etag, modified)
+            || self.error(b"Could not prepare source identity check.")
     }
 
     fn direct_or_probe(&mut self, gated: bool, direct: c_int) -> c_int {
@@ -451,7 +483,7 @@ impl Attempt {
         } else if direct >= 0 {
             direct
         } else {
-            self.range_probe(self.headers)
+            self.range_probe(self.headers.0)
         }
     }
 
@@ -546,7 +578,7 @@ impl Attempt {
             return false;
         }
         if usb_parallel || state.ranges > 1 {
-            self.code = unsafe { orbit_transfer_run_ranges(self.transfer, self.headers, usb) };
+            self.code = unsafe { orbit_transfer_run_ranges(self.transfer, self.headers.0, usb) };
             if self.code != 0 || self.has_error() {
                 self.failed_source =
                     state.torbox && !unsafe { transfer_writer_failed((*self.frame.writer).cast()) };
@@ -556,7 +588,7 @@ impl Attempt {
             let Some(easy) = Easy::new(self.transfer) else {
                 return self.error(b"Could not initialize transfer.");
             };
-            easy.range(offset, size, self.headers);
+            easy.range(offset, size, self.headers.0);
             self.code = easy.perform();
             drop(easy);
             let response = unsafe { &*self.frame.response };
@@ -615,13 +647,16 @@ impl Attempt {
             unsafe { orbit_transfer_stream_install_locked(self.job) }
         };
         // A link the PS5 cannot install from downloads as usual instead.
-        let early_torbox = if stream {
-            match self.stream(early_torbox) {
-                Some(resolved) => early_torbox || resolved,
-                None => return,
-            }
+        let fallback = if stream {
+            let Some(fallback) = self.stream(early_torbox) else {
+                return;
+            };
+            fallback
         } else {
-            early_torbox
+            Fallback {
+                resolved: false,
+                checked: None,
+            }
         };
         let disk = unsafe {
             orbit_transfer_open_partial(
@@ -638,16 +673,26 @@ impl Attempt {
             self.done = disk > 0 && self.unpacked == 0;
             return;
         }
-        if state.torbox && !early_torbox && !self.torbox() {
+        if state.torbox && !early_torbox && !fallback.resolved && !self.torbox() {
             return;
         }
         let state = snapshot(self.job);
         let gated = state.torbox
             || unsafe { provider_browser_source((*self.frame.release).source.as_ptr()) };
-        let Some(direct) = self.preflight(&state, gated) else {
-            return;
+        let checked = fallback
+            .checked
+            .filter(|proof| proof.matches(self, &state, gated));
+        let reused = checked.is_some();
+        let direct = match checked {
+            Some(proof) => proof.ranges,
+            None => {
+                let Some(direct) = self.preflight(&state, gated) else {
+                    return;
+                };
+                direct
+            }
         };
-        if !self.source_identity(&state) {
+        if !self.source_identity(&state, reused) {
             return;
         }
         let Some(usb_parallel) = self.configure_ranges(&state, gated, direct) else {
@@ -690,9 +735,9 @@ impl Attempt {
     /// PS5 installer's range requests from it. Nothing is written to the drive.
     /// Returns `Some(torbox_resolved)` when the job should download normally:
     /// ShadowMountPlus can't stream, or the source isn't one PKG read in parts.
-    fn stream(&mut self, early_torbox: bool) -> Option<bool> {
+    fn stream(&mut self, early_torbox: bool) -> Option<Fallback> {
         if !package_stream::platform_ready() {
-            return self.download_instead(false);
+            return self.download_instead(false, None);
         }
         // Every attempt is a new installation from the first byte.
         let reset = {
@@ -716,7 +761,7 @@ impl Attempt {
             super::diagnostics::stage_ms(c"stream-probe", false, probing);
             return None;
         };
-        if !self.source_identity(&state) {
+        if !self.source_identity(&state, false) {
             super::diagnostics::stage_ms(c"stream-probe", false, probing);
             return None;
         }
@@ -729,7 +774,21 @@ impl Attempt {
         let release = unsafe { &*self.frame.release };
         if ranges == 0 || !package_stream::resolved_streamable(text(&release.filename), release.size)
         {
-            return self.download_instead(resolved);
+            let response = unsafe { &*self.frame.response };
+            let url = text(&release.url);
+            let checked = (!self.headers.0.is_null()
+                && !url.is_empty()
+                && !super::transfer_curl::has_storage_redirect(self.transfer))
+            .then(|| CheckedSource {
+                url: url.to_bytes().to_vec(),
+                source: self.source().to_owned(),
+                size: release.size,
+                etag: text(&response.etag).to_owned(),
+                modified: text(&response.modified).to_owned(),
+                gated,
+                ranges,
+            });
+            return self.download_instead(resolved, checked);
         }
         let name = text(&release.filename);
         let name = if name.is_empty() {
@@ -744,7 +803,7 @@ impl Attempt {
             self.job,
             name,
             release.size,
-            self.headers,
+            self.headers.0,
             connections,
         ) {
             Outcome::Installed => {
@@ -779,10 +838,14 @@ impl Attempt {
         None
     }
 
-    fn download_instead(&mut self, resolved: bool) -> Option<bool> {
+    fn download_instead(
+        &mut self,
+        resolved: bool,
+        checked: Option<CheckedSource>,
+    ) -> Option<Fallback> {
         let _lock = OrbitLock::acquire();
         unsafe { orbit_job_clear_stream_install_locked(self.job) };
-        Some(resolved)
+        Some(Fallback { resolved, checked })
     }
 
     fn finish(&mut self) {
@@ -794,7 +857,6 @@ impl Attempt {
             route,
             response: self.frame.response,
             writer: self.frame.writer,
-            headers: self.headers,
             fd: unsafe { *self.frame.fd },
             dir: self.dir,
             note: self.note.as_ptr(),
@@ -824,7 +886,7 @@ pub(super) unsafe extern "C" fn orbit_transfer_attempt(transfer: *mut Transfer, 
         dir: -1,
         partial: [0; 192],
         note: [0; 256],
-        headers: ptr::null_mut(),
+        headers: Headers(ptr::null_mut()),
         code: 0,
         debrid_result: DEBRID_UNTRIED,
         unpacked: -1,

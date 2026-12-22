@@ -50,7 +50,7 @@ static enum MHD_Result send_response(struct MHD_Connection *c, unsigned code, st
 }
 int orbit_http_buffer(struct MHD_Connection *c, unsigned code, const unsigned char *data, size_t size,
                        const char *mime, const char *cache, bool vary, bool gzip,
-                       MHD_ContentReaderFreeCallback release, void *owner) {
+                       MHD_ContentReaderFreeCallback release, void *owner, const char *view_revision) {
     struct MHD_Response *r = release
         ? MHD_create_response_from_buffer_with_free_callback_cls(size, (void *)data, release, owner)
         : MHD_create_response_from_buffer_static(size, data);
@@ -58,6 +58,7 @@ int orbit_http_buffer(struct MHD_Connection *c, unsigned code, const unsigned ch
         if (release) release(owner);
         return MHD_NO;
     }
+    if (view_revision) MHD_add_response_header(r, "X-Orbit-View-Revision", view_revision);
     if (vary) MHD_add_response_header(r, "Vary", "Accept-Encoding");
     if (gzip) MHD_add_response_header(r, "Content-Encoding", "gzip");
     return send_response(c, code, r, mime, cache);

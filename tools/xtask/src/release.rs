@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
     time::UNIX_EPOCH,
 };
-use tempfile::tempdir_in;
+use tempfile::{NamedTempFile, tempdir_in};
 use walkdir::WalkDir;
 
 fn json_file(path: &str) -> Result<Value> {
@@ -143,14 +144,21 @@ fn files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(names)
 }
 
-fn sums(out: &Path, names: &[PathBuf], manifest: &str) -> Result<()> {
+fn sums(
+    out: &Path,
+    names: &[PathBuf],
+    manifest: &str,
+    digests: &mut HashMap<PathBuf, String>,
+) -> Result<()> {
     let mut lines = String::new();
     for name in names {
-        lines.push_str(&format!(
-            "{}  {}\n",
-            checksum(&out.join(name))?,
-            name.display()
-        ));
+        let digest = match digests.entry(name.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(checksum(&out.join(name))?)
+            }
+        };
+        lines.push_str(&format!("{}  {}\n", digest, name.display()));
     }
     Ok(fs::write(out.join(manifest), lines)?)
 }
@@ -211,28 +219,18 @@ pub fn package(review: bool) -> Result<()> {
     );
     let commit = git(&["rev-parse", "HEAD"])?;
     let artifact = Path::new("build/orbit_store.elf");
-    let payload = fs::read(artifact).context("reading build/orbit_store.elf")?;
-    ensure!(payload.starts_with(b"\x7fELF"), "Invalid ELF artifact");
-    let marker = format!("Orbit-Store/{version}\0");
-    ensure!(
-        payload
-            .windows(marker.len())
-            .any(|w| w == marker.as_bytes()),
-        "ELF has the wrong version"
-    );
-    let modified = fs::metadata(artifact)?
-        .modified()?
-        .duration_since(UNIX_EPOCH)?
-        .as_secs();
+    let build = fs::canonicalize("build")?;
+    let lock = fs::File::create(build.join("release.lock"))?;
+    lock.lock()?;
+    let mut staged = NamedTempFile::new_in(&build)?;
+    let payload = crate::elf::inspect(artifact, Some(staged.as_file_mut()), Some(version))?;
+    let modified = payload.modified.duration_since(UNIX_EPOCH)?.as_secs();
     ensure!(
         modified >= git(&["log", "-1", "--format=%ct"])?.parse::<u64>()?,
         "Payload is older than the last commit. Rebuild the release first."
     );
     let upstream: Vec<Dependency> =
         serde_json::from_value(json_file("tools/release-sources.json")?)?;
-    let build = fs::canonicalize("build")?;
-    let lock = fs::File::create(build.join("release.lock"))?;
-    lock.lock()?;
     cache_sources(&upstream)?;
     let staging = tempdir_in(&build)?;
     let out = staging.path().join("bundle");
@@ -281,8 +279,26 @@ pub fn package(review: bool) -> Result<()> {
         json!({"version":version,"sourceCommit":commit,"sourceArchive":source,"upstream":upstream}),
     )?;
     let names = files(&out)?;
-    sums(&out, &names, "SOURCE-SHA256SUMS")?;
     let bundle = format!("orbit-store-{version}-source-bundle.zip");
+    // Keep the source snapshot immutable through the final manifest. Refuse
+    // any collision with a generated output before recording its digest.
+    for generated in [
+        "SOURCE-SHA256SUMS",
+        &bundle,
+        "orbit_store.elf",
+        "orbit_store.elf.sha256",
+        "payloads.json",
+        "BUILD-INFO.json",
+        "RELEASE-NOTES.md",
+        "SHA256SUMS",
+    ] {
+        ensure!(
+            !out.join(generated).try_exists()?,
+            "staged source conflicts with {generated}"
+        );
+    }
+    let mut digests = HashMap::new();
+    sums(&out, &names, "SOURCE-SHA256SUMS", &mut digests)?;
     output(
         Command::new("zip")
             .current_dir(&out)
@@ -291,9 +307,9 @@ pub fn package(review: bool) -> Result<()> {
             .args(names)
             .arg("SOURCE-SHA256SUMS"),
     )?;
-    // Write exactly the bytes validated above, even if a concurrent build replaces the original.
-    fs::write(out.join("orbit_store.elf"), &payload)?;
-    let hash = format!("{:x}", Sha256::digest(&payload));
+    // Only the validated snapshot joins the binary bundle, after the source ZIP is closed.
+    staged.persist_noclobber(out.join("orbit_store.elf"))?;
+    let hash = payload.sha256;
     fs::write(
         out.join("orbit_store.elf.sha256"),
         format!("{hash}  orbit_store.elf\n"),
@@ -312,7 +328,7 @@ pub fn package(review: bool) -> Result<()> {
         &out,
         "BUILD-INFO.json",
         json!({"sourceCommit":commit,"version":version,
-        "binaries":[{"name":"orbit_store.elf","size":payload.len(),"sha256":hash}]}),
+        "binaries":[{"name":"orbit_store.elf","size":payload.size,"sha256":hash}]}),
     )?;
     let mut release_notes = format!("# Orbit Store {version} (Beta)\n\n");
     if review {
@@ -331,7 +347,8 @@ pub fn package(review: bool) -> Result<()> {
             .replace("{{commit}}", &commit),
     );
     fs::write(out.join("RELEASE-NOTES.md"), release_notes)?;
-    sums(&out, &files(&out)?, "SHA256SUMS")?;
+    digests.insert(PathBuf::from("orbit_store.elf"), hash);
+    sums(&out, &files(&out)?, "SHA256SUMS", &mut digests)?;
 
     let dest = build.join(format!(
         "{}-{version}",

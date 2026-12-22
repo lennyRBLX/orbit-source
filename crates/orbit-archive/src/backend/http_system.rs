@@ -114,6 +114,10 @@ unsafe extern "C" fn orbit_http_system_json(connection: *mut c_void) -> *mut Jso
         c"remoteGeneration",
         unsafe { remote_sources_generation_locked() } as f64,
     );
+    if let Some([games, addons]) = super::catalog_view::revisions_locked() {
+        text(body, c"gamesRevision", &games);
+        text(body, c"addonsRevision", &addons);
+    }
     super::http_settings::orbit_http_system_settings_locked(body);
     let history = unsafe { CStr::from_ptr(state.history_files) };
     text(

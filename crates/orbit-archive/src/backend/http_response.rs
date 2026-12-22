@@ -1,6 +1,36 @@
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 
 use super::json::{self, Json};
+
+/// The caller holds the corresponding state lock through both this decision
+/// and any list copy. A missing validator always requests a full response.
+pub(super) enum Revision {
+    Favorites(u64),
+    Inventory(u64),
+}
+
+impl Revision {
+    pub(super) fn include(self, body: *mut Json, requested: Option<&CStr>) -> Option<bool> {
+        let Some(instance) = super::service::instance_id() else {
+            return Some(true);
+        };
+        let (kind, number, revision, unchanged) = match self {
+            Self::Favorites(n) => ('f', n, c"favoritesRevision", c"favoritesUnchanged"),
+            Self::Inventory(n) => ('i', n, c"inventoryRevision", c"inventoryUnchanged"),
+        };
+        let token = CString::new(format!("{instance}.{kind}{number}")).ok()?;
+        if unsafe { json::cJSON_AddStringToObject(body, revision.as_ptr(), token.as_ptr()) }
+            .is_null()
+        {
+            return None;
+        }
+        if requested != Some(token.as_c_str()) {
+            return Some(true);
+        }
+        let marker = unsafe { json::cJSON_AddTrueToObject(body, unchanged.as_ptr()) };
+        (!marker.is_null()).then_some(false)
+    }
+}
 
 pub(super) struct Request(pub(super) *mut Json);
 impl Request {
@@ -36,6 +66,11 @@ impl Response {
         unsafe { orbit_http_value(self.0, true, name.as_ptr()) }
     }
 
+    pub(super) fn query_text(&self, name: &CStr) -> Option<&CStr> {
+        let value = self.query(name);
+        (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) })
+    }
+
     pub(super) fn header(&self, name: &CStr) -> *const c_char {
         unsafe { orbit_http_value(self.0, false, name.as_ptr()) }
     }
@@ -47,6 +82,7 @@ impl Response {
     /// The response takes ownership of the artwork through the native cache's release callback.
     pub(super) unsafe fn artwork(&self, data: *mut u8, size: usize, mime: &CStr) -> c_int {
         Body {
+            view_revision: None,
             data,
             size,
             owner: data.cast(),
@@ -86,14 +122,15 @@ unsafe extern "C" {
         gzip: bool,
         release: Option<unsafe extern "C" fn(*mut c_void)>,
         owner: *mut c_void,
+        view_revision: *const c_char,
     ) -> c_int;
-    fn catalog_view_get(addons: bool, gzip: *mut bool) -> *mut c_void;
     fn catalog_body_size(owner: *const c_void) -> usize;
     fn catalog_body_data(owner: *const c_void) -> *const u8;
     fn catalog_body_release(owner: *mut c_void);
 }
 
 struct Body {
+    view_revision: Option<CString>,
     data: *const u8,
     size: usize,
     owner: *mut c_void,
@@ -103,6 +140,7 @@ struct Body {
 impl Body {
     fn static_bytes(data: *const u8, size: usize) -> Self {
         Self {
+            view_revision: None,
             data,
             size,
             owner: std::ptr::null_mut(),
@@ -116,6 +154,7 @@ impl Body {
         }
         let (data, size) = (bytes.as_ptr(), bytes.len());
         Self {
+            view_revision: None,
             data,
             size,
             owner: Box::into_raw(Box::new(bytes)).cast(),
@@ -145,6 +184,9 @@ impl Body {
                 gzip,
                 self.release,
                 self.owner,
+                self.view_revision
+                    .as_ref()
+                    .map_or(std::ptr::null(), |v| v.as_ptr()),
             )
         }
     }
@@ -166,6 +208,7 @@ unsafe extern "C" fn orbit_http_json(
     }
     let size = unsafe { CStr::from_ptr(encoded) }.to_bytes().len();
     let body = Body {
+        view_revision: None,
         data: encoded.cast(),
         size,
         owner: encoded.cast(),
@@ -207,11 +250,11 @@ pub(super) unsafe fn catalog_body(
     addons: bool,
 ) -> c_int {
     let mut gzip = unsafe { accepts_gzip(header) };
-    let owner = unsafe { catalog_view_get(addons, &mut gzip) };
-    if owner.is_null() {
+    let Some((owner, revision)) = super::catalog_view::http_body(addons, &mut gzip) else {
         return Response(connection).error(503, NO_MEMORY);
-    }
+    };
     let body = Body {
+        view_revision: revision,
         data: unsafe { catalog_body_data(owner) },
         size: unsafe { catalog_body_size(owner) },
         owner,

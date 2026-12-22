@@ -15,18 +15,19 @@ use crate::{image_format::ImageFormat, pspkg::fixture_origin_allowed};
 use super::{
     extract::copy_text,
     json::{self, Json},
+    link_drive::{DriveIdentity, SignedUrl, with_drive_locked},
+    link_worker::{SubmitError, Worker},
     provider_network::{Part, Url},
-    remote_metadata::{FileMetadata, Status},
-    remote_url::browser_provider,
+    queue::{InitialInstall, create_link_locked},
     queue_link::{job_can_replace_link, job_is_pasted_link, job_replace_link_locked},
     release::{Release, set, text},
+    remote_metadata::{FileMetadata, Status},
     remote_release::hex,
+    remote_url::browser_provider,
     remote_url::percent_decode,
     state_lock::OrbitLock,
     text::valid_text,
     transfer_probe::{LinkProbe, transfer_probe_link},
-    link_drive::{DriveIdentity, SignedUrl, with_drive_locked},
-    link_worker::{SubmitError, Worker},
 };
 
 const MAX_LINKS: usize = 20;
@@ -36,7 +37,8 @@ const DRIVE_MISSING: &CStr = /* i18n */ c"Reconnect the selected drive first.";
 const STOPPING: &CStr = /* i18n */ c"Orbit is stopping. Nothing was added to Downloads.";
 const JOB_MISSING: &CStr = /* i18n */ c"This download is no longer in Downloads.";
 const INVALID_URL: &CStr = /* i18n */ c"Paste a download link that starts with https://.";
-const STREAM_PKG_ONLY: &CStr = /* i18n */ c"Only a single PKG file can be installed from its link.";
+const STREAM_PKG_ONLY: &CStr = /* i18n */
+    c"Only a single PKG file can be installed from its link.";
 
 unsafe extern "C" {
     fn orbit_queue_stopping() -> bool;
@@ -109,7 +111,10 @@ fn allowed_link(url: &CStr) -> Option<super::provider_network::Component> {
 }
 
 fn provider_page(url: &CStr) -> bool {
-    matches!(browser_provider(url.to_bytes()).to_bytes(), b"vikingfile" | b"akirabox")
+    matches!(
+        browser_provider(url.to_bytes()).to_bytes(),
+        b"vikingfile" | b"akirabox"
+    )
 }
 
 pub(super) fn page_release(url: &CStr) -> Option<Release> {
@@ -304,7 +309,10 @@ pub(super) fn probe_captured(
     error: &mut [c_char; 256],
 ) -> bool {
     if !unsafe { provider_capture_url(release, release.url.as_ptr()) } {
-        set(error, b"This file does not belong to the selected provider page.");
+        set(
+            error,
+            b"This file does not belong to the selected provider page.",
+        );
         return false;
     }
     let mut probe = Probe(unsafe { std::mem::zeroed() });
@@ -554,7 +562,14 @@ enum Install {
 
 static WORKER: Worker<Request, Batch> = Worker::new(Batch::EMPTY);
 
-fn add(target: &Target, release: &Release, probe: &LinkProbe, torbox: bool, error: &mut [c_char]) -> *mut c_void {
+fn add(
+    target: &Target,
+    release: &Release,
+    probe: &LinkProbe,
+    torbox: bool,
+    install: Install,
+    error: &mut [c_char],
+) -> *mut c_void {
     match target {
         Target::Replace(id) => {
             let job = unsafe { job_find(id.as_ptr()) };
@@ -581,12 +596,17 @@ fn add(target: &Target, release: &Release, probe: &LinkProbe, torbox: bool, erro
                 }
                 let mut job = ptr::null_mut();
                 let code = unsafe {
-                    job_create_link_locked(
+                    create_link_locked(
                         release,
                         drive,
                         probe.etag.as_ptr(),
                         probe.modified.as_ptr(),
                         torbox,
+                        InitialInstall {
+                            stream: (install != Install::Default)
+                                .then_some(install == Install::Stream),
+                            after: None,
+                        },
                         error.as_mut_ptr(),
                         error.len(),
                         &mut job,
@@ -606,9 +626,19 @@ fn add(target: &Target, release: &Release, probe: &LinkProbe, torbox: bool, erro
     }
 }
 
-fn try_torbox_page(item: &mut Item, page: &CStr, target: &Target, cancel: &AtomicBool) -> bool {
-    let Target::Drive(_, _) = target else { return false; };
-    let Some(mut release) = page_release(page).map(Candidate) else { return false; };
+fn try_torbox_page(
+    item: &mut Item,
+    page: &CStr,
+    target: &Target,
+    install: Install,
+    cancel: &AtomicBool,
+) -> bool {
+    let Target::Drive(_, _) = target else {
+        return false;
+    };
+    let Some(mut release) = page_release(page).map(Candidate) else {
+        return false;
+    };
     let covered = {
         let _lock = OrbitLock::acquire();
         unsafe { debrid_link_covered_locked(&release.0) }
@@ -642,7 +672,7 @@ fn try_torbox_page(item: &mut Item, page: &CStr, target: &Target, cancel: &Atomi
         if unsafe { orbit_queue_stopping() } || cancel.load(Ordering::SeqCst) {
             ptr::null_mut()
         } else {
-            add(target, &release.0, &probe.0, true, &mut error)
+            add(target, &release.0, &probe.0, true, install, &mut error)
         }
     };
     if job.is_null() {
@@ -657,7 +687,10 @@ fn try_torbox_page(item: &mut Item, page: &CStr, target: &Target, cancel: &Atomi
 
 fn browser_page(item: &mut Item, page: &CStr, target: &Target, cancel: &AtomicBool) {
     let Target::Drive(storage, _) = target else {
-        item.report(c"failed", /* i18n */ c"Paste a fresh direct file link for this download.");
+        item.report(
+            c"failed",
+            /* i18n */ c"Paste a fresh direct file link for this download.",
+        );
         return;
     };
     let request = unsafe { json::cJSON_CreateObject() };
@@ -677,7 +710,10 @@ fn browser_page(item: &mut Item, page: &CStr, target: &Target, cancel: &AtomicBo
     let started = unsafe { browser_status() };
     let session = unsafe { json::text(started, c"id") }.to_owned();
     unsafe { json::cJSON_Delete(started) };
-    item.report(c"checking", /* i18n */ c"Complete provider verification if shown, then wait.");
+    item.report(
+        c"checking",
+        /* i18n */ c"Complete provider verification if shown, then wait.",
+    );
     for _ in 0..1_800 {
         if cancel.load(Ordering::SeqCst) {
             item.report(c"failed", STOPPING);
@@ -691,7 +727,10 @@ fn browser_page(item: &mut Item, page: &CStr, target: &Target, cancel: &AtomicBo
         let job = unsafe { json::text(status, c"jobId") }.to_owned();
         unsafe { json::cJSON_Delete(status) };
         if !same {
-            item.report(c"failed", /* i18n */ c"Provider verification changed. Try this link again.");
+            item.report(
+                c"failed",
+                /* i18n */ c"Provider verification changed. Try this link again.",
+            );
             return;
         }
         if state == c"queued" {
@@ -704,7 +743,10 @@ fn browser_page(item: &mut Item, page: &CStr, target: &Target, cancel: &AtomicBo
             return;
         }
     }
-    item.report(c"failed", /* i18n */ c"Provider verification timed out. Try this link again.");
+    item.report(
+        c"failed",
+        /* i18n */ c"Provider verification timed out. Try this link again.",
+    );
 }
 
 fn check(item: &mut Item, url: SignedUrl, target: &Target, install: Install, cancel: &AtomicBool) {
@@ -714,11 +756,14 @@ fn check(item: &mut Item, url: SignedUrl, target: &Target, install: Install, can
     drop(url);
     if provider_page(text(&release.0.url)) {
         if stream {
-            item.report(c"failed", /* i18n */ c"Paste the direct file link to install from it.");
+            item.report(
+                c"failed",
+                /* i18n */ c"Paste the direct file link to install from it.",
+            );
             return;
         }
         let page = text(&release.0.url).to_owned();
-        if !try_torbox_page(item, &page, target, cancel) {
+        if !try_torbox_page(item, &page, target, install, cancel) {
             browser_page(item, &page, target, cancel);
         }
         return;
@@ -771,12 +816,14 @@ fn check(item: &mut Item, url: SignedUrl, target: &Target, install: Install, can
         set(&mut error, STREAM_PKG_ONLY.to_bytes());
         ptr::null_mut()
     } else {
-        let job = add(target, &release.0, &probe.0, false, &mut error);
-        // Still under the lock, so the transfer never starts as a normal download.
-        if stream && !job.is_null() {
-            unsafe { orbit_job_set_stream_install_locked(job) };
-        } else if install == Install::Download && !job.is_null() {
-            unsafe { orbit_job_clear_stream_install_locked(job) };
+        let job = add(target, &release.0, &probe.0, false, install, &mut error);
+        // Replacements update an existing job and retain their separate save.
+        if matches!(target, Target::Replace(_)) && !job.is_null() {
+            if stream {
+                unsafe { orbit_job_set_stream_install_locked(job) };
+            } else if install == Install::Download {
+                unsafe { orbit_job_clear_stream_install_locked(job) };
+            }
         }
         job
     };
@@ -837,7 +884,12 @@ impl Reply {
         code
     }
 
-    fn submit(&self, target: Target, links: Vec<(&CStr, [c_char; 128])>, install: Install) -> c_int {
+    fn submit(
+        &self,
+        target: Target,
+        links: Vec<(&CStr, [c_char; 128])>,
+        install: Install,
+    ) -> c_int {
         let submitted = WORKER.submit(|| {
             let mut batch = Batch {
                 count: links.len(),
@@ -898,7 +950,12 @@ unsafe extern "C" fn links_request(input: *const Json, error: *mut c_char, cap: 
         b"" => Install::Default,
         b"download" => Install::Download,
         b"stream" => Install::Stream,
-        _ => return reply.fail(400, /* i18n */ c"Choose download or stream installation.".to_bytes()),
+        _ => {
+            return reply.fail(
+                400,
+                /* i18n */ c"Choose download or stream installation.".to_bytes(),
+            );
+        }
     };
     if install == Install::Stream && !unsafe { package_platform_available(true) } {
         return reply.fail(
@@ -997,7 +1054,11 @@ unsafe extern "C" fn links_replace_request(
         let job = unsafe { CStr::from_ptr(orbit_http_download_id(job)) };
         set(&mut id, job.to_bytes());
     }
-    reply.submit(Target::Replace(id), vec![(url, host_field(host.as_ref()))], Install::Download)
+    reply.submit(
+        Target::Replace(id),
+        vec![(url, host_field(host.as_ref()))],
+        Install::Download,
+    )
 }
 
 #[unsafe(no_mangle)]

@@ -1,4 +1,4 @@
-import { fetchArtwork, freshRequestId } from "./api";
+import { apiSessionRevision, fetchArtwork, freshRequestId } from "./api";
 import type { ArtworkRequest } from "./artworkRoute";
 
 type CachedImage = { url: string; bytes: number; idleSince: number };
@@ -23,10 +23,30 @@ const failureAge = 30 * 1000;
 const failures = new Map<string, number>();
 let recentBytes = 0;
 let recentEntries = 0;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+
+// Only a browser page needs a background timer. Check live leases after
+// suspension and arm one wake-up for the oldest remaining idle image.
+function sweepRecent() {
+  expiryTimer = undefined;
+  const now = Date.now();
+  for (const [path, entry] of entries) {
+    if (entry.refs || !entry.image) continue;
+    const remaining = entry.image.idleSince + maxIdleAge - now;
+    if (remaining > 0) {
+      expiryTimer = setTimeout(sweepRecent, Math.min(remaining, maxIdleAge));
+      break;
+    }
+    removeEntry(path, entry);
+  }
+}
 
 function leaveRecent(image: CachedImage) {
   recentBytes -= image.bytes;
-  recentEntries--;
+  if (--recentEntries === 0) {
+    clearTimeout(expiryTimer);
+    expiryTimer = undefined;
+  }
 }
 
 function removeEntry(path: string, entry: Entry) {
@@ -48,6 +68,7 @@ function retain(path: string, entry: Entry, image: CachedImage) {
     if (recentBytes <= maxRecentBytes && recentEntries <= maxRecentEntries) break;
     if (!oldest.refs && oldest.image) removeEntry(oldestPath, oldest);
   }
+  if (recentEntries && expiryTimer === undefined && typeof window !== "undefined") sweepRecent();
 }
 
 // Collect fast responses promptly, then back off to leave room for other API calls.
@@ -103,20 +124,113 @@ export function rejectArtwork({ path }: ArtworkRequest, url: string, scope = "")
   return true;
 }
 
+// Status checks share a slot only when multiple image polls are already
+// due. A missing/unknown ticket, or any failed batch, uses the original GET.
+type DuePoll = {
+  ticket: string;
+  due: number;
+  session: number;
+  signal: AbortSignal;
+  finish: (pending: boolean) => void;
+};
+const polls = new Set<DuePoll>();
+const statusLimit = 12;
+
+async function checkDue(first: DuePoll) {
+  if (!polls.delete(first)) return;
+  const session = apiSessionRevision();
+  if (session !== first.session) return first.finish(false);
+  const batch = [first];
+  const now = Date.now();
+  for (const item of polls) {
+    if (item.session !== session || item.due > now) continue;
+    polls.delete(item);
+    batch.push(item);
+    if (batch.length === statusLimit) break;
+  }
+  if (batch.length === 1) return first.finish(false);
+
+  const controller = new AbortController();
+  const cancel = () => {
+    if (batch.every(item => item.signal.aborted)) controller.abort();
+  };
+  for (const item of batch) item.signal.addEventListener("abort", cancel);
+  let mask = 0;
+  try {
+    const queued = takeSlot(controller.signal, false);
+    if (queued) await queued;
+    try {
+      const live = batch.filter(item => !item.signal.aborted);
+      if (live.length < 2 || session !== apiSessionRevision()) return;
+      const tickets = live.map(item => item.ticket).join(",");
+      const response = await fetchArtwork(`/api/v1/artwork/status?tickets=${tickets}`, controller.signal);
+      if (!response.ok) return;
+      const { pending } = await response.json();
+      if (session !== apiSessionRevision() || !Number.isInteger(pending) || pending < 0 || pending >= 1 << live.length) return;
+      for (let i = 0; i < live.length; i++) {
+        if (pending & (1 << i)) mask |= 1 << batch.indexOf(live[i]);
+      }
+    } finally { freeSlot(); }
+  } catch {
+    // Every body, including failure and expiry, is handled by the normal request.
+  } finally {
+    batch.forEach((item, i) => {
+      item.signal.removeEventListener("abort", cancel);
+      item.finish(!!(mask & (1 << i)));
+    });
+  }
+}
+
+function waitForTicket(ticket: string, signal: AbortSignal, delay: number) {
+  return new Promise<boolean>((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      polls.delete(item);
+      reject(new Error("Artwork cancelled"));
+    };
+    const item: DuePoll = {
+      ticket, signal, session: apiSessionRevision(), due: Date.now() + delay,
+      finish(pending) {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        resolve(pending);
+      },
+    };
+    polls.add(item);
+    const timer = setTimeout(() => void checkDue(item), delay);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  });
+}
+
 async function pollArtwork(path: string, key: string, policy: ArtworkRequest["policy"], signal: AbortSignal) {
   if ((failures.get(key) ?? 0) > Date.now()) throw new Error("Artwork unavailable");
   failures.delete(key);
   const url = `${path}${path.includes("?") ? "&" : "?"}request=${freshRequestId()}`;
+  let ticket: string | undefined;
+  let status = 0;
   // Each poll releases its connection while Orbit fetches the source.
   for (let attempt = 0; attempt < 100; attempt++) {
+    if (attempt) {
+      const maxDelay = status === 202 && policy === "preview" ? 750
+        : status === 202 && policy === "cover" ? 1500 : 5000;
+      const delay = Math.min(maxDelay, 150 * 2 ** (attempt - 1));
+      if (ticket) {
+        if (await waitForTicket(ticket, signal, delay)) continue;
+      } else await wait(signal, delay);
+    }
+    if (signal.aborted) throw new Error("Artwork cancelled");
     const queued = takeSlot(signal, policy === "preview");
     if (queued) await queued;
-    let status: number;
+    ticket = undefined;
     try {
       const response = await fetchArtwork(url, signal);
       status = response.status;
       // A logo falls back to the heading when pairing or the provider fails.
-      if (status === 202 || (policy !== "text-logo" && [401, 503].includes(status))) {
+      if (status === 202 && policy === "cover" && response.headers.get("Content-Type")?.includes("application/json")) {
+        const message = await response.json().catch(() => null);
+        if (typeof message?.ticket === "string" && /^[0-9a-f]{66}$/.test(message.ticket)) ticket = message.ticket;
+      } else if (status === 202 || (policy !== "text-logo" && [401, 503].includes(status))) {
         await response.arrayBuffer();
       } else {
         const mime = response.headers.get("Content-Type") || "";
@@ -136,10 +250,6 @@ async function pollArtwork(path: string, key: string, policy: ArtworkRequest["po
         return await response.blob();
       }
     } finally { freeSlot(); }
-    // Keep preview navigation responsive while backing off on slower provider work.
-    const maxDelay = status === 202 && policy === "preview" ? 750
-      : status === 202 && policy === "cover" ? 1500 : 5000;
-    await wait(signal, Math.min(maxDelay, 150 * 2 ** attempt));
   }
   throw new Error("Artwork unavailable");
 }

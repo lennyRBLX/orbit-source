@@ -151,7 +151,10 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::RawFd;
 use std::os::unix::fs::FileExt;
 
-use crate::{Entry, PathIndex, normalize_path};
+use crate::{PathIndex, normalize_path};
+
+// ZIP and RAR own their second-pass metadata. 7z already retains the names.
+type Entry<'a> = crate::Entry<std::borrow::Cow<'a, str>>;
 
 const DAMAGED: &str = "The archive is damaged or uses an unsupported compression method.";
 const UNREADABLE: &str = "Could not read the archive from the drive. Check the drive, then retry.";

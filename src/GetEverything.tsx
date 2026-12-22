@@ -17,11 +17,12 @@ import {
 } from "./types";
 import {
   addedCount,
-  addonOptions,
+  addonCandidates,
+  expandCandidates,
   bundleFor,
   bundleRequest,
   bundleRunning,
-  checklistRows,
+  checklistFromOptions,
   chosenRows,
   defaultTicks,
   hasExtras,
@@ -91,13 +92,15 @@ export function useEverything({
   downloadRefreshing: boolean;
   open: boolean;
 }) {
-  const { catalogueOnly, titleId, platform } = release;
-  const addonAnchors = useMemo(() => game.addonId || catalogueOnly ? [] :
-    addonOptions(catalog.addons, { titleId, platform }, true),
-  [catalog.addons, game.addonId, catalogueOnly, titleId, platform]);
-  const ids = open ? [...new Set(addonAnchors.flatMap(({ releases }) => releases.map(r => r.id)))].join(",") : "";
+  const { catalogueOnly, platform } = release;
+  const titleId = release.titleId?.toUpperCase();
+  const matches = useMemo(() => game.addonId || !titleId ? undefined :
+    addonCandidates(catalog.addons, { titleId, platform }, !catalogueOnly),
+    [catalog.addons, game.addonId, catalogueOnly, titleId, platform]);
+  const anchorCount = matches?.anchorCount ?? 0;
+  const ids = open && matches ? matches.ids : "";
   const scope = metadataScope(system, false);
-  const selection = ids ? JSON.stringify([ids, release.titleId, apiSessionRevision()]) : "";
+  const selection = ids ? JSON.stringify([ids, titleId, platform, apiSessionRevision()]) : "";
   const key = selection ? JSON.stringify([selection, scope]) : "";
   const [loaded, setLoaded] = useState<{
     key: string; selection: string; releases: Map<string, Release[]>; error?: string;
@@ -134,31 +137,31 @@ export function useEverything({
   }, [ids, key, scope, selection]);
   const hydration = system?.paired && loaded?.selection === selection ? loaded : undefined;
   const loading = !!ids && hydration?.key !== key;
-  const addons = useMemo(() => {
-    if (!hydration?.releases.size) return catalog.addons;
-    return catalog.addons.map(addon => addon.releases.some(r => hydration.releases.has(r.id)) ? {
-      ...addon,
-      releases: addon.releases.flatMap(r => hydration.releases.get(r.id) ?? [r]),
-    } : addon);
-  }, [catalog.addons, hydration]);
-  const rows = useMemo(
-    () =>
-      game.addonId ? [] : checklistRows({ release, addons, library }),
-    [game.addonId, release, addons, library],
-  );
-  const basis = rows.map((r) => `${r.key}:${r.release.id}:${r.installed}`).join("\n");
+  const options = useMemo(() => matches
+    ? expandCandidates(matches.candidates, { titleId, platform }, hydration?.releases) : [],
+    [matches, titleId, platform, hydration?.releases]);
+  const rows = useMemo(() => game.addonId ? [] : checklistFromOptions(release, options, library),
+    [game.addonId, release, options, library]);
+  const { basis, byRelease, defaults } = useMemo(() => {
+    const byRelease = new Map<string, ChecklistRow>();
+    for (const row of rows) if (!byRelease.has(row.release.id)) byRelease.set(row.release.id, row);
+    return {
+      basis: rows.map(r => `${r.key}:${r.release.id}:${r.installed}`).join("\n"),
+      byRelease, defaults: defaultTicks(rows),
+    };
+  }, [rows]);
   const [ticks, setTicks] = useState<{ basis: string; keys: Set<string> } | null>(null);
-  const ticked = ticks?.basis === basis ? ticks.keys : defaultTicks(rows);
-  const chosen = chosenRows(rows, ticked);
+  const ticked = ticks?.basis === basis ? ticks.keys : defaults;
+  const chosen = useMemo(() => chosenRows(rows, ticked), [rows, ticked]);
   const space = spaceFor(chosen.map((r) => r.release), drive, jobs);
-  const offered = chosenRows(rows, defaultTicks(rows));
+  const offered = useMemo(() => chosenRows(rows, defaults), [rows, defaults]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [startedId, setStartedId] = useState("");
-  const progress = bundleFor(catalog.bundle, rows.map((r) => r.release.id), startedId);
+  const progress = bundleFor(catalog.bundle, byRelease, startedId);
   const running = bundleRunning(progress);
   const items = progress
-    ? progress.items.map((item) => ({ item, row: rows.find((r) => r.release.id === item.releaseId), progress: rowProgress(item) }))
+    ? progress.items.map((item) => ({ item, row: byRelease.get(item.releaseId), progress: rowProgress(item) }))
     : [];
   const pageItem = items.find((i) => i.progress === "page");
   function toggle(key: string) {
@@ -218,7 +221,7 @@ export function useEverything({
     game,
     release,
     rows,
-    available: !!system?.paired && system.bundleProtocol === 1 && (hasExtras(rows) || addonAnchors.length > 0),
+    available: !!system?.paired && system.bundleProtocol === 1 && (hasExtras(rows) || anchorCount > 0),
     ticked,
     chosen,
     toggle,
@@ -226,8 +229,8 @@ export function useEverything({
     free: space.free,
     enough: space.enough,
     drive,
-    offer: addonAnchors.length && !hydration
-      ? t("{count} DLC", { count: addonAnchors.length })
+    offer: anchorCount && !hydration
+      ? t("{count} DLC", { count: anchorCount })
       : `${offerText(rows)} · ${bytes(offered.reduce((n, r) => n + r.release.sizeBytes, 0))}`,
     canStart: !!drive && chosen.length > 0 && space.enough && !pending && !loading && !downloadRefreshing &&
       !hydration?.error && !bundleRunning(catalog.bundle),

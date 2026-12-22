@@ -10,7 +10,8 @@ use orbit_native_tests::{Json, copy, ffi::*, field, flag, item, run, state_direc
 use serde_json::{Value, json};
 
 // The fixture exercises the real catalogue, URL policies and queue store.
-// Browser, install and debrid services are covered through separate fixtures.
+// The account service stays unstarted with no key. Use its normal offline
+// answers so the driver never exports duplicate production symbols.
 #[unsafe(no_mangle)]
 extern "C" fn orbit_is_stopping() -> bool {
     stop().load(Ordering::SeqCst)
@@ -24,36 +25,9 @@ extern "C" fn packages_for_download(_: *const c_char) -> *mut cJSON {
     ptr::null_mut()
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn job_active(job: *const Job) -> bool {
-    unsafe { field(&(*job).status) == c"downloading" }
-}
-#[unsafe(no_mangle)]
-extern "C" fn debrid_size_allowed(size: i64) -> bool {
-    size <= 0 || size >= 500_000_000
-}
-#[unsafe(no_mangle)]
-extern "C" fn debrid_link_covered_locked(_: *const Release) -> bool {
-    false
-}
-#[unsafe(no_mangle)]
-extern "C" fn debrid_cache_revision_locked(_: *const Release) -> u32 {
-    0
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn debrid_web_metadata(
-    _: *const Release,
-    _: u32,
-    _: bool,
-    size: *mut i64,
-    retry_at: *mut libc::time_t,
-) -> bool {
-    unsafe {
-        *size = 0;
-        if !retry_at.is_null() {
-            *retry_at = 0;
-        }
-    }
-    false
+unsafe extern "C" fn orbit_service_log(message: *const c_char, _: bool) {
+    // stdout carries the fixture protocol. Keep state recovery diagnostics separate.
+    eprintln!("{}", unsafe { CStr::from_ptr(message) }.to_string_lossy());
 }
 
 unsafe extern "C" {

@@ -372,6 +372,9 @@ impl System<'_> {
         let _lock = self
             .lock()
             .map_err(|_| error(503, c"Orbit's start-up settings are busy. Try again."))?;
+        if payload_manager && !enable {
+            return self.set_payload_startup(false, None);
+        }
         let image = self.saved().ok();
         if enable && image.is_none() {
             return Err(error(409, MISSING_SAVED));

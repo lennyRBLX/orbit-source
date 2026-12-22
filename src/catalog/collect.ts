@@ -36,10 +36,80 @@ const catalogueMetadata = createMetadataCache(async (ids) => {
   return new Map(result.games.map(row => [row.id, row]));
 }, () => 15 * 60 * 1000, 1024);
 
+type ProjectedRow = {
+  game: Game;
+  metadata?: CatalogueMetadata;
+  deferCover: boolean;
+  result: Game;
+};
+
+// One projection per visible slot, scoped to this list. A retry may fill
+// only some anchors in a page, and shared-cache hits may change independently.
+function pageProjector(scope: string) {
+  let pages: { ids: string; rows: ProjectedRow[] }[] = [];
+  return (games: Game[], batches: string[], loaded?: Map<string, MetadataBatch>) => {
+    pages.length = batches.length;
+    const output: Game[] = [];
+    for (let i = 0; i < batches.length; i++) {
+      const ids = batches[i];
+      const batch = loaded?.get(ids);
+      const start = i * CATALOG_STEP;
+      const count = Math.min(games.length - start, CATALOG_STEP);
+      if (pages[i]?.ids !== ids) pages[i] = { ids, rows: [] };
+      const rows = pages[i].rows;
+      rows.length = count;
+      for (let j = 0; j < count; j++) {
+        const game = games[start + j];
+        const anchor = catalogueAnchor(game);
+        if (!anchor) {
+          delete rows[j];
+          output.push(game);
+          continue;
+        }
+        const known = batch?.rows.get(anchor.id);
+        const cached = known ? undefined : catalogueMetadata.peek(scope, anchor.id);
+        const metadata = known ?? cached?.row;
+        const deferCover = !cached && !batch;
+        const last = rows[j];
+        if (last?.game === game && last.metadata === metadata && last.deferCover === deferCover) {
+          output.push(last.result);
+          continue;
+        }
+        const result = { ...game };
+        if (metadata) {
+          mergeGameMetadata(result, { ...anchor, ...metadata });
+          result.cover = metadata.cover || game.cover;
+          result.insights = mergeInsights(metadata.insights, game.insights);
+          result.genre = metadata.genre ?? game.genre;
+          result.tagline = metadata.tagline ?? game.tagline;
+          result.description = metadata.description ?? game.description;
+          result.publisher = metadata.publisher ?? game.publisher;
+        } else result.deferCover = deferCover;
+        rows[j] = { game, metadata, deferCover, result };
+        output.push(result);
+      }
+    }
+    return output;
+  };
+}
+
 export function useCatalogueMetadata(games: Game[], active: boolean, scope: string, reset: object) {
   const batches = useMemo(() => catalogueMetadataBatches(games), [games]);
   const [snapshot, setSnapshot] = useState<{ scope: string; reset: object; batches: Map<string, MetadataBatch> }>();
   const loaded = snapshot?.scope === scope && snapshot.reset === reset ? snapshot.batches : undefined;
+  useEffect(() => {
+    setSnapshot(current => {
+      if (!current || current.scope !== scope || current.reset !== reset) return undefined;
+      const visible = new Set(batches);
+      let retained = current.batches;
+      for (const ids of current.batches.keys()) {
+        if (visible.has(ids)) continue;
+        if (retained === current.batches) retained = new Map(retained);
+        retained.delete(ids);
+      }
+      return retained === current.batches ? current : { ...current, batches: retained };
+    });
+  }, [batches, scope, reset]);
   const pending = active ? batches.find((ids) => ids && !loaded?.has(ids)) : undefined;
   let next = pending;
   if (active && !next && loaded) {
@@ -85,26 +155,8 @@ export function useCatalogueMetadata(games: Game[], active: boolean, scope: stri
       live = false;
     };
   }, [next, previous, scope, reset]);
-  return useMemo(() => games.map((game, index) => {
-    const anchor = catalogueAnchor(game);
-    if (!anchor) return game;
-    const ids = batches[Math.floor(index / CATALOG_STEP)];
-    const cached = catalogueMetadata.peek(scope, anchor.id);
-    const metadata = loaded?.get(ids)?.rows.get(anchor.id) ?? cached?.row;
-    if (!metadata) return { ...game, deferCover: !cached && !loaded?.has(ids) };
-    const result = { ...game };
-    mergeGameMetadata(result, {
-      ...anchor,
-      ...metadata,
-    });
-    result.cover = metadata.cover || game.cover;
-    result.insights = mergeInsights(metadata.insights, game.insights);
-    result.genre = metadata.genre ?? game.genre;
-    result.tagline = metadata.tagline ?? game.tagline;
-    result.description = metadata.description ?? game.description;
-    result.publisher = metadata.publisher ?? game.publisher;
-    return result;
-  }), [games, batches, loaded, scope]);
+  const project = useMemo(() => pageProjector(scope), [scope, reset]);
+  return useMemo(() => project(games, batches, loaded), [project, games, batches, loaded]);
 }
 
 export type TitleDetails = GameDetailMetadata & {
@@ -252,6 +304,8 @@ const providerMetadata = createMetadataCache(async (ids) => {
   return new Map(files.map(file => [file.id, { ...file, pending: file.pending ?? pending }]));
 }, row => row && !row.pending ? 30 * 1000 : 0, 1024);
 
+const noProviderFiles: Record<string, ProviderFile> = {};
+
 export function useProviderMetadata(ids: string, system: System | null, torboxRevision: number | undefined) {
   const scope = JSON.stringify([metadataScope(system), torboxRevision]);
   const publication = JSON.stringify([metadataScope(system, false), torboxRevision]);
@@ -290,7 +344,7 @@ export function useProviderMetadata(ids: string, system: System | null, torboxRe
     void poll();
     return () => { live = false; clearTimeout(timer); };
   }, [ids, publication, scope, system?.paired]);
-  return system?.paired && snapshot?.publication === publication ? snapshot.files : {};
+  return system?.paired && snapshot?.publication === publication ? snapshot.files : noProviderFiles;
 }
 
 type CurrentVersion = { version: string; titleId: string };

@@ -1,8 +1,9 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 
 use super::super::{
-    package_platform::{Progress, package_platform_poll, package_platform_submit},
+    package_platform::{Progress, package_platform_submit, poll_with},
     private_state::Secret,
+    shadowmount_transport::Reader,
 };
 use super::{
     Json, Lock, json, number, orbit_packages_persist_locked, receipt_path_with_cap, record_by_id,
@@ -53,6 +54,16 @@ pub(super) fn result(
     let Some(package) = live(&lock, receipt, id) else {
         return;
     };
+    apply_result(&lock, package, state, message, progress);
+}
+
+fn apply_result(
+    lock: &Lock,
+    package: *mut Json,
+    state: &CStr,
+    message: &CStr,
+    progress: Option<&Progress>,
+) {
     let previous = text(package, c"state");
     let transition = previous != state || text(package, c"message") != message;
     if previous != state {
@@ -74,11 +85,47 @@ pub(super) fn result(
     }
 }
 
-pub(super) struct Installer;
+pub(super) struct Poll {
+    receipt: CString,
+    id: CString,
+    source: CString,
+    job: i64,
+    stream: bool,
+    stamp: super::files::Stamp,
+}
+
+impl Poll {
+    pub(super) fn capture(record: *const Json, package: *const Json) -> Self {
+        Self {
+            receipt: text(record, c"id").to_owned(),
+            id: text(package, c"id").to_owned(),
+            source: receipt_path_with_cap(record, text(package, c"filename"), SOURCE_CAP),
+            job: number(package, c"installJob"),
+            stream: yes(record, c"stream"),
+            stamp: super::files::Stamp::receipt(package),
+        }
+    }
+
+    // A poll releases the receipts lock for I/O. Never apply a late reply to
+    // a replacement job, even if the new package uses the same name.
+    fn current(&self, lock: &Lock) -> Option<(*mut Json, *mut Json)> {
+        let record = record_by_id(lock.state().receipts, &self.receipt)?;
+        let package = package_by_id(record, &self.id)?;
+        (text(package, c"state") == c"installing"
+            && number(package, c"installJob") == self.job
+            && !yes(package, c"reclaim")
+            && yes(record, c"stream") == self.stream
+            && super::files::Stamp::receipt(package) == self.stamp
+            && receipt_path_with_cap(record, text(package, c"filename"), SOURCE_CAP) == self.source)
+            .then_some((record, package))
+    }
+}
+
+pub(super) struct Installer(Reader);
 
 impl Installer {
     pub(super) fn new() -> Self {
-        Self
+        Self(Reader::default())
     }
 
     fn submit_to_shadowmount(&mut self, record: *const Json, package: *const Json, path: &CStr) {
@@ -176,40 +223,37 @@ impl Installer {
         drop(file);
     }
 
-    pub(super) fn poll(&mut self, record: *const Json, package: *const Json) -> bool {
-        let receipt = text(record, c"id");
-        let id = text(package, c"id");
-        // Orbit's own installation thread reports its progress itself.
-        if yes(package, c"reclaim") {
-            if !reclaim_install::running(receipt, id) {
-                reclaim_install::recover(record, package);
+    pub(super) fn poll(&mut self, poll: Poll) -> bool {
+        if poll.stream {
+            let lock = Lock::acquire();
+            if let Some((_, package)) = poll.current(&lock) {
+                apply_result(&lock, package, c"error", NO_STREAM, None);
             }
             return false;
         }
-        if yes(record, c"stream") {
-            result(receipt, id, c"error", NO_STREAM, None);
-            return false;
-        }
-        let filename = text(package, c"filename");
-        let path = receipt_path_with_cap(record, filename, SOURCE_CAP);
-        let source = path.as_c_str();
         let mut progress = std::mem::MaybeUninit::uninit();
         let rc = unsafe {
-            package_platform_poll(
-                number(package, c"installJob"),
+            poll_with(
+                &mut self.0,
+                poll.job,
                 false,
-                source.as_ptr(),
+                poll.source.as_ptr(),
                 progress.as_mut_ptr(),
             )
         };
+        let lock = Lock::acquire();
+        let Some((record, package)) = poll.current(&lock) else {
+            return false;
+        };
         if rc != 0 {
-            if poll_errors(receipt, id, true) >= 5 {
-                result(receipt, id, c"unconfirmed", /* i18n */ c"Orbit could not confirm installation progress. Check the PS5 home screen, then select Check installation. The package was kept.", None);
+            let count = number(package, c"pollErrors").saturating_add(1);
+            reset_number(package, c"pollErrors", count);
+            if count >= 5 {
+                apply_result(&lock, package, c"unconfirmed", /* i18n */ c"Orbit could not confirm installation progress. Check the PS5 home screen, then select Check installation. The package was kept.", None);
             }
             return false;
         }
-
-        poll_errors(receipt, id, false);
+        reset_number(package, c"pollErrors", 0);
         let progress = unsafe { progress.assume_init() };
         let reported = unsafe { CStr::from_ptr(progress.state.as_ptr()) };
         let mut cleanup = 0;
@@ -219,6 +263,7 @@ impl Installer {
                 reported.to_bytes(),
                 b"error" | b"failed" | b"cancelled" | b"stopped"
             ) {
+            drop(lock);
             let detail = unsafe { CStr::from_ptr(progress.message.as_ptr()) };
             let mut bytes = format!(
                 "ShadowMountPlus installation failed (0x{:08x}). ",
@@ -234,7 +279,14 @@ impl Installer {
                 && progress.received >= progress.total)
         {
             let message = if unsafe { orbit_package_delete_enabled() } {
-                if delete_installed(record, package) {
+                // Only the terminal cleanup needs an owned receipt.
+                let cleanup_snapshot = super::Document::copy(record);
+                drop(lock);
+                let deleted = cleanup_snapshot.as_ref().is_some_and(|snapshot| {
+                    package_by_id(snapshot.ptr(), &poll.id)
+                        .is_some_and(|item| delete_installed(snapshot.ptr(), item))
+                });
+                if deleted {
                     cleanup = 1;
                     DELETED
                 } else {
@@ -243,22 +295,24 @@ impl Installer {
                     c"Installed on PS5. The downloaded package was kept because it changed or could not be deleted."
                 }
             } else {
+                drop(lock);
                 /* i18n */
                 c"Installed on PS5. The downloaded package was kept."
             };
             (c"installed", message)
         } else {
-            (c"installing", INSTALLING)
+            apply_result(&lock, package, c"installing", INSTALLING, Some(&progress));
+            return false;
         };
-        result(receipt, id, state, message, Some(&progress));
+        let lock = Lock::acquire();
+        let Some((record, package)) = poll.current(&lock) else {
+            return false;
+        };
+        let title = text(record, c"title").to_owned();
+        apply_result(&lock, package, state, message, Some(&progress));
+        drop(lock);
         if matches!(state.to_bytes(), b"installed" | b"error") {
-            unsafe {
-                notify_install(
-                    text(record, c"title").as_ptr(),
-                    state == c"installed",
-                    cleanup,
-                )
-            };
+            unsafe { notify_install(title.as_ptr(), state == c"installed", cleanup) };
         }
         state == c"installed"
     }
@@ -277,20 +331,7 @@ fn checkpoint(receipt: &CStr, id: &CStr, reclaim: bool) -> bool {
     }
     set(package, c"state", c"installing");
     set(package, c"message", INSTALLING);
+    super::history_changed();
     // Save before submitting to the PS5 so a restart cannot submit twice.
     orbit_packages_persist_locked() == 0
-}
-
-fn poll_errors(receipt: &CStr, id: &CStr, failed: bool) -> i64 {
-    let lock = Lock::acquire();
-    let Some(package) = live(&lock, receipt, id) else {
-        return i64::from(failed);
-    };
-    let count = if failed {
-        number(package, c"pollErrors").saturating_add(1)
-    } else {
-        0
-    };
-    reset_number(package, c"pollErrors", count);
-    count
 }

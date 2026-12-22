@@ -4,6 +4,7 @@ use std::{
     io::{self, ErrorKind},
     os::fd::{AsRawFd, RawFd},
     ptr::{self, NonNull},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use sha2::{Digest, Sha256};
@@ -26,6 +27,7 @@ mod scan;
 mod files;
 #[path = "package_removal.rs"]
 mod removal;
+pub(super) use removal::Installing;
 #[path = "package_tree.rs"]
 mod tree;
 #[path = "package_worker.rs"]
@@ -104,10 +106,12 @@ impl Lock {
     }
 
     fn dirty(&self) {
+        history_changed();
         unsafe { ptr::addr_of_mut!(orbit_package_store.dirty).write(true) };
     }
 
     fn replace(&self, records: *mut Json) {
+        history_changed();
         let previous = self.state().receipts;
         unsafe {
             ptr::addr_of_mut!(orbit_package_store.receipts).write(records);
@@ -389,6 +393,35 @@ extern "C" fn orbit_packages_persist_locked() -> c_int {
     }
 }
 
+fn packages_finished(record: *const Json) -> bool {
+    array(record, c"packages").all(|package| {
+        matches!(
+            text(package, c"state").to_bytes(),
+            b"ready" | b"installed" | b"error" | b"blocked"
+        )
+    })
+}
+
+pub(super) fn blocks_shutdown() -> bool {
+    let lock = Lock::acquire();
+    let state = lock.state();
+    if state.broken || state.receipts.is_null() {
+        return true;
+    }
+    records(state.receipts).any(|record| {
+        // Checking, pending mounts, unconfirmed installs and unknown states
+        // all block shutdown. A concluded mount check can be unconfirmed.
+        yes(record, c"removingFiles")
+            || !matches!(text(record, c"state").to_bytes(), b"ready" | b"error")
+            || !matches!(
+                text(record, c"shadowMount").to_bytes(),
+                b"none" | b"available" | b"registered" | b"unavailable" | b"unconfirmed"
+            )
+            || unsafe { json::cJSON_IsArray(field(record, c"packages")) == 0 }
+            || !packages_finished(record)
+    })
+}
+
 fn settled_receipt(record: *const Json) -> bool {
     matches!(text(record, c"state").to_bytes(), b"ready" | b"error")
         && !yes(record, c"removingFiles")
@@ -397,12 +430,7 @@ fn settled_receipt(record: *const Json) -> bool {
             text(record, c"shadowMount").to_bytes(),
             b"none" | b"available" | b"registered" | b"unavailable"
         )
-        && array(record, c"packages").all(|package| {
-            matches!(
-                text(package, c"state").to_bytes(),
-                b"ready" | b"installed" | b"error" | b"blocked"
-            )
-        })
+        && packages_finished(record)
         && array(record, c"mountTargets").all(|target| {
             matches!(
                 text(target, c"state").to_bytes(),
@@ -419,7 +447,19 @@ fn queue_origin(origin: &CStr) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn prune_history() {
+// Both queue membership and receipt eligibility affect the same projection.
+// Producers hold one of the two locks. Only a completed pass under both locks
+// can acknowledge changes, including those made by pruning itself.
+static HISTORY: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn history_changed() {
+    HISTORY.fetch_add(1, Ordering::Release);
+}
+
+fn prune_history(checked: &mut u64) {
+    if *checked == HISTORY.load(Ordering::Acquire) {
+        return;
+    }
     // Queue serialization calls packages_for_download with orbit.mutex already held.
     let _orbit = OrbitLock::acquire();
     let lock = Lock::acquire();
@@ -434,13 +474,13 @@ fn prune_history() {
         let origin = text(cursor, c"origin");
         if !yes(cursor, c"stream")
             && queue_origin(origin)
-            && unsafe { job_find(origin.as_ptr()).is_null() }
             && settled_receipt(cursor)
+            && unsafe { job_find(origin.as_ptr()).is_null() }
         {
             if before.is_none() {
                 before = Document::copy(state.receipts);
                 if before.is_none() {
-                    break;
+                    return;
                 }
             }
             unsafe { json::cJSON_Delete(cJSON_DetachItemViaPointer(state.receipts, cursor)) };
@@ -454,7 +494,9 @@ fn prune_history() {
         lock.replace(before.take());
         // The replacement may have reached disk before its directory sync failed.
         lock.dirty();
+        return;
     }
+    *checked = HISTORY.load(Ordering::Acquire);
 }
 
 #[unsafe(no_mangle)]

@@ -3,10 +3,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
-    catalog_view::catalog_view_invalidate_locked,
+    catalog_view::provider_changed_locked,
     release::{Release, set, text},
     remote_catalog::pspkg_platform,
     remote_mirrors::{Metadata as MirrorMetadata, rebuild_mirrors_locked},
@@ -109,6 +109,20 @@ impl Cache {
         next_missing_expiry: 0,
     };
 
+    // Expiry alone can make a hidden row visible again. Recompute the
+    // deadline once when due, leaving ordinary generation reads constant-time.
+    fn expire_missing(&mut self, now: libc::time_t) -> bool {
+        if self.next_missing_expiry == 0 || self.next_missing_expiry > now {
+            return false;
+        }
+        self.next_missing_expiry = self.entries.iter()
+            .filter(|entry| entry.missing(now))
+            .map(|entry| entry.expires)
+            .min()
+            .unwrap_or(0);
+        true
+    }
+
     fn cached(&self, id: &CStr, now: libc::time_t) -> Option<(usize, Request)> {
         self.entries
             .iter()
@@ -118,11 +132,23 @@ impl Cache {
     }
 
     fn enqueue(&mut self, id: &CStr, now: libc::time_t) -> Option<(usize, Request, Effects)> {
+        self.lookup_or_enqueue(id, now, || true)
+    }
+
+    fn lookup_or_enqueue(
+        &mut self,
+        id: &CStr,
+        now: libc::time_t,
+        eligible: impl FnOnce() -> bool,
+    ) -> Option<(usize, Request, Effects)> {
         let mut slot = None;
         for (index, request) in self.entries.iter().enumerate() {
             if request.id() == id {
-                if request.phase != Done || request.expires > now {
+                if request.current(now) {
                     return Some((index, *request, Effects::NONE));
+                }
+                if request.phase != Done {
+                    return eligible().then_some((index, *request, Effects::NONE));
                 }
                 slot = Some(index);
                 break;
@@ -137,11 +163,14 @@ impl Cache {
                 slot = Some(index);
             }
         }
+        if !eligible() {
+            return None;
+        }
         let index = slot?;
         let request = &mut self.entries[index];
         let mut effects = Effects {
             wake: true,
-            invalidate: request.missing(now),
+            invalidate: request.missing(now) || request.file.archive_requires_login,
             rebuild: false,
         };
         let same = request.id() == id;
@@ -237,9 +266,9 @@ pub(super) fn now() -> libc::time_t {
     unsafe { libc::time(ptr::null_mut()) }
 }
 
-fn invalidate() {
+fn invalidate(id: Option<&CStr>, provider: bool, mirrors: bool) {
     GENERATION.fetch_add(1, Ordering::Relaxed);
-    catalog_view_invalidate_locked();
+    provider_changed_locked(id, provider, mirrors);
 }
 
 struct Effects {
@@ -255,10 +284,10 @@ impl Effects {
         wake: false,
     };
 
-    fn apply(self) {
+    fn apply(self, id: Option<&CStr>) {
         let changed = self.rebuild && rebuild_mirrors_locked();
         if self.invalidate || changed {
-            invalidate();
+            invalidate(id, self.invalidate, changed);
         }
         if self.wake {
             signal(false);
@@ -268,13 +297,16 @@ impl Effects {
 
 #[unsafe(no_mangle)]
 pub(super) extern "C" fn remote_sources_generation_locked() -> c_ulong {
+    if lock(&CACHE).expire_missing(now()) {
+        invalidate(None, true, false);
+    }
     GENERATION.load(Ordering::Relaxed) as c_ulong
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn remote_torbox_changed_locked() {
     if lock(&CACHE).next_missing_expiry != 0 {
-        invalidate();
+        invalidate(None, true, false);
     }
 }
 
@@ -282,9 +314,27 @@ pub(super) fn cached(id: &CStr, now: libc::time_t) -> Option<(usize, Request)> {
     lock(&CACHE).cached(id, now)
 }
 
-pub(super) fn enqueue(id: &CStr, now: libc::time_t) -> Option<(usize, Request)> {
+/// Defer URL parsing until a miss. Even a full cache keeps an eligible
+/// option pending so the next request can try for a slot.
+pub(super) fn lookup_option(
+    route: &Release,
+    now: libc::time_t,
+) -> (Option<(usize, Request)>, bool) {
+    let mut pending = false;
+    let entry = lock(&CACHE).lookup_or_enqueue(route.id(), now, || {
+        pending = unsafe { remote_metadata_option(route) };
+        pending
+    });
+    let request = entry.map(|(index, request, effects)| {
+        effects.apply(None);
+        (index, request)
+    });
+    (request, pending)
+}
+
+fn enqueue(id: &CStr, now: libc::time_t) -> Option<(usize, Request)> {
     let (index, request, effects) = lock(&CACHE).enqueue(id, now)?;
-    effects.apply();
+    effects.apply(None);
     Some((index, request))
 }
 
@@ -443,7 +493,7 @@ pub(super) unsafe extern "C" fn remote_mark_missing_locked(release: *const Relea
             ..FileMetadata::EMPTY
         };
         let effects = lock(&CACHE).complete(index, file, now);
-        effects.apply();
+        effects.apply(Some(release.id()));
     }
 }
 
@@ -457,13 +507,11 @@ unsafe extern "C" fn remote_library_filename_locked(
     }
     let id = unsafe { &*release }.id();
     let now = now();
-    let entry = cached(id, now).or_else(|| {
-        if request && running() {
-            enqueue(id, now)
-        } else {
-            None
-        }
-    });
+    let entry = if request && running() {
+        enqueue(id, now)
+    } else {
+        cached(id, now)
+    };
     if let Some((index, entry)) = entry
         && entry.phase == Done
     {
@@ -500,7 +548,7 @@ pub(super) extern "C" fn remote_archive_account_changed_locked() {
         invalidate: true,
         wake: false,
     }
-    .apply();
+    .apply(None);
 }
 
 pub(super) fn mirror_size(release: &Release) -> i64 {
@@ -564,7 +612,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static WORKER_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WORKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
-fn signal(all: bool) {
+pub(super) fn signal(all: bool) {
     let mut revision = lock(&SIGNAL);
     *revision = revision.wrapping_add(1);
     if all {
@@ -575,10 +623,15 @@ fn signal(all: bool) {
 }
 
 fn wait_for_work(ticket: u64, wake: Option<libc::time_t>) {
+    let expiry = super::remote_probe::expire_metadata(Some(Instant::now()));
+    let timeout = wake
+        .map(|time| Duration::from_secs(time.saturating_sub(now()).max(0) as u64))
+        .into_iter()
+        .chain(expiry.map(|time| time.saturating_duration_since(Instant::now())))
+        .min();
     let revision = lock(&SIGNAL);
     let unchanged = |value: &mut u64| *value == ticket && !STOP.load(Ordering::Relaxed);
-    if let Some(wake) = wake {
-        let timeout = Duration::from_secs(wake.saturating_sub(now()).max(0) as u64);
+    if let Some(timeout) = timeout {
         drop(
             CHANGED
                 .wait_timeout_while(revision, timeout, unchanged)
@@ -608,7 +661,7 @@ fn probe(index: usize, request: Request, lock_held: OrbitLock) {
     if current.phase == Loading && current.sequence == request.sequence {
         let effects = cache.complete(index, file, now());
         drop(cache);
-        effects.apply();
+        effects.apply(Some(request.id()));
     }
 }
 
@@ -646,7 +699,7 @@ fn check_torbox(index: usize, request: Request, lock_held: OrbitLock) {
         let missing = current.missing(now());
         drop(cache);
         if missing && !allowed_size(size) {
-            invalidate();
+            invalidate(Some(request.id()), true, false);
         }
     }
 }
@@ -699,6 +752,7 @@ extern "C" fn remote_sources_stop() {
     for worker in workers.drain(..) {
         let _ = worker.join();
     }
+    super::remote_probe::expire_metadata(None);
     let _guard = OrbitLock::acquire();
     WORKER_COUNT.store(0, Ordering::Relaxed);
     lock(&CACHE).entries.fill(Request::EMPTY);
@@ -729,6 +783,29 @@ mod tests {
             assert!(queued.phase == Queued);
             assert!(effects.wake);
         }
+        // Repeat pending and completed polls without waking a second worker.
+        {
+            let mut cache = Cache::EMPTY;
+            let (index, _, _) = cache.enqueue(c"rs-poll", 100).unwrap();
+            assert!(cache.lookup_or_enqueue(c"rs-poll", 100, || false).is_none());
+            let (_, request, effects) = cache.enqueue(c"rs-poll", 101).unwrap();
+            assert!(request.phase == Queued && !effects.wake);
+            assert!(matches!(cache.select(101), Selection::Probe(_, _)));
+            let (_, request, effects) = cache.enqueue(c"rs-poll", 102).unwrap();
+            assert!(request.phase == Loading && !effects.wake);
+            for (position, slot) in cache.entries.iter_mut().enumerate() {
+                if position != index {
+                    slot.phase = Loading;
+                    set(&mut slot.id, format!("rs-busy-{position}").as_bytes());
+                }
+            }
+            assert!(cache.enqueue(c"rs-full", 102).is_none());
+            cache.complete(index, FileMetadata::EMPTY, 103);
+            let (_, request, effects) = cache
+                .lookup_or_enqueue(c"rs-poll", 104, || panic!("unneeded eligibility check"))
+                .unwrap();
+            assert!(request.phase == Done && !effects.wake);
+        }
         // marking a provider missing expires and invalidates its view
         {
             let mut cache = Cache::EMPTY;
@@ -743,6 +820,10 @@ mod tests {
             assert_eq!(cache.next_missing_expiry, 1850);
             assert!(cache.entries[index].missing(1849));
             assert!(!cache.entries[index].missing(1850));
+            // Expiry is observable without another probe or an unrelated change.
+            assert!(!cache.expire_missing(1849));
+            assert!(cache.expire_missing(1850));
+            assert!(!cache.expire_missing(1851));
         }
     }
 

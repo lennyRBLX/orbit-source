@@ -213,7 +213,7 @@ pub(super) unsafe fn list(input: *const Json) -> Result<*mut Json> {
     let dir = drive.open(path).map_err(|_| (404, FOLDER_MISSING))?;
     let fd = dir.as_raw_fd();
     let mut directory = fs::Directory::open(fd).map_err(|_| (404, FOLDER_MISSING))?;
-    let guards = Guards::collect();
+    let guards = Guards::listing();
     let output = unsafe { json::cJSON_CreateObject() };
     let rows = unsafe { json::cJSON_AddArrayToObject(output, c"entries".as_ptr()) };
     if output.is_null() || rows.is_null() {

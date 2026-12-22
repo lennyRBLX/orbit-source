@@ -466,6 +466,16 @@ pub(super) fn document_locked() -> *mut Json {
         element(used, unsafe { json::cJSON_CreateNumber(when as f64) });
     }
     unsafe { download_policy_json(output.0, settings.policy) };
-    output.item(c"favorites", unsafe { favorites_json_locked() });
+    // Omitting a failed list would publish an apparently successful state
+    // file that loses every favorite on restart.
+    unsafe {
+        let list = favorites_json_locked();
+        if list.is_null() || json::cJSON_AddItemToObject(output.0, c"favorites".as_ptr(), list) == 0
+        {
+            json::cJSON_Delete(list);
+            json::cJSON_Delete(output.0);
+            return std::ptr::null_mut();
+        }
+    }
     output.0
 }

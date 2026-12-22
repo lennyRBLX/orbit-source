@@ -319,7 +319,7 @@ fn publish(
 struct Staging<'a> {
     x: &'a Extraction,
     stage: RawFd,
-    writer: &'a Writer,
+    writer: Option<Writer>,
     member: Option<Member>,
     top: String,
     several: bool,
@@ -408,6 +408,12 @@ impl Output for Staging<'_> {
                 })?,
             )
         };
+        // All formats finish their preflight before beginning a member. Even an
+        // empty file needs a finish message for the sync and close checks.
+        if self.writer.is_none() {
+            self.writer =
+                Some(Writer::start(self.declared.max(1)).map_err(|_| Failure::Decoder(MEMORY))?);
+        }
         self.member = Some(Member::new(path, file, parent, entry.size_bytes));
         Ok(())
     }
@@ -422,7 +428,7 @@ impl Output for Staging<'_> {
             return Err(Failure::Decoder(TOO_LARGE));
         }
         member
-            .write(self.writer, data)
+            .write(self.writer.as_ref().ok_or(Failure::Decoder(GENERIC))?, data)
             .ok_or(Failure::Decoder(GENERIC))?;
         if self.done + member.written - self.reported >= REPORT_BYTES {
             self.reported = self.done + member.written;
@@ -438,7 +444,9 @@ impl Output for Staging<'_> {
             .filter(|member| member.written == member.size)
             .ok_or(Failure::Decoder(GENERIC))?;
         self.done += member.written;
-        member.finish(self.writer).ok_or(Failure::Decoder(GENERIC))
+        member
+            .finish(self.writer.as_ref().ok_or(Failure::Decoder(GENERIC))?)
+            .ok_or(Failure::Decoder(GENERIC))
     }
 }
 
@@ -453,11 +461,10 @@ fn extract_attempt(x: &Extraction, password: &str) -> Result<CString> {
         let stage = fs::open_at(x.dir, &staging, DIRECTORY_FLAGS, 0)
             .map_err(|_| Failure::Decoder(GENERIC))?;
         let raw = stage.as_raw_fd();
-        let writer = Writer::start(x.expected()).map_err(|_| Failure::Decoder(MEMORY))?;
         let mut output = Staging {
             x,
             stage: raw,
-            writer: &writer,
+            writer: None,
             member: None,
             top: String::new(),
             several: false,
@@ -470,9 +477,14 @@ fn extract_attempt(x: &Extraction, password: &str) -> Result<CString> {
         }))
         .unwrap_or(Err(Failure::Decoder(DAMAGED)));
         let Staging {
-            top, several, done, ..
+            top,
+            several,
+            done,
+            writer,
+            ..
         } = output;
-        if let Err((error, path)) = writer.finish()
+        if let Some(writer) = writer
+            && let Err((error, path)) = writer.finish()
             && !matches!(decoded, Err(Failure::Callback(1)))
         {
             return Err(if error.raw_os_error() == Some(libc::ENOSPC) {
@@ -532,7 +544,10 @@ fn extract(x: &Extraction) -> Result<CString> {
 
 struct Inspection<'a> {
     x: &'a Extraction,
-    files: Vec<(String, u64)>,
+    count: usize,
+    first: String,
+    last: String,
+    candidates: Vec<(String, u64)>,
     bytes: u64,
 }
 
@@ -548,7 +563,7 @@ impl Output for Inspection<'_> {
         if entry.path.len() > MAX_PATH_BYTES + 1 {
             return Err(INVALID);
         }
-        let path = normalize_path(&entry.path).ok_or(INVALID)?;
+        let mut path = normalize_path(&entry.path).ok_or(INVALID)?;
         if is_clutter(&path) {
             return Ok(false);
         }
@@ -561,13 +576,24 @@ impl Output for Inspection<'_> {
                 .checked_add(entry.size_bytes)
                 .filter(|&bytes| bytes <= 9_007_199_254_740_991)
                 .ok_or(INVALID)?;
-            self.files.try_reserve(1).map_err(|_| {
-                Failure::Decoder(
-                    "Not enough memory to inspect this archive.",
-                )
-            })?;
-            self.files
-                .push((path.to_ascii_lowercase(), entry.size_bytes));
+            // Lexicographic extrema are sufficient to prove all files share a root.
+            path.make_ascii_lowercase();
+            if self.count == 0 || path < self.first {
+                self.first.clone_from(&path);
+            }
+            if path > self.last {
+                self.last.clone_from(&path);
+            }
+            self.count += 1;
+            if path.ends_with("sce_sys/param.json")
+                || path.ends_with("sce_sys/param.sfo")
+                || path.ends_with("eboot.bin")
+            {
+                self.candidates
+                    .try_reserve(1)
+                    .map_err(|_| Failure::Decoder(MEMORY))?;
+                self.candidates.push((path, entry.size_bytes));
+            }
         }
         Ok(true)
     }
@@ -578,7 +604,8 @@ impl Inspection<'_> {
         if self.bytes == 0 {
             return Err(Failure::Decoder("The archive is empty."));
         }
-        if let [(name, _)] = self.files.as_slice() {
+        if self.count == 1 {
+            let name = &self.first;
             let suffix = name.rsplit_once('.').map(|(_, suffix)| suffix);
             return Ok(match suffix {
                 Some("pkg" | "fpkg") => "PKG",
@@ -586,10 +613,8 @@ impl Inspection<'_> {
                     .map_or("Unknown", |image| image.name().to_str().unwrap()),
             });
         }
-        self.files.sort_unstable();
-        let first = &self.files[0].0;
-        let last = &self.files[self.files.len() - 1].0;
-        for (index, (name, _)) in self.files.iter().enumerate() {
+        self.candidates.sort_unstable();
+        for (index, (name, _)) in self.candidates.iter().enumerate() {
             if index % 1024 == 0 {
                 self.x.poll()?;
             }
@@ -600,16 +625,16 @@ impl Inspection<'_> {
                 continue;
             };
             if !(root.is_empty() || root.ends_with('/'))
-                || !first.starts_with(root)
-                || !last.starts_with(root)
+                || !self.first.starts_with(root)
+                || !self.last.starts_with(root)
             {
                 continue;
             }
             let boot = format!("{root}eboot.bin");
             if self
-                .files
+                .candidates
                 .binary_search_by(|(name, _)| name.cmp(&boot))
-                .is_ok_and(|index| self.files[index].1 > 0)
+                .is_ok_and(|index| self.candidates[index].1 > 0)
             {
                 return Ok("Game folder");
             }
@@ -624,7 +649,10 @@ fn inspect(x: &Extraction) -> Result<(u64, &'static str)> {
         x.poll()?;
         let mut output = Inspection {
             x,
-            files: Vec::new(),
+            count: 0,
+            first: String::new(),
+            last: String::new(),
+            candidates: Vec::new(),
             bytes: 0,
         };
         let input = x.open_archive(true)?;
@@ -752,6 +780,35 @@ mod tests {
             );
             assert!(!temp.path().join(".orbit-extract-fixture").exists());
             assert!(temp.path().join("game.zip").exists());
+        }
+        // An unrelated asset outside the game root changes the layout. Alternating
+        // parents must all reach disk even with no declared download size.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = File::open(temp.path()).unwrap();
+            let archive = zip_entries(
+                None,
+                &[
+                    ("Game/eboot.bin", b"boot"),
+                    ("Game/sce_sys/param.json", b"p"),
+                    ("Game/assets/a", b"a"),
+                    ("Game/sce_sys/b", b"b"),
+                    ("Game/assets/c", b"c"),
+                    ("Outside/z", b"z"),
+                ],
+            );
+            std::fs::write(temp.path().join("game.zip"), archive).unwrap();
+            let request = request(&dir, 0);
+            assert_eq!(inspect(&request).unwrap(), (9, "Unknown"));
+            assert_eq!(extract(&request).unwrap(), c"Installed");
+            assert_eq!(
+                std::fs::read(temp.path().join("Installed/Game/assets/c")).unwrap(),
+                b"c"
+            );
+            assert_eq!(
+                std::fs::read(temp.path().join("Installed/Outside/z")).unwrap(),
+                b"z"
+            );
         }
         // does not replace existing tree and discards failed staging
         {

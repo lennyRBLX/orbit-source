@@ -98,6 +98,35 @@ pub(super) unsafe fn children(parent: *const Json) -> impl Iterator<Item = *cons
     )
 }
 
+/// Compare two normalized projections in order, without rendering either or
+/// looking up each object key again. A different key order is a safe miss.
+/// Both trees must remain readable and immutable during this call.
+pub(super) unsafe fn same_projection(a: *const Json, b: *const Json) -> bool {
+    unsafe fn same_text(a: *const c_char, b: *const c_char) -> bool {
+        a == b
+            || (!a.is_null() && !b.is_null() && unsafe { CStr::from_ptr(a) == CStr::from_ptr(b) })
+    }
+    unsafe fn same_rows(mut a: *const Json, mut b: *const Json, depth: u8) -> bool {
+        while a != b {
+            let (Some(left), Some(right)) = (unsafe { a.as_ref() }, unsafe { b.as_ref() }) else {
+                return false;
+            };
+            if depth == 0
+                || left._kind != right._kind
+                || left.number != right.number
+                || !unsafe { same_text(left.key, right.key) }
+                || !unsafe { same_text(left._text, right._text) }
+                || !unsafe { same_rows(left.child, right.child, depth - 1) }
+            {
+                return false;
+            }
+            (a, b) = (left.next, right.next);
+        }
+        true
+    }
+    unsafe { same_rows(a, b, 16) }
+}
+
 pub(super) fn integer(node: *const Json, min: i64, max: i64) -> Option<i64> {
     if unsafe { cJSON_IsNumber(node) } == 0 {
         return None;

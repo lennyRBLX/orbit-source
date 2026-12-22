@@ -12,23 +12,9 @@ use tempfile::{NamedTempFile, tempdir_in};
 use tiny_http::{Header, Request, Response, Server};
 use walkdir::WalkDir;
 
-fn bundle(output: &Path) -> Command {
-    let mut cmd = Command::new("deno");
-    cmd.args([
-        "bundle",
-        "--frozen",
-        "--platform",
-        "browser",
-        "--unstable-sloppy-imports",
-        "--external=*.woff2",
-        "--code-splitting",
-        "--minify",
-        "--outdir",
-    ])
-    .arg(output)
-    .arg("src/main.tsx");
-    cmd
-}
+#[path = "web_bundle.rs"]
+mod web_bundle;
+use web_bundle::bundle;
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     for entry in WalkDir::new(from) {
@@ -62,7 +48,7 @@ pub fn build() -> Result<()> {
     let new = stage.path().join("new");
     static_files(&new)?;
     ensure!(
-        bundle(&new.join("assets")).status()?.success(),
+        bundle(&new.join("assets"), true).status()?.success(),
         "bundling UI failed"
     );
     let old = stage.path().join("old");
@@ -249,8 +235,8 @@ pub fn dev() -> Result<()> {
     let stage = tempfile::tempdir()?;
     static_files(stage.path())?;
     let assets = stage.path().join("assets");
-    ensure!(bundle(&assets).status()?.success(), "bundling UI failed");
-    let mut watcher = ManagedChild(bundle(&assets).arg("--watch").spawn()?);
+    ensure!(bundle(&assets, true).status()?.success(), "bundling UI failed");
+    let mut watcher = ManagedChild(bundle(&assets, true).arg("--watch").spawn()?);
     let network: serde_json::Value = serde_json::from_slice(&fs::read("config/network.json")?)?;
     let port = network["httpPort"]
         .as_u64()

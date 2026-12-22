@@ -1,7 +1,9 @@
 use std::ffi::{CStr, CString, c_char, c_int};
-use std::ptr;
 
-use super::json::{self, Json};
+use super::{
+    json::{self, Json},
+    shadowmount_transport::Reader,
+};
 
 unsafe extern "C" {
     fn shadowmount_package_support(stream: bool) -> bool;
@@ -243,13 +245,31 @@ pub(super) unsafe extern "C" fn package_platform_poll(
     source: *const c_char,
     result: *mut Progress,
 ) -> c_int {
+    unsafe { poll_with(&mut Reader::default(), id, stream, source, result) }
+}
+
+pub(super) unsafe fn poll_with(
+    reader: &mut Reader,
+    id: i64,
+    stream: bool,
+    source: *const c_char,
+    result: *mut Progress,
+) -> c_int {
     unsafe { result.write(std::mem::zeroed()) };
     if id <= 0 {
         return -1;
     }
     let source = unsafe { CStr::from_ptr(source) };
     let body = CString::new(format!("{{\"job_id\":{id}}}")).expect("numeric job identifier");
-    let response = request(c"games/storage/status", &body, ptr::null_mut(), 0);
+    let Some(reply) = reader.request(
+        unsafe { shadowmount_port() },
+        c"games/storage/status",
+        &body,
+        None,
+    ) else {
+        return -1;
+    };
+    let response = Object(reply.into_raw());
     let state = response.text(c"state");
     // Confirm that the installer still associates this slot with the same source.
     if response.number(c"status") != Some(0.0)

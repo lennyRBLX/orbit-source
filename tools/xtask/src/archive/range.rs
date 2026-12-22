@@ -208,23 +208,35 @@ impl<'a> Archive<'a> {
         Ok(data)
     }
 
-    pub fn prefetch(&mut self, spans: &[Range<u64>]) -> Result<usize> {
-        let mut pending = Vec::new();
+    pub(super) fn uncovered(&self, spans: &[Range<u64>]) -> Result<Vec<Range<u64>>> {
+        let mut missing = Vec::new();
         for span in spans {
             ensure!(
                 span.start < span.end && span.end <= self.size && span.end - span.start <= 65536,
                 "invalid_prefetch_range"
             );
-            if !self
-                .cached(span.start)
-                .is_some_and(|(offset, bytes)| span.end - offset <= bytes.len() as u64)
-            {
-                pending.push(span.clone());
+            let mut pos = span.start;
+            while pos < span.end {
+                if let Some((offset, bytes)) = self.cached(pos) {
+                    pos = offset + bytes.len() as u64;
+                } else {
+                    let end = self
+                        .cache
+                        .range(pos..span.end)
+                        .next()
+                        .map_or(span.end, |(&offset, _)| offset);
+                    missing.push(pos..end);
+                    pos = end;
+                }
             }
         }
-        for batch in pending.chunks(8) {
+        Ok(missing)
+    }
+
+    pub(super) fn prefetch(&mut self, spans: &[Range<u64>]) -> Result<usize> {
+        for batch in spans.chunks(8) {
             self.fetch(batch, "prefetching original headers")?;
         }
-        Ok(pending.len())
+        Ok(spans.len())
     }
 }

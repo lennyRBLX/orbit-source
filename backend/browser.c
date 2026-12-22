@@ -318,6 +318,8 @@ typedef struct {
     bool resolving, pspkg_fetch, cancelled, last_validation_failed;
 } BrowserView;
 
+bool orbit_browser_busy_locked(void) { return session.busy; }
+
 void orbit_browser_view_locked(BrowserView *out) {
     *out = (BrowserView){
         .id = session.id, .state = session.state, .message = session.message, .job_id = session.job_id,
@@ -334,7 +336,7 @@ void orbit_browser_view_locked(BrowserView *out) {
         .scanned_bytes = session.scanned_bytes, .candidates = session.candidates,
         .browser_processes = session.browser_processes, .validations = session.validations,
         .validation_failures = session.validation_failures, .native_error = session.native_error,
-        .available = session.ready && available() && !session.stop, .busy = session.busy,
+        .available = session.ready && available() && !session.stop, .busy = orbit_browser_busy_locked(),
         .native_dialog = session.native_dialog, .dialog_opened = session.dialog_opened,
         .account = session.account, .check_account = session.check_account, .resolving = session.resolving,
         .pspkg_fetch = session.pspkg_fetch, .cancelled = atomic_load(&session.cancel),

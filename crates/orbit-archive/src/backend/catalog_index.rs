@@ -1,4 +1,5 @@
-use std::ffi::{CStr, c_char, c_void};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -9,6 +10,7 @@ use crate::title_id::Platform;
 use super::{
     catalog_wire::{self, Manifest, Wire},
     json::{self, Json},
+    state_lock::OrbitLock,
 };
 
 #[path = "catalog_projection.rs"]
@@ -78,10 +80,12 @@ pub(super) struct Archive {
     anchor_count: usize,
     index_count: usize,
     link_count: [usize; 2],
+    artwork: *mut ArtworkIndex,
 }
 
 unsafe extern "C" {
     fn orbit_catalog_set_revision(revision: u32);
+    fn orbit_catalog_view_curated_locked() -> *const Json;
 }
 
 static ACTIVE: AtomicPtr<Archive> = AtomicPtr::new(ptr::null_mut());
@@ -104,6 +108,9 @@ unsafe fn release<T>(value: *mut T) {
 
 unsafe fn dispose(archive: NonNull<Archive>) {
     let archive = unsafe { &mut *archive.as_ptr() };
+    if !archive.artwork.is_null() {
+        drop(unsafe { Box::from_raw(archive.artwork) });
+    }
     for game in unsafe { read_slice(archive.games, archive.game_count) } {
         unsafe { json::cJSON_Delete(game.metadata) };
     }
@@ -325,6 +332,20 @@ unsafe fn decode(files: &[Wire; FILES], manifest: &Manifest) -> Option<Draft> {
     } {
         return None;
     }
+    let games = unsafe { read_slice((*archive).games, (*archive).game_count) };
+    let mut titles = Vec::new();
+    for (ordinal, game) in games.iter().enumerate() {
+        for node in json_children(game.metadata, c"titleIds") {
+            let value = unsafe { json::cJSON_GetStringValue(node) };
+            if !value.is_null()
+                && let Some(key) = title_key(unsafe { CStr::from_ptr(value) })
+            {
+                titles.try_reserve(1).ok()?;
+                titles.push((key, ordinal as u32));
+            }
+        }
+    }
+    unsafe { (*archive).artwork = Box::into_raw(Box::new(ArtworkIndex::new(titles))) };
     Some(draft)
 }
 
@@ -351,6 +372,16 @@ fn orbit_catalog_active_locked() -> *mut Archive {
 pub(super) unsafe extern "C" fn catalog_archive_replace_locked(
     archive: *mut Archive,
 ) -> *mut Archive {
+    // The curated list is owned by the native catalogue. Bind its rows only
+    // at publication under orbit.mutex, and retire them with this archive.
+    if let Some(archive) = unsafe { archive.as_mut() } {
+        let index = unsafe { &mut *archive.artwork };
+        index.curated.clear();
+        for row in unsafe { json::children(orbit_catalog_view_curated_locked()) } {
+            let id = unsafe { json::text(row, c"titleId") };
+            index.curated.entry(id.to_owned()).or_insert(row);
+        }
+    }
     let old = ACTIVE.swap(archive, Ordering::Relaxed);
     let revision = unsafe { archive.as_ref() }.map_or(0, |archive| archive.manifest.revision);
     unsafe { orbit_catalog_set_revision(revision) };
@@ -417,34 +448,76 @@ pub(super) fn title_platform(title: &[u8]) -> Option<u32> {
     })
 }
 
-unsafe fn orbit_catalog_title_valid(title: *const c_char, platform: u32) -> bool {
-    title_platform(unsafe { CStr::from_ptr(title) }.to_bytes())
-        .is_some_and(|actual| platform == 0 || platform == actual)
+// A validated title ID has exactly one of two prefixes and five digits.
+// Keep each sorted (title, game ordinal) pair to eight bytes.
+fn title_key(id: &CStr) -> Option<u32> {
+    let bytes = id.to_bytes();
+    let platform = title_platform(bytes)?;
+    Some(
+        bytes[4..]
+            .iter()
+            .fold(platform, |key, digit| key * 10 + u32::from(*digit - b'0')),
+    )
+}
+
+struct ArtworkIndex {
+    titles: Box<[(u32, u32)]>,
+    curated: HashMap<CString, *const Json>,
+}
+
+impl ArtworkIndex {
+    fn new(mut titles: Vec<(u32, u32)>) -> Self {
+        titles.sort_unstable();
+        titles.dedup_by(|next, previous| {
+            if next.0 != previous.0 {
+                return false;
+            }
+            // Repeating one ID within a game is allowed. Different games
+            // sharing the same ID have no unique artwork owner.
+            if next.1 != previous.1 {
+                previous.1 = u32::MAX;
+            }
+            true
+        });
+        Self {
+            titles: titles.into_boxed_slice(),
+            curated: HashMap::new(),
+        }
+    }
+
+    fn owner(&self, id: &CStr) -> Option<usize> {
+        let key = title_key(id)?;
+        let at = self.titles.binary_search_by_key(&key, |row| row.0).ok()?;
+        let ordinal = self.titles[at].1;
+        (ordinal != u32::MAX).then_some(ordinal as usize)
+    }
+}
+
+fn archive_title(archive: &Archive, id: &CStr) -> *const Json {
+    let index = unsafe { &*archive.artwork };
+    index.owner(id).map_or(ptr::null(), |ordinal| unsafe {
+        (*archive.games.add(ordinal)).metadata
+    })
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn catalog_archive_game_for_title_locked(title: *const c_char) -> *const Json {
-    if !unsafe { orbit_catalog_title_valid(title, 0) } {
-        return ptr::null();
-    }
     let Some(archive) = (unsafe { orbit_catalog_active_locked().as_ref() }) else {
         return ptr::null();
     };
-    let id = unsafe { CStr::from_ptr(title) };
-    let mut matches = unsafe { read_slice(archive.games, archive.game_count) }
-        .iter()
-        .filter(|game| {
-            json_children(game.metadata, c"titleIds").any(|item| {
-                let text = unsafe { json::cJSON_GetStringValue(item) };
-                !text.is_null() && unsafe { CStr::from_ptr(text) } == id
-            })
-        });
-    let first = matches.next().map_or(ptr::null(), |game| game.metadata);
-    if matches.next().is_none() {
-        first
-    } else {
-        ptr::null()
-    }
+    archive_title(archive, unsafe { CStr::from_ptr(title) })
+}
+
+pub(super) fn artwork_locked(_orbit: &OrbitLock, id: &CStr) -> (*const Json, *const Json) {
+    let Some(archive) = (unsafe { orbit_catalog_active_locked().as_ref() }) else {
+        // Before the first publication only the initial native list exists.
+        let release = unsafe { json::children(orbit_catalog_view_curated_locked()) }
+            .find(|&row| unsafe { json::text(row, c"titleId") } == id);
+        return (ptr::null(), release.unwrap_or(ptr::null()));
+    };
+    let index = unsafe { &*archive.artwork };
+    let release = index.curated.get(id).copied().unwrap_or(ptr::null());
+    (archive_title(archive, id), release)
 }
 
 unsafe fn orbit_catalog_game_by_index(
@@ -596,6 +669,20 @@ mod tests {
                 &anchor_identity(true, c"ps5", c"package-fixture"),
                 b"pc-fdef1956491c00e70dfb\0"
             );
+        }
+        // A title may repeat within the same game, but two distinct games
+        // must never be resolved arbitrarily. Rebuilding clears the ambiguity.
+        {
+            let a = title_key(c"PPSA04027").unwrap();
+            let b = title_key(c"CUSA04027").unwrap();
+            let index = ArtworkIndex::new(vec![(a, 4), (b, 1), (a, 4), (b, 1), (b, 2)]);
+            assert_eq!(index.owner(c"PPSA04027"), Some(4));
+            assert_eq!(index.owner(c"CUSA04027"), None);
+            assert_eq!(index.owner(c"PPSA00000"), None);
+            assert_eq!(index.owner(c"PPSA040270"), None);
+            let next = ArtworkIndex::new(vec![(b, 0)]);
+            assert_eq!(next.owner(c"CUSA04027"), Some(0));
+            assert_eq!(next.owner(c"PPSA04027"), None);
         }
         // repeated links select the first wire record
         {

@@ -402,6 +402,8 @@ export interface System {
   catalogueStartupError?: string;
   catalogueRetryAvailable?: boolean;
   remoteGeneration?: number;
+  gamesRevision?: string;
+  addonsRevision?: string;
   instanceId?: string;
   name: string;
   version: string;

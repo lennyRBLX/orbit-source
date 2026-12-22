@@ -595,6 +595,10 @@ fn stop(
     Ok(())
 }
 
+pub(super) fn blocks_shutdown() -> bool {
+    update().busy
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn updates_status() -> *mut Json {
     let runtime = unsafe { orbit_updates_runtime() };

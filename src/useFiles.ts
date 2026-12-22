@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import type { FileEntry, FileListing, FileOperation } from "./types";
 
@@ -92,8 +92,9 @@ export function useFiles(paired: boolean, active: boolean) {
       const o = next.operation;
       operationRef.current = o;
       setOperation(o);
-      if (previous && !ended(previous) && ended(o)) refresh();
-      if (o?.action === "measure" && o.state === "complete" && o.sizeBytes !== null) {
+      const measured = o?.action === "measure" && o.state === "complete" && o.sizeBytes !== null;
+      if (previous && !ended(previous) && ended(o) && !(measured && previous.id === o.id)) refresh();
+      if (measured && o.sizeBytes !== null) {
         const key = `${o.storageId}:${o.path}`;
         const size = o.sizeBytes;
         setSizes((known) => (known[key] === size ? known : { ...known, [key]: size }));
@@ -144,8 +145,10 @@ export function useFiles(paired: boolean, active: boolean) {
     link.click();
     link.remove();
   }, []);
-  const entries = (listing?.entries || [])
-    .filter((e) => !query.trim() || e.name.toLowerCase().includes(query.trim().toLowerCase()))
+  const collator = useMemo(() => new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }), []);
+  const search = query.trim().toLowerCase();
+  const entries = useMemo(() => (listing?.entries || [])
+    .filter((e) => !search || e.name.toLowerCase().includes(search))
     .sort(
       (a, b) =>
         Number(b.folder) - Number(a.folder) ||
@@ -154,8 +157,8 @@ export function useFiles(paired: boolean, active: boolean) {
           : sort === "date"
             ? b.modifiedAt - a.modifiedAt
             : 0) ||
-        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }),
-    );
+        collator.compare(a.name, b.name),
+    ), [listing, search, sort, collator]);
   // A folder's measuring is quick and shows only as its size.
   const activity = operation && operation.action !== "measure" && operation.id !== doneId ? operation : null;
   return {

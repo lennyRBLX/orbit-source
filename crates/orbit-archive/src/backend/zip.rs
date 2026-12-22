@@ -81,7 +81,7 @@ impl Reader {
         Failure::Decoder(DAMAGED)
     }
 
-    fn next(&self) -> Result<Option<Entry>> {
+    fn next(&self) -> Result<Option<Entry<'static>>> {
         let mut header = ptr::null_mut();
         match unsafe { archive_read_next_header(self.0, &mut header) } {
             1 => return Ok(None), // ARCHIVE_EOF
@@ -110,7 +110,7 @@ impl Reader {
                 u64::try_from(archive_entry_size(header)).map_err(|_| Failure::Decoder(DAMAGED))?
             };
             Ok(Some(Entry {
-                path: path.to_owned(),
+                path: std::borrow::Cow::Owned(path.to_owned()),
                 size_bytes: size,
                 directory,
                 special: !matches!(file_type, libc::S_IFDIR | libc::S_IFREG)

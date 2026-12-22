@@ -2,9 +2,13 @@
 use std::{
     borrow::Cow,
     cmp::Ordering,
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_void},
     ptr,
-    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
@@ -136,17 +140,40 @@ impl Service {
         id: &CStr,
         cancel: Option<&AtomicBool>,
         mut title: Option<&mut Title>,
-    ) -> Option<Request> {
+        deadline: Option<Instant>,
+    ) -> Option<Versions> {
+        let stopped = || {
+            cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+                || deadline.is_some_and(|end| Instant::now() >= end)
+        };
+        if stopped() {
+            return None;
+        }
         let origin = self.origin()?;
+        let cached = PATCHES.lock().ok().and_then(|mut cache| {
+            cached_patches(&mut cache, &origin, self.ps5, id, Instant::now())
+        });
+        if let Some((saved, versions)) = cached {
+            if let Some(title) = title {
+                *title = saved;
+            }
+            return Some(versions);
+        }
         let url = bounded_address(&[origin.to_bytes(), b"/", id.to_bytes()], 256)?;
         if let Some(title) = &mut title {
             self.search_title(id, cancel, title);
+            if stopped() {
+                return None;
+            }
         }
         let page = OwnedResponse::patch(&url, cancel, true, None, None);
         let body = page.body().filter(|_| {
             page.ok && !page.truncated() && text(&page.response().url) == url.as_c_str()
         })?;
-        let key = page_key(body, id, self, title)?;
+        let key = page_key(body, id, self, title.as_deref_mut())?;
+        if stopped() {
+            return None;
+        }
         let api = bounded_address(&[origin.to_bytes(), b"/api/internal/loadpatches"], 256)?;
         let mut form = Secret::<128>::EMPTY;
         let mut value = [
@@ -160,9 +187,35 @@ impl Service {
         form.replace(&value);
         unsafe { OPENSSL_cleanse(value.as_mut_ptr().cast(), value.len()) };
         let reply = patch_json(&api, Some(form.text()), Some(&url), cancel)?;
-        (reply.text(c"titleid") == id
-            && unsafe { json::cJSON_IsArray(reply.field(c"patches")) } != 0)
-            .then_some(reply)
+        if stopped()
+            || reply.text(c"titleid") != id
+            || unsafe { json::cJSON_IsArray(reply.field(c"patches")) } == 0
+        {
+            return None;
+        }
+        let versions = validated_versions(
+            self.ps5,
+            unsafe { json::children(reply.field(c"patches")) }
+                .map(|entry| unsafe { json::text(entry, self.version_key()) }),
+        );
+        // Only enrichment resolves name and region. A version-only miss
+        // must neither hide these fields nor prevent a subsequent refetch.
+        if let Some(title) = title
+            && let Ok(mut cache) = PATCHES.lock()
+        {
+            remember_patches(
+                &mut cache,
+                PatchEntry {
+                    origin: origin.into_owned(),
+                    ps5: self.ps5,
+                    id: id.to_owned(),
+                    title: *title,
+                    versions: Arc::clone(&versions),
+                    checked: Instant::now(),
+                },
+            );
+        }
+        Some(versions)
     }
 
     fn version_key(self) -> &'static CStr {
@@ -170,6 +223,7 @@ impl Service {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Title {
     name: [c_char; 128],
     region: [c_char; 5],
@@ -180,6 +234,63 @@ impl Title {
         name: [0; 128],
         region: [0; 5],
     };
+}
+
+// Patch components are at most three digits each. Retain only validated
+// public fields, never the HTML, the form key or an upstream response.
+type PatchVersion = [c_char; 12];
+type Versions = Arc<[PatchVersion]>;
+const PATCH_TTL: Duration = Duration::from_secs(30);
+const PATCH_TITLES: usize = 64;
+const PATCH_ROWS: usize = 256;
+
+struct PatchEntry {
+    origin: CString,
+    ps5: bool,
+    id: CString,
+    title: Title,
+    versions: Versions,
+    checked: Instant,
+}
+
+static PATCHES: Mutex<VecDeque<PatchEntry>> = Mutex::new(VecDeque::new());
+
+fn cached_patches(
+    cache: &mut VecDeque<PatchEntry>,
+    origin: &CStr,
+    ps5: bool,
+    id: &CStr,
+    now: Instant,
+) -> Option<(Title, Versions)> {
+    cache.retain(|row| now.saturating_duration_since(row.checked) < PATCH_TTL);
+    cache
+        .iter()
+        .find(|row| row.ps5 == ps5 && row.id.as_c_str() == id && row.origin.as_c_str() == origin)
+        .map(|row| (row.title, Arc::clone(&row.versions)))
+}
+
+fn remember_patches(cache: &mut VecDeque<PatchEntry>, entry: PatchEntry) {
+    if entry.versions.is_empty() || entry.versions.len() > PATCH_ROWS {
+        return;
+    }
+    cache.retain(|old| old.ps5 != entry.ps5 || old.id != entry.id || old.origin != entry.origin);
+    if cache.len() == PATCH_TITLES {
+        cache.pop_front();
+    }
+    cache.push_back(entry);
+}
+
+fn validated_versions<'a>(ps5: bool, raw: impl Iterator<Item = &'a CStr>) -> Versions {
+    raw.filter_map(|value| {
+        let bytes = value.to_bytes();
+        if !patch_matches(bytes, bytes, ps5) {
+            return None;
+        }
+        let mut version = [0; 12];
+        set(&mut version, bytes);
+        Some(version)
+    })
+    .collect()
 }
 
 fn bounded_address(parts: &[&[u8]], cap: usize) -> Option<CString> {
@@ -356,6 +467,19 @@ unsafe extern "C" fn remote_patch_icon(
     false
 }
 
+fn latest_version(versions: &[PatchVersion]) -> Option<&CStr> {
+    versions
+        .iter()
+        .map(|value| text(value))
+        .reduce(|best, candidate| {
+            if compare_versions(candidate.to_bytes(), best.to_bytes()) == Ordering::Greater {
+                candidate
+            } else {
+                best
+            }
+        })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn remote_patch_latest_version(
     id: *const c_char,
@@ -368,25 +492,14 @@ unsafe extern "C" fn remote_patch_latest_version(
     if !service.title_id(id.to_bytes()) {
         return false;
     }
-    let Some(reply) = service.title(id, None, None) else {
+    let Some(versions) = service.title(id, None, None, None) else {
         return false;
     };
-    let mut best = [0; 32];
-    for entry in unsafe { json::children(reply.field(c"patches")) } {
-        let candidate = unsafe { json::text(entry, service.version_key()) }.to_bytes();
-        if patch_matches(candidate, candidate, ps5)
-            && (best[0] == 0
-                || compare_versions(candidate, text(&best).to_bytes()) == Ordering::Greater)
-        {
-            set(&mut best, candidate);
-        }
-    }
-    if best[0] != 0 {
-        unsafe { copy_text(output, best.len(), text(&best).to_bytes()) };
-        true
-    } else {
-        false
-    }
+    let Some(best) = latest_version(&versions) else {
+        return false;
+    };
+    unsafe { copy_text(output, 32, best.to_bytes()) };
+    true
 }
 
 fn embedded_id(value: &[u8]) -> Option<&[u8]> {
@@ -420,7 +533,7 @@ fn choice_id(link: &PspkgLink, service: Service) -> Option<[c_char; 10]> {
 
 fn matching_version<'a>(
     link: &PspkgLink,
-    reply: &'a Request,
+    versions: &'a [PatchVersion],
     service: Service,
 ) -> Option<&'a CStr> {
     if text(&link.content_kind) == c"addon" {
@@ -433,8 +546,8 @@ fn matching_version<'a>(
         link.version.len(),
     )?;
     let mut matched = None;
-    for entry in unsafe { json::children(reply.field(c"patches")) } {
-        let candidate = unsafe { json::text(entry, service.version_key()) };
+    for row in versions {
+        let candidate = text(row);
         if patch_matches(version.as_bytes(), candidate.to_bytes(), service.ps5) {
             if matched.is_some_and(|old| old != candidate) {
                 return None;
@@ -467,18 +580,18 @@ unsafe extern "C" fn remote_pspkg_patch_metadata(
             choice_id(link, service)
         })
         .collect();
-    let started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(12);
     for index in 0..length {
         let Some(id) = ids[index] else {
             continue;
         };
         if cancel.is_some_and(|cancel| cancel.load(AtomicOrdering::Relaxed))
-            || started.elapsed() >= Duration::from_secs(12)
+            || Instant::now() >= deadline
         {
             break;
         }
         let mut title = Title::EMPTY;
-        let reply = service.title(text(&id), cancel, Some(&mut title));
+        let reply = service.title(text(&id), cancel, Some(&mut title), Some(deadline));
         for (link, other) in links[index..].iter_mut().zip(ids[index..].iter_mut()) {
             if *other != Some(id) {
                 continue;
@@ -494,5 +607,51 @@ unsafe extern "C" fn remote_pspkg_patch_metadata(
                 set(&mut link.patch_version, found.to_bytes());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_rows_preserve_selected_and_latest_versions_until_expiry() {
+        let mut cache = VecDeque::new();
+        let now = Instant::now();
+        let origin = c"http://127.0.0.1:1234";
+        let id = c"PPSA01234";
+        let mut title = Title::EMPTY;
+        set(&mut title.name, b"Example");
+        set(&mut title.region, b"EUR");
+        let row = |versions| PatchEntry {
+            origin: origin.to_owned(),
+            ps5: true,
+            id: id.to_owned(),
+            title,
+            versions,
+            checked: now,
+        };
+        remember_patches(
+            &mut cache,
+            row(validated_versions(true, [c"invalid"].into_iter())),
+        );
+        assert!(cached_patches(&mut cache, origin, true, id, now).is_none());
+        let versions = validated_versions(true, [c"02.120.000", c"2.130.0", c"9.bad"].into_iter());
+        remember_patches(&mut cache, row(versions));
+        let (saved, rows) = cached_patches(&mut cache, origin, true, id, now).unwrap();
+        assert_eq!(text(&saved.name), c"Example");
+        assert_eq!(text(&saved.region), c"EUR");
+        // PspkgLink contains only fixed byte arrays, integer and boolean fields.
+        let mut link: PspkgLink = unsafe { std::mem::zeroed() };
+        set(&mut link.edition, b"Game v2.12 EUR PKG");
+        assert_eq!(
+            matching_version(&link, &rows, Service { ps5: true }),
+            Some(c"02.120.000")
+        );
+        assert_eq!(latest_version(&rows), Some(c"2.130.0"));
+        assert!(cached_patches(&mut cache, origin, false, id, now).is_none());
+        assert!(cached_patches(&mut cache, origin, true, c"PPSA01235", now).is_none());
+        assert!(cached_patches(&mut cache, c"http://127.0.0.1:4321", true, id, now).is_none());
+        assert!(cached_patches(&mut cache, origin, true, id, now + PATCH_TTL).is_none());
     }
 }

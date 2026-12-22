@@ -4,6 +4,13 @@ use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path, process::Comm
 use tempfile::Builder;
 
 pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_with(path, |out| Ok(out.write_all(bytes)?))
+}
+
+pub fn write_with(
+    path: &Path,
+    emit: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<()>,
+) -> Result<()> {
     let directory = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -17,7 +24,11 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
             .as_file()
             .set_permissions(metadata.permissions())?;
     }
-    temporary.write_all(bytes)?;
+    {
+        let mut out = std::io::BufWriter::new(temporary.as_file_mut());
+        emit(&mut out)?;
+        out.flush()?;
+    }
     temporary.persist(path)?;
     Ok(())
 }

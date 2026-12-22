@@ -165,42 +165,40 @@ export function useController(back: () => void, consoleBrowser = false) {
       if (!modal && scrollContent(direction)) return;
       if (!modal && browseSearchKey(direction)) return;
       const scope = modal || document;
-      const items = [...scope.querySelectorAll<HTMLElement>(focusable)].filter(
-        (el) => el.offsetWidth && el.offsetHeight && !el.closest("[inert]"),
-      );
-      const current = document.activeElement as HTMLElement,
-        rect = current?.getBoundingClientRect();
-      if (!rect || !items.includes(current)) {
-        items[0]?.focus();
+      const items = scope.querySelectorAll<HTMLElement>(focusable);
+      const visible = (el: HTMLElement) => el.offsetWidth && el.offsetHeight && !el.closest("[inert]");
+      const current = document.activeElement as HTMLElement | null;
+      if (!current || current === scope || !scope.contains(current) || !current.matches(focusable) || !visible(current)) {
+        for (const item of items) {
+          if (visible(item)) { item.focus(); break; }
+        }
         return;
       }
-      const x = rect.x + rect.width / 2,
-        y = rect.y + rect.height / 2;
-      const horizontal =
-        direction === "ArrowLeft" || direction === "ArrowRight";
-      const sign =
-        direction === "ArrowLeft" || direction === "ArrowUp" ? -1 : 1;
-      const next = items
-        .filter((el) => el !== current)
-        .map((el) => {
-          const r = el.getBoundingClientRect(),
-            dx = r.x + r.width / 2 - x,
-            dy = r.y + r.height / 2 - y;
-          const primary = (horizontal ? dx : dy) * sign,
-            secondary = Math.abs(horizontal ? dy : dx);
-          // Overlapping rows/columns are aligned even when their controls have
-          // very different widths. Center distance alone can skip a wide card.
-          const gap = horizontal
-            ? Math.max(0, r.y - (rect.y + rect.height), rect.y - (r.y + r.height))
-            : Math.max(0, r.x - (rect.x + rect.width), rect.x - (r.x + r.width));
-          return { el, primary, gap, score: primary + gap * 3 + secondary * 0.01 };
-        })
-        .filter((i) => i.primary > 4)
-        .sort(
-          (a, b) => Number(a.gap > 0) - Number(b.gap > 0) || a.score - b.score,
-        )[0];
-      next?.el.focus();
-      next?.el.scrollIntoView({
+      const rect = current.getBoundingClientRect();
+      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+      const horizontal = direction === "ArrowLeft" || direction === "ArrowRight";
+      const sign = direction === "ArrowLeft" || direction === "ArrowUp" ? -1 : 1;
+      let next: HTMLElement | undefined;
+      let aligned = false;
+      let best = Infinity;
+      for (const item of items) {
+        if (item === current || !visible(item)) continue;
+        const r = item.getBoundingClientRect();
+        const dx = r.x + r.width / 2 - x, dy = r.y + r.height / 2 - y;
+        const primary = (horizontal ? dx : dy) * sign;
+        if (primary <= 4) continue;
+        // Overlap outranks distance. A strict improvement keeps DOM order on ties.
+        const gap = horizontal
+          ? Math.max(0, r.y - (rect.y + rect.height), rect.y - (r.y + r.height))
+          : Math.max(0, r.x - (rect.x + rect.width), rect.x - (r.x + r.width));
+        const score = primary + gap * 3 + Math.abs(horizontal ? dy : dx) * 0.01;
+        if (aligned && gap > 0 || aligned === (gap === 0) && score >= best) continue;
+        next = item;
+        aligned = gap === 0;
+        best = score;
+      }
+      next?.focus();
+      next?.scrollIntoView({
         block: "nearest",
         inline: "nearest",
         behavior: "smooth",

@@ -57,6 +57,7 @@ enum Status {
 
 struct Entry {
     key: Key,
+    serial: u64,
     polled: Time,
     status: Status,
 }
@@ -73,14 +74,43 @@ impl Entry {
         match &self.status {
             Status::Finished {
                 image: Some(image), ..
-            } => image.body.bytes().len(),
+            } => image.body.capacity(),
             _ => 0,
         }
     }
 }
 
+// Tickets are status hints only. The ordinary GET still resolves the live
+// candidates and owns the single handoff. Include the slot incarnation so
+// a later request for the same image cannot inherit a prior polling lease.
+struct Ticket {
+    index: usize,
+    serial: u64,
+    key: Key,
+}
+
+impl Ticket {
+    fn bytes(&self, owner: &CStr, generation: usize) -> [u8; 66] {
+        let mut hash = Sha256::new();
+        hash.update(self.key);
+        hash.update(self.serial.to_le_bytes());
+        hash.update(generation.to_le_bytes());
+        hash.update(owner.to_bytes());
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut bytes = [0; 66];
+        let digest: Key = hash.finalize().into();
+        for (pair, byte) in bytes.chunks_exact_mut(2).zip(
+            std::iter::once(self.index as u8).chain(digest),
+        ) {
+            pair[0] = HEX[usize::from(byte >> 4)];
+            pair[1] = HEX[usize::from(byte & 15)];
+        }
+        bytes
+    }
+}
+
 enum Reply {
-    Pending,
+    Pending(Ticket),
     Ready(Image),
     Failed,
     Busy,
@@ -93,6 +123,7 @@ struct State {
     queue: VecDeque<Key>,
     ready: usize,
     sending: usize,
+    serial: u64,
 }
 
 impl State {
@@ -104,6 +135,7 @@ impl State {
             queue: VecDeque::new(),
             ready: 0,
             sending: 0,
+            serial: 0,
         }
     }
 
@@ -182,14 +214,14 @@ impl State {
             let entry = self.entries[index].as_mut().expect("found entry");
             if matches!(entry.status, Status::Pending(_)) {
                 entry.polled = now;
-                return Reply::Pending;
+                return Reply::Pending(Ticket { index, serial: entry.serial, key });
             }
             let previous = self.take(index).expect("found entry");
             if let Status::Finished {
                 image: Some(image), ..
             } = previous.status
             {
-                self.sending += image.body.bytes().len();
+                self.sending += image.body.capacity();
                 return Reply::Ready(image);
             }
             return Reply::Failed;
@@ -209,13 +241,37 @@ impl State {
             return Reply::Busy;
         }
         self.take(index);
+        self.serial = self.serial.wrapping_add(1);
+        let serial = self.serial;
         self.entries[index] = Some(Entry {
             key,
+            serial,
             polled: now,
             status: Status::Pending(Some(work)),
         });
         self.queue.push_back(key);
-        Reply::Pending
+        Reply::Pending(Ticket { index, serial, key })
+    }
+
+    fn poll(&mut self, value: &str, owner: &CStr, generation: usize, now: Time) -> bool {
+        if self.stop || !super::text::lower_hex(value.as_bytes(), 66) {
+            return false;
+        }
+        let Ok(index) = usize::from_str_radix(&value[..2], 16) else {
+            return false;
+        };
+        let Some(entry) = self.entries.get_mut(index).and_then(Option::as_mut) else {
+            return false;
+        };
+        if !matches!(entry.status, Status::Pending(_)) || expired(now, entry.polled) {
+            return false;
+        }
+        let ticket = Ticket { index, serial: entry.serial, key: entry.key };
+        if ticket.bytes(owner, generation) != value.as_bytes() {
+            return false;
+        }
+        entry.polled = now;
+        true
     }
 
     fn dispatch(&mut self, now: Time) -> Option<(Key, Work)> {
@@ -246,7 +302,7 @@ impl State {
             return;
         }
         if let Some(image) = &result {
-            self.ready += image.body.bytes().len();
+            self.ready += image.body.capacity();
         }
         entry.status = Status::Finished {
             at: now,
@@ -393,11 +449,35 @@ extern "C" fn art_stop() {
 unsafe extern "C" fn art_response_free(data: *mut c_void) {
     if !data.is_null() {
         let body = unsafe { Body::recover(data.cast()) };
-        release_sending(body.bytes().len());
+        release_sending(body.capacity());
     }
 }
 
-struct Response {
+// The ith bit is set only while the ith ticket is still pending.
+pub(super) fn pending_mask(tickets: &CStr, owner: &CStr) -> Option<u32> {
+    const LIMIT: usize = 12;
+    if tickets.count_bytes() > LIMIT * 67 - 1 {
+        return None;
+    }
+    let values = tickets.to_str().ok()?.split(',');
+    let count = values.clone().count();
+    if !(2..=LIMIT).contains(&count) {
+        return None;
+    }
+    let now = time();
+    let mut state = state();
+    let generation = super::catalog_view::generation();
+    let mut pending = 0;
+    for (index, value) in values.enumerate() {
+        if state.poll(value, owner, generation, now) {
+            pending |= 1 << index;
+        }
+    }
+    Some(pending)
+}
+
+pub(super) struct Response {
+    ticket: Option<Ticket>,
     base: *mut *mut u8,
     size: *mut usize,
     mime: *mut c_char,
@@ -405,7 +485,12 @@ struct Response {
 }
 
 impl Response {
-    unsafe fn new(
+    pub(super) fn ticket(&self, owner: &CStr, generation: usize) -> Option<CString> {
+        let value = self.ticket.as_ref()?.bytes(owner, generation);
+        CString::new(value).ok()
+    }
+
+    pub(super) unsafe fn new(
         base: *mut *mut u8,
         size: *mut usize,
         mime: *mut c_char,
@@ -416,6 +501,7 @@ impl Response {
             size.write(0);
         }
         Self {
+            ticket: None,
             base,
             size,
             mime,
@@ -423,9 +509,12 @@ impl Response {
         }
     }
 
-    fn send(self, reply: Reply) -> c_int {
+    fn send(&mut self, reply: Reply) -> c_int {
         match reply {
-            Reply::Pending => 202,
+            Reply::Pending(ticket) => {
+                self.ticket = Some(ticket);
+                202
+            }
             Reply::Failed => 502,
             Reply::Busy => 503,
             Reply::Ready(image) => {
@@ -455,7 +544,17 @@ unsafe extern "C" fn art_get(
     mime: *mut c_char,
     mime_cap: usize,
 ) -> c_int {
-    let output = unsafe { Response::new(data, size, mime, mime_cap) };
+    let mut output = unsafe { Response::new(data, size, mime, mime_cap) };
+    unsafe { get_game(game_id, kind, catalogue_only, request_id, &mut output) }
+}
+
+pub(super) unsafe fn get_game(
+    game_id: *const c_char,
+    kind: *const c_char,
+    catalogue_only: bool,
+    request_id: *const c_char,
+    output: &mut Response,
+) -> c_int {
     let Some(id) = unsafe { text(game_id) }.filter(|id| catalog::identifier(id)) else {
         return 404;
     };
@@ -488,7 +587,17 @@ unsafe extern "C" fn art_get_urls(
     mime: *mut c_char,
     mime_cap: usize,
 ) -> c_int {
-    let output = unsafe { Response::new(data, size, mime, mime_cap) };
+    let mut output = unsafe { Response::new(data, size, mime, mime_cap) };
+    unsafe { get_urls(source, fallback, kind, request_id, &mut output) }
+}
+
+pub(super) unsafe fn get_urls(
+    source: *const c_char,
+    fallback: *const c_char,
+    kind: *const c_char,
+    request_id: *const c_char,
+    output: &mut Response,
+) -> c_int {
     let Some(source) = (unsafe { text(source) }) else {
         return 404;
     };
@@ -535,7 +644,7 @@ unsafe extern "C" fn game_version_get(
     let request_id = unsafe { text(request_id) }.unwrap_or(c"");
     match request(vec![selected], Mode::Version, id, request_id) {
         Err(code) => code,
-        Ok(Reply::Pending) => 202,
+        Ok(Reply::Pending(_)) => 202,
         Ok(Reply::Failed) => 502,
         Ok(Reply::Busy) => 503,
         Ok(Reply::Ready(image)) => {
@@ -562,6 +671,29 @@ mod tests {
 
     #[test]
     fn artwork_bodies_hand_off_once_expire_and_count_toward_the_budget() {
+        // A pending ticket extends only its own live request. Status never
+        // takes the body and a reused slot cannot revive an obsolete ticket.
+        {
+            let mut state = State::new();
+            let key = [8; 32];
+            let Reply::Pending(ticket) = state.request(key, work(), 0, true) else {
+                panic!("pending artwork")
+            };
+            let value = String::from_utf8(ticket.bytes(c"first", 4).to_vec()).unwrap();
+            assert!(!state.poll(&value, c"other", 4, 4));
+            assert!(!state.poll(&value, c"first", 5, 4));
+            assert!(state.poll(&value, c"first", 4, 8));
+            assert_eq!(state.dispatch(12).unwrap().0, key);
+            state.finish(&key, 13, Image::from_bytes(b"fixture", c"image/png"));
+            assert!(!state.poll(&value, c"first", 4, 14));
+            assert!(matches!(state.request(key, work(), 14, true), Reply::Ready(_)));
+            let Reply::Pending(next) = state.request(key, work(), 15, true) else {
+                panic!("new request")
+            };
+            assert!(!state.poll(&value, c"first", 4, 16));
+            let expired = String::from_utf8(next.bytes(c"first", 4).to_vec()).unwrap();
+            assert!(!state.poll(&expired, c"first", 4, 25));
+        }
         // stale queued work never dispatches and active polls extend the window
         {
             let mut state = State::new();
@@ -569,17 +701,17 @@ mod tests {
             let fresh = [2; 32];
             assert!(matches!(
                 state.request(stale, work(), 0, true),
-                Reply::Pending
+                Reply::Pending(_)
             ));
             assert!(matches!(
                 state.request(fresh, work(), 2, true),
-                Reply::Pending
+                Reply::Pending(_)
             ));
             assert_eq!(state.dispatch(10).unwrap().0, fresh);
             assert!(state.find(&stale).is_none());
             assert!(matches!(
                 state.request(fresh, work(), 11, true),
-                Reply::Pending
+                Reply::Pending(_)
             ));
             state.finish(&fresh, 20, None);
             assert!(matches!(
@@ -588,7 +720,7 @@ mod tests {
             ));
             assert!(matches!(
                 state.request(fresh, work(), 21, true),
-                Reply::Pending
+                Reply::Pending(_)
             ));
         }
         // hands a ready body off once and preserves its byte accounting
@@ -598,17 +730,19 @@ mod tests {
             state.request(chosen, work(), 0, true);
             state.dispatch(0).unwrap();
             let image = Image::from_bytes(b"fixture", c"image/png").unwrap();
+            let retained = image.body.capacity();
+            assert!(retained > image.body.bytes().len());
             state.finish(&chosen, 1, Some(image));
-            assert_eq!(state.ready, 7);
+            assert_eq!(state.ready, retained);
             let Reply::Ready(image) = state.request(chosen, work(), 2, true) else {
                 panic!("ready response")
             };
             assert_eq!(image.body.bytes(), b"fixture");
             assert_eq!(state.ready, 0);
-            assert_eq!(state.sending, 7);
+            assert_eq!(state.sending, retained);
             assert!(matches!(
                 state.request(chosen, work(), 2, true),
-                Reply::Pending
+                Reply::Pending(_)
             ));
         }
         // completed handoffs expire and inflight bodies count toward budget

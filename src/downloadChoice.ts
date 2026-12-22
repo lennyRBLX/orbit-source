@@ -35,10 +35,17 @@ export function preferredRelease(releases: Release[], filters?: BrowseFilters, l
       r.browserAvailable ? 1 : 0,
     ];
   };
-  return releases
-    .map((r, i) => ({ r, i, k: rank(r) }))
-    .sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] ||
-      a.k[3] - b.k[3] || a.i - b.i)[0].r;
+  // Only the winner is needed here. Keep the first option on tied ranks.
+  let best = releases[0];
+  let score = rank(best);
+  for (let i = 1; i < releases.length; i++) {
+    const next = rank(releases[i]);
+    if ((next[0] - score[0] || next[1] - score[1] || next[2] - score[2] || next[3] - score[3]) < 0) {
+      best = releases[i];
+      score = next;
+    }
+  }
+  return best;
 }
 
 const versionOrder = new Intl.Collator("en", { numeric: true, sensitivity: "base" });

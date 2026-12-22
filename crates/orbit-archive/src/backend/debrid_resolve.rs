@@ -1,7 +1,11 @@
 //! Resolve a TorBox job against its captured account and persist submission pacing.
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     ptr,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread::{Builder, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use libc::time_t;
@@ -17,7 +21,7 @@ use super::{
     http_response::Request,
     json,
     private_state::Secret,
-    release::{Release, text},
+    release::{Release, set, text},
     remote_metadata::torbox_size,
     remote_routes::remote_torbox_route_locked,
     remote_saved::provider_torbox_url,
@@ -155,13 +159,13 @@ pub(super) fn choose_auto(key: bool, covered: bool, cached: Option<i64>) -> Auto
 
 pub(super) struct AutoPlan {
     pub(super) choice: AutoDelivery,
-    route: Option<Box<Release>>,
+    cache: Option<Arc<CacheRequest>>,
 }
 
 impl AutoPlan {
     const DIRECT: Self = Self {
         choice: AutoDelivery::Direct,
-        route: None,
+        cache: None,
     };
 
     /// The explicit delivery the queue receives for this plan.
@@ -178,11 +182,23 @@ impl AutoPlan {
         if self.choice != AutoDelivery::CacheThenDirect {
             return;
         }
-        if let Some(route) = self.route {
-            let _ = std::thread::Builder::new()
-                .name("torbox-cache".into())
-                .spawn(move || request_cache(&route));
+        let Some(request) = self.cache else { return };
+        let mut queue = cache_queue();
+        if !queue.enqueue(request, Instant::now()) {
+            return;
         }
+        if queue.worker.is_none() {
+            queue.worker = Builder::new()
+                .name("torbox-cache".into())
+                .stack_size(1024 * 1024)
+                .spawn(cache_worker)
+                .ok();
+            if queue.worker.is_none() {
+                queue.pending.clear();
+                return;
+            }
+        }
+        CACHE_CHANGED.notify_one();
     }
 }
 
@@ -216,48 +232,220 @@ pub(super) fn plan_auto(release_id: &CStr) -> AutoPlan {
     } else {
         known
     };
-    AutoPlan {
-        choice: choose_auto(true, covered, cached),
-        route: Some(route),
+    let choice = choose_auto(true, covered, cached);
+    let cache = if choice == AutoDelivery::CacheThenDirect {
+        let mut canonical = Secret::<2048>::EMPTY;
+        let url = unsafe {
+            CStr::from_ptr(provider_torbox_url(
+                &*route,
+                canonical.0.as_mut_ptr().cast(),
+            ))
+        };
+        CacheRequest::new(release_id, url, revision, Instant::now())
+    } else {
+        None
+    };
+    AutoPlan { choice, cache }
+}
+
+// Only three slots can occur inside 180 seconds at the 61-second cadence.
+// Retain bounded identifiers, never a Release, account key or credential jar.
+const CACHE_WAIT_LIMIT: Duration = Duration::from_secs(180);
+const CACHE_QUEUE_LIMIT: usize = 3;
+
+struct CacheRequest {
+    id: [c_char; 24],
+    url: Secret<2048>,
+    revision: c_uint,
+    expires: Instant,
+}
+
+impl CacheRequest {
+    fn new(id: &CStr, url: &CStr, revision: c_uint, now: Instant) -> Option<Arc<Self>> {
+        if revision == 0
+            || id.is_empty()
+            || id.count_bytes() >= 24
+            || url.is_empty()
+            || url.count_bytes() >= 2048
+        {
+            return None;
+        }
+        let mut request = Self {
+            id: [0; 24],
+            url: Secret::EMPTY,
+            revision,
+            expires: now + CACHE_WAIT_LIMIT,
+        };
+        set(&mut request.id, id.to_bytes());
+        request.url.replace(url.to_bytes());
+        Some(Arc::new(request))
+    }
+
+    fn delay(&self, now: Instant, time: time_t, next: time_t) -> Option<Duration> {
+        let wait = Duration::from_secs(next.saturating_sub(time).max(0) as u64);
+        (wait < self.expires.saturating_duration_since(now)).then_some(wait)
+    }
+
+    // Re-resolve the live selection before sending. Dropping an uncertain
+    // request does not affect the already admitted direct download.
+    fn credentials_locked(&self) -> Option<Secret<KEY_CAP>> {
+        let mut scratch = Release::empty();
+        let release = unsafe { release_find_into_locked(self.id.as_ptr(), &mut scratch) };
+        let mut route = Release::empty();
+        if release.is_null()
+            || !unsafe { remote_torbox_route_locked(release, &mut route) }
+            || !source_enabled(&route)
+            || debrid_cache_revision_locked(&route) != self.revision
+            || known_cached(&route)
+        {
+            return None;
+        }
+        let mut canonical = Secret::<2048>::EMPTY;
+        let url =
+            unsafe { CStr::from_ptr(provider_torbox_url(&route, canonical.0.as_mut_ptr().cast())) };
+        let mut key = Secret::<KEY_CAP>::EMPTY;
+        (url == self.url.text()
+            && unsafe { orbit_debrid_copy_key_locked(key.0.as_mut_ptr().cast()) })
+        .then_some(key)
     }
 }
 
-const CACHE_WAIT_LIMIT: time_t = 180;
+struct CacheQueue {
+    worker: Option<JoinHandle<()>>,
+    pending: VecDeque<Arc<CacheRequest>>,
+    foreground_until: time_t,
+    stopped: bool,
+}
 
-fn request_cache(route: &Release) {
-    let mut key = Secret::<KEY_CAP>::EMPTY;
-    let mut canonical = [0; 2048];
-    let (previous, url) = loop {
-        let wait = {
-            let _lock = OrbitLock::acquire();
-            if !debrid_link_covered_locked(route)
-                || !unsafe { orbit_debrid_copy_key_locked(key.0.as_mut_ptr().cast()) }
-            {
-                return;
-            }
-            let clock = unsafe { orbit_debrid_submission_clock_locked() };
-            let time = now();
-            if time >= clock.next {
-                unsafe {
-                    orbit_debrid_set_next_create_locked(time.saturating_add(CREATE_INTERVAL))
-                };
-                let url = unsafe { provider_torbox_url(route, canonical.as_mut_ptr()) };
-                break (clock.next, url);
-            }
-            clock.next - time
-        };
-        // Share TorBox's create pacing with queued TorBox jobs. A request
-        // that would wait too long is dropped; the direct download continues.
-        if wait > CACHE_WAIT_LIMIT || halted(ptr::null_mut()) {
-            return;
+impl CacheQueue {
+    const fn new() -> Self {
+        Self {
+            worker: None,
+            pending: VecDeque::new(),
+            foreground_until: 0,
+            stopped: false,
         }
-        std::thread::sleep(std::time::Duration::from_secs(wait.max(1) as u64));
-    };
-    // The canonical URL lives in `canonical` or in `route`, both still borrowed.
-    let url = unsafe { CStr::from_ptr(url) };
-    if url.is_empty() {
-        return;
     }
+
+    fn enqueue(&mut self, request: Arc<CacheRequest>, now: Instant) -> bool {
+        self.pending.retain(|item| item.expires > now);
+        if self.stopped
+            || request.expires <= now
+            || self.pending.len() >= CACHE_QUEUE_LIMIT
+            || self.pending.iter().any(|item| {
+                item.revision == request.revision && item.url.text() == request.url.text()
+            })
+        {
+            return false;
+        }
+        self.pending.push_back(request);
+        true
+    }
+
+    fn current(&self, request: &Arc<CacheRequest>) -> bool {
+        !self.stopped
+            && self
+                .pending
+                .front()
+                .is_some_and(|head| Arc::ptr_eq(head, request))
+    }
+
+    fn protect_foreground(&mut self, next: time_t) {
+        self.foreground_until = self
+            .foreground_until
+            .max(next.saturating_add(POLL_INTERVAL));
+    }
+}
+
+static CACHE_QUEUE: Mutex<CacheQueue> = Mutex::new(CacheQueue::new());
+static CACHE_CHANGED: Condvar = Condvar::new();
+
+fn cache_queue() -> MutexGuard<'static, CacheQueue> {
+    CACHE_QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) fn clear_cache_requests() {
+    cache_queue().pending.clear();
+    CACHE_CHANGED.notify_one();
+}
+
+pub(super) fn stop_cache_requests() {
+    let worker = {
+        let mut queue = cache_queue();
+        queue.stopped = true;
+        queue.pending.clear();
+        CACHE_CHANGED.notify_one();
+        queue.worker.take()
+    };
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+}
+
+enum CacheSlot {
+    Wait(Duration),
+    Send(Secret<KEY_CAP>),
+}
+
+fn cache_slot(request: &Arc<CacheRequest>) -> Option<CacheSlot> {
+    if halted(ptr::null_mut()) {
+        return None;
+    }
+    let _orbit = OrbitLock::acquire();
+    let foreground = {
+        let queue = cache_queue();
+        if !queue.current(request) {
+            return None;
+        }
+        queue.foreground_until
+    };
+    let clock = unsafe { orbit_debrid_submission_clock_locked() };
+    let next = clock
+        .next
+        .max(foreground)
+        .max(super::debrid_account::cache_backoff());
+    let time = now();
+    let wait = request.delay(Instant::now(), time, next)?;
+    if !wait.is_zero() {
+        return Some(CacheSlot::Wait(wait));
+    }
+    let key = request.credentials_locked()?;
+    unsafe { orbit_debrid_set_next_create_locked(time.saturating_add(CREATE_INTERVAL)) };
+    Some(CacheSlot::Send(key))
+}
+
+fn cache_worker() {
+    loop {
+        let request = {
+            let queue = CACHE_CHANGED
+                .wait_while(cache_queue(), |q| !q.stopped && q.pending.is_empty())
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(request) = queue.pending.front() else {
+                return;
+            };
+            Arc::clone(request)
+        };
+        // Never hold the queue mutex while taking OrbitLock or performing I/O.
+        match cache_slot(&request) {
+            Some(CacheSlot::Wait(wait)) => {
+                drop(
+                    CACHE_CHANGED
+                        .wait_timeout_while(cache_queue(), wait, |q| q.current(&request))
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
+                continue;
+            }
+            Some(CacheSlot::Send(key)) => request_cache(request.url.text(), &key),
+            None => {}
+        }
+        let mut queue = cache_queue();
+        if queue.current(&request) {
+            queue.pending.pop_front();
+        }
+    }
+}
+
+fn request_cache(url: &CStr, key: &Secret<KEY_CAP>) {
     let Some(curl) = Easy::unconfigured() else {
         return;
     };
@@ -274,7 +462,13 @@ fn request_cache(route: &Release) {
     .call(c"/webdl/createwebdownload", Some(url));
     if retry != 0 {
         let _lock = OrbitLock::acquire();
-        unsafe { orbit_debrid_set_next_create_locked(previous.max(retry)) };
+        let mut current = Secret::<KEY_CAP>::EMPTY;
+        if unsafe { orbit_debrid_copy_key_locked(current.0.as_mut_ptr().cast()) }
+            && current.text() == key.text()
+        {
+            let clock = unsafe { orbit_debrid_submission_clock_locked() };
+            unsafe { orbit_debrid_set_next_create_locked(clock.next.max(retry)) };
+        }
     }
 }
 
@@ -614,6 +808,8 @@ fn reserve_submission(job: *mut c_void, route: &Release) -> Submission {
         return Submission::Exhausted;
     }
     if time < clock.next {
+        // Give the queued job its retry window before considering optional work.
+        cache_queue().protect_foreground(clock.next);
         return Submission::Wait(clock.next);
     }
     let mut state = previous;
@@ -932,7 +1128,7 @@ mod tests {
     fn delivery(choice: AutoDelivery) -> &'static CStr {
         AutoPlan {
             choice,
-            route: None,
+            cache: None,
         }
         .delivery()
     }
@@ -961,6 +1157,37 @@ mod tests {
                 AutoDelivery::Direct
             );
             assert_eq!(delivery(AutoDelivery::Direct), c"direct");
+        }
+        // Repeated routes in one account share an optional request. The
+        // foreground reservation moves the dispatch time, never its deadline.
+        {
+            let mut queue = CacheQueue::new();
+            let start = Instant::now();
+            let url = c"https://example.org/Game.pkg";
+            let request = CacheRequest::new(c"rs-first", url, 1, start).unwrap();
+            assert!(queue.enqueue(request.clone(), start));
+            assert!(!queue.enqueue(
+                CacheRequest::new(c"rs-alias", url, 1, start).unwrap(),
+                start,
+            ));
+            assert!(queue.enqueue(
+                CacheRequest::new(c"rs-second", url, 2, start).unwrap(),
+                start,
+            ));
+            queue.protect_foreground(161);
+            assert_eq!(
+                request.delay(start, 100, queue.foreground_until),
+                Some(Duration::from_secs(66))
+            );
+            let later = start + Duration::from_secs(170);
+            assert!(request.delay(later, 270, 281).is_none());
+            assert!(request.delay(start + CACHE_WAIT_LIMIT, 280, 280).is_none());
+            let fresh = CacheRequest::new(c"rs-new", url, 2, later).unwrap();
+            assert!(queue.enqueue(fresh.clone(), start + CACHE_WAIT_LIMIT));
+            assert!(queue.current(&fresh));
+            queue.stopped = true;
+            assert!(!queue.current(&fresh));
+            assert!(!queue.enqueue(fresh, start + CACHE_WAIT_LIMIT));
         }
         // auto delivery without a key skips torbox
         {

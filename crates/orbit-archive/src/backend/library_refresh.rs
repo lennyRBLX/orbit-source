@@ -11,7 +11,7 @@ use super::{
     library_reservation,
     library_view::{LibraryLock, monotonic_seconds},
     release::text,
-    shadowmount_transport::request,
+    shadowmount_transport::{Reader, request},
 };
 
 const ACTIVE_POLL_GAP: i64 = 2;
@@ -37,10 +37,11 @@ unsafe extern "C" {
     fn shadowmount_port() -> c_int;
 }
 
-pub(super) fn read_storage(port: c_int) {
+pub(super) fn read_storage(reader: &mut Reader, port: c_int) {
     const CAPACITY: &CStr = /* i18n */ c"Could not read drive capacity from ShadowMount.";
     let mut error = [0; 256];
-    let next = request(port, c"storage", c"{}", Some(&mut error))
+    let next = reader
+        .request(port, c"storage", c"{}", Some(&mut error))
         .and_then(|reply| normalize_storage(reply.row()));
     let message = if next.is_some() {
         c""
@@ -92,9 +93,10 @@ pub(super) fn accept_job(job: Owned) {
     library_reservation::set_gate(active);
 }
 
-pub(super) fn read_job(port: c_int) {
+pub(super) fn read_job(reader: &mut Reader, port: c_int) {
     let mut error = [0; 256];
-    let job = request(port, c"games/storage/status", c"{}", Some(&mut error))
+    let job = reader
+        .request(port, c"games/storage/status", c"{}", Some(&mut error))
         .and_then(|reply| normalize_job(reply.row()));
     if let Some(job) = job {
         accept_job(job);
@@ -131,11 +133,13 @@ pub(super) fn scan() {
     unsafe { orbit_library_refresh_scan_done_locked() };
 }
 
-fn measure_inventory() -> Option<Owned> {
+fn measure_inventory(reader: &mut Reader) -> Option<Owned> {
     let port = unsafe { shadowmount_port() };
-    let version = request(port, c"version", c"{}", None).filter(|row| success(row.row()))?;
+    let version = reader
+        .request(port, c"version", c"{}", None)
+        .filter(|row| success(row.row()))?;
     let mut error = [0; 256];
-    let inventory = request(port, c"games", c"{\"include_size\":true}", Some(&mut error))?;
+    let inventory = reader.request(port, c"games", c"{\"include_size\":true}", Some(&mut error))?;
     let games = normalize_inventory(inventory.row(), error.as_mut_ptr(), error.len())?;
     let caps = version.row().member(c"capabilities");
     super::library_installed::add_installed_packages(games.ptr(), caps);
@@ -155,8 +159,8 @@ fn measured_keys(games: &Owned) -> Option<Owned> {
     Some(keys)
 }
 
-pub(super) fn measure() {
-    let games = measure_inventory();
+pub(super) fn measure(reader: &mut Reader) {
+    let games = measure_inventory(reader);
     let keys = games.as_ref().and_then(measured_keys);
     let _lock = LibraryLock::acquire();
     let retry_at = if games.is_none() {

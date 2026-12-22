@@ -143,7 +143,11 @@ impl Member {
 }
 
 fn write_files(queue: &Receiver<Write>, spare: &SyncSender<Vec<u8>>) -> Result<(), WriteFailure> {
-    let mut pending: Option<(OwnedFd, u64, u64)> = None;
+    // No staged output is published until finish joins this worker. Keep a
+    // bounded FIFO of dirty directories, syncing on eviction and at the join.
+    const PARENTS: usize = 8;
+    let mut pending =
+        std::collections::VecDeque::<(OwnedFd, u64, u64, Arc<str>)>::with_capacity(PARENTS);
     for item in queue {
         match item {
             Write::Data {
@@ -171,20 +175,22 @@ fn write_files(queue: &Receiver<Write>, spare: &SyncSender<Vec<u8>>) -> Result<(
                 let info = fs::metadata(parent.as_raw_fd(), None)
                     .map_err(|error| (error, path.clone()))?;
                 if pending
-                    .as_ref()
-                    .is_some_and(|(_, dev, ino)| *dev == info.device && *ino == info.inode)
+                    .iter()
+                    .any(|(_, dev, ino, _)| *dev == info.device && *ino == info.inode)
                 {
                     continue;
                 }
-                if let Some((fd, _, _)) = pending.take() {
-                    fs::sync(fd.as_raw_fd()).map_err(|error| (error, path))?;
+                if pending.len() == PARENTS
+                    && let Some((fd, _, _, dirty)) = pending.pop_front()
+                {
+                    fs::sync(fd.as_raw_fd()).map_err(|error| (error, dirty))?;
                 }
-                pending = Some((parent, info.device, info.inode));
+                pending.push_back((parent, info.device, info.inode, path));
             }
         }
     }
-    if let Some((fd, _, _)) = pending {
-        fs::sync(fd.as_raw_fd()).map_err(|error| (error, Arc::from(".")))?;
+    for (fd, _, _, path) in pending {
+        fs::sync(fd.as_raw_fd()).map_err(|error| (error, path))?;
     }
     Ok(())
 }

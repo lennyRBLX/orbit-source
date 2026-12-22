@@ -23,10 +23,8 @@ unsafe extern "C" {
     fn orbit_state_restore_saved_lists(document: *const Json);
     fn orbit_state_restore_hold(index: usize, hold: *const c_char);
     fn orbit_state_add_token(token: *const c_char, used: libc::time_t) -> bool;
-    fn orbit_state_add_favorite(id: *const c_char) -> bool;
     fn orbit_state_download_limit() -> usize;
     fn orbit_state_connection_limit() -> usize;
-    fn orbit_state_game_id_capacity() -> usize;
     fn notify_event_name(index: c_uint) -> *const c_char;
     fn release_find_into_locked(id: *const c_char, output: *mut Release) -> *const Release;
     fn orbit_state_restore_slot(job: *const StateJob) -> bool;
@@ -543,7 +541,7 @@ fn restore_job(job: *const Json, schema: c_int) -> Option<()> {
     }
     // Hold the slot until every saved field has been validated.
     slot.release = &release;
-    unsafe { orbit_state_restore_slot(&slot) }.then_some(())
+    unsafe { orbit_state_restore_slot(&slot) }.then(super::package_receipts::history_changed)
 }
 
 #[repr(C)]
@@ -673,13 +671,10 @@ fn restore_settings(document: *const Json) -> Option<()> {
             break;
         }
     }
-    let game_id_capacity = unsafe { orbit_state_game_id_capacity() };
-    for id in children(member(document, c"favorites")).filter_map(json_string) {
-        let length = unsafe { CStr::from_ptr(id) }.to_bytes().len();
-        if length != 0 && length < game_id_capacity && !unsafe { orbit_state_add_favorite(id) } {
-            break;
-        }
-    }
+    let ids = children(member(document, c"favorites"))
+        .filter_map(json_string)
+        .map(|id| unsafe { CStr::from_ptr(id) });
+    unsafe { super::favorites::restore(ids) };
     unsafe { orbit_state_restore_saved_lists(document) };
     Some(())
 }

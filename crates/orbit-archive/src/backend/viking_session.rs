@@ -285,26 +285,47 @@ unsafe extern "C" fn viking_download_context(release: *mut Release, native: bool
     }
 }
 
+/// A single prepare pass owns the filtered browser source. Each range
+/// gets an independent cookie engine. The pass path remains per request.
+#[derive(Default)]
+pub(super) struct DownloadCookies {
+    context: Option<(c_uint, c_int, bool)>,
+    source: Option<Easy>,
+}
+
+impl DownloadCookies {
+    pub(super) fn apply(&mut self, curl: *mut c_void, release: &Release) -> bool {
+        if release.viking_context == 0 || text(&release.source) != c"vikingfile" {
+            return true;
+        }
+        let test = unsafe { orbit_backend_test_mode() };
+        let pass;
+        let source = if release.viking_context == PASS {
+            *self = Self::default();
+            let mut value = Secret::EMPTY;
+            pass = saved_pass(&mut value, test);
+            pass.as_ref()
+        } else {
+            let user = browser_user(test);
+            if user != release.viking_user {
+                *self = Self::default();
+                return !release.viking_authenticated;
+            }
+            let key = (release.viking_context, user, test);
+            if self.context != Some(key) {
+                self.source = browser_session(release.viking_context == DIALOG, user, test);
+                self.context = Some(key);
+            }
+            self.source.as_ref()
+        };
+        source.is_some_and(|source| unsafe { copy_scoped_cookies(source, curl) })
+            || !release.viking_authenticated
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn viking_apply_download(curl: *mut c_void, release: *const Release) -> bool {
-    let release = unsafe { &*release };
-    if release.viking_context == 0 || text(&release.source) != c"vikingfile" {
-        return true;
-    }
-    let test = unsafe { orbit_backend_test_mode() };
-    let source = if release.viking_context == PASS {
-        let mut value = Secret::EMPTY;
-        saved_pass(&mut value, test)
-    } else {
-        let user = browser_user(test);
-        if user == release.viking_user {
-            browser_session(release.viking_context == DIALOG, user, test)
-        } else {
-            None
-        }
-    };
-    source.is_some_and(|source| unsafe { copy_scoped_cookies(&source, curl) })
-        || !release.viking_authenticated
+    DownloadCookies::default().apply(curl, unsafe { &*release })
 }
 
 struct Page {

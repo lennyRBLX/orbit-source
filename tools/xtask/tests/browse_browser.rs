@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -16,6 +16,9 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
+
+#[path = "../src/web_bundle.rs"]
+mod web_bundle;
 
 const THUMBNAIL: &str = "/api/v1/art/game-00/thumbnail";
 const KEY_ART: &str = "/api/v1/art/game-00/key-art";
@@ -690,6 +693,39 @@ fn wait(description: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()
     Ok(())
 }
 
+type Assets = Vec<(PathBuf, Vec<u8>)>;
+
+// Each suite process runs against one checkout. Cache only the successful
+// Deno output, leaving profiles, optional artwork and fixture state local.
+fn frontend_assets(source: &Path) -> Result<&'static Assets> {
+    static ASSETS: OnceLock<Assets> = OnceLock::new();
+    static BUILD: Mutex<()> = Mutex::new(());
+    if let Some(assets) = ASSETS.get() {
+        return Ok(assets);
+    }
+    let _guard = BUILD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(assets) = ASSETS.get() {
+        return Ok(assets);
+    }
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().join("assets");
+    let build = web_bundle::bundle(&output, false).current_dir(source).output()?;
+    ensure!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let mut assets = Vec::new();
+    for entry in walkdir::WalkDir::new(&output) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            assets.push((entry.path().strip_prefix(&output)?.to_owned(), fs::read(entry.path())?));
+        }
+    }
+    ensure!(!assets.is_empty(), "Deno generated no browser assets");
+    Ok(ASSETS.get_or_init(|| assets))
+}
+
 fn build_frontend(directory: &Path) -> Result<()> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     fs::copy(source.join("index.html"), directory.join("index.html"))?;
@@ -704,26 +740,12 @@ fn build_frontend(directory: &Path) -> Result<()> {
     for badge in ["ps4.svg", "ps5.svg"] {
         fs::copy(source.join("public/platforms").join(badge), platforms.join(badge))?;
     }
-    let build = Command::new("deno")
-        .current_dir(&source)
-        .args([
-            "bundle",
-            "--frozen",
-            "--platform",
-            "browser",
-            "--unstable-sloppy-imports",
-            "--external=*.woff2",
-            "--code-splitting",
-            "--outdir",
-        ])
-        .arg(directory.join("assets"))
-        .arg("src/main.tsx")
-        .output()?;
-    ensure!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
+    let output = directory.join("assets");
+    for (relative, bytes) in frontend_assets(&source)? {
+        let path = output.join(relative);
+        fs::create_dir_all(path.parent().context("asset destination")?)?;
+        fs::write(path, bytes)?;
+    }
     Ok(())
 }
 
@@ -780,16 +802,15 @@ fn details_keep_open_choices_and_artwork_through_service_and_catalogue_refreshes
     assert_eq!(browser.evaluate(details_unchanged)?, true);
     assert!(browser.text("[data-setting='storage'] strong", "Drive")?);
     fixture.traffic.lock().unwrap().second_drive_free = 1_500_000_000_000;
-    let polls = fixture.inspect(|traffic| traffic.system_polls);
-    wait("system poll after drive space changes", || {
-        Ok(fixture.inspect(|traffic| traffic.system_polls > polls))
-    })?;
+    // Store's inline storage list must update while open. Seeing the new
+    // drive proves both the background poll and its storage request finished.
     browser.click("[data-setting='storage']")?;
     wait("new drive appears in the storage choices", || {
-        browser.text(".game-sheet-storage", "Other drive")
+        browser.text(".game-sheet-downloads .sheet-dropdown", "Other drive")
     })?;
-    assert!(browser.text(".game-sheet-storage [aria-pressed='true']", "Drive")?);
+    assert!(browser.text(".sheet-dropdown [aria-pressed='true']", "Drive")?);
     browser.click(".sheet-back")?;
+    assert_eq!(browser.evaluate("document.activeElement?.dataset.setting")?, "storage");
     browser.focus("[data-setting='source']")?;
     browser.evaluate(r#"window.openSheet = document.querySelector(".game-sheet")"#)?;
     let previous_catalogue_requests = {
@@ -856,11 +877,11 @@ fn download_sources_follow_platform_and_pspkg_edition() -> Result<()> {
         assert_eq!(browser.evaluate("document.querySelectorAll('.release-option').length")?, 1);
         assert!(browser.text(".release-option strong", "Fixture ordinary · PKG")?);
         assert_eq!(
-            browser.evaluate("document.querySelector('.game-sheet-source .pspkg-listing')?.options.length")?,
+            browser.evaluate("document.querySelector('.game-sheet-downloads .sheet-dropdown .pspkg-listing')?.options.length")?,
             2
         );
         assert_eq!(
-            browser.evaluate("document.querySelectorAll('.game-sheet-source .pspkg-fetch').length")?,
+            browser.evaluate("document.querySelectorAll('.game-sheet-downloads .sheet-dropdown .pspkg-fetch').length")?,
             0
         );
         browser.click(".sheet-back")?;
@@ -871,7 +892,7 @@ fn download_sources_follow_platform_and_pspkg_edition() -> Result<()> {
         assert_eq!(browser.evaluate("document.querySelectorAll('.release-option').length")?, 1);
         assert!(browser.text(".release-option strong", "Fixture PS4 · PKG")?);
         assert_eq!(
-            browser.evaluate("document.querySelectorAll('.game-sheet-source .pspkg-fetch').length")?,
+            browser.evaluate("document.querySelectorAll('.game-sheet-downloads .sheet-dropdown .pspkg-fetch').length")?,
             0
         );
         browser.click(".release-option")?;
@@ -1083,6 +1104,14 @@ fn download_sources_follow_platform_and_pspkg_edition() -> Result<()> {
             )
         })?;
         browser.key("\u{E00C}")?;
+        // Do not click the underlying action until About has released it.
+        wait("selected edition ready after About", || {
+            Ok(browser.evaluate(r#"(() => {
+                const fetch = document.querySelector(".hub-actions .pspkg-fetch");
+                return !!fetch && !fetch.disabled && !fetch.closest("[inert]") &&
+                    document.querySelector(".hub-actions .pspkg-listing")?.value === "pspkg-ps5-0-deluxe";
+            })()"#)? == true)
+        })?;
         browser.click(".hub-actions .pspkg-fetch")?;
         wait("fetch selected edition", || {
             Ok(fixture.inspect(|traffic| {
@@ -1106,9 +1135,11 @@ fn download_sources_follow_platform_and_pspkg_edition() -> Result<()> {
             wait("fixture Details", || {
                 browser.text("#product-title", &format!("Fixture Game {index:02}"))
             })?;
+            // The source chooser stays closed, so hydration must not depend on a version request.
             wait("hydrated Details", || {
-                Ok(fixture.inspect(|traffic| traffic.versions.contains(&game_id(index))))
+                Ok(browser.evaluate("document.querySelector('.hub-primary')?.disabled === false")? == true)
             })?;
+            assert!(fixture.inspect(|traffic| !traffic.versions.contains(&game_id(index))));
             wait("single or absent PSPKG listing", || {
                 Ok(
                     browser.evaluate("Boolean(document.querySelector('.hub-actions .pspkg-fetch'))")?
@@ -1291,9 +1322,6 @@ fn browse_and_details_request_only_visible_data() -> Result<()> {
     assert!(browser.text(".hero h1", "Fixture Game 00")?);
     assert!(browser.artwork(tile, 1)?);
     browser.click(".hero .primary")?;
-    wait("current game version", || {
-        Ok(fixture.inspect(|traffic| traffic.versions.contains(&game_id(0))))
-    })?;
     wait("Details key art", || {
         Ok(browser.artwork(banner, 3)? && fixture.inspect(|traffic| {
             traffic.artwork.iter().any(|path| path == KEY_ART)
@@ -1372,13 +1400,19 @@ fn browse_and_details_request_only_visible_data() -> Result<()> {
             1
         );
     });
+    // Opening Details or the download sheet alone needs no latest-version lookup.
     browser.click(".hub-primary")?;
+    assert!(fixture.inspect(|traffic| traffic.versions.is_empty()));
     browser.click("[data-setting=source]")?;
+    wait("current game version", || {
+        Ok(fixture.inspect(|traffic| traffic.versions == [game_id(0)]))
+    })?;
     wait("ordinary file", || {
         browser.text(".release-option", "fixture-1.04.pkg")
     })?;
     assert!(browser.text(".release-option", "v1.04")?);
     browser.key("\u{E00C}")?;
+    assert_eq!(browser.evaluate("document.activeElement?.dataset.setting")?, "source");
     browser.key("\u{E00C}")?;
 
     assert_eq!(

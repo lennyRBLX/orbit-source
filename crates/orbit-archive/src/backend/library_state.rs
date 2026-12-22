@@ -21,6 +21,7 @@ const WORKER_STACK: usize = 1024 * 1024;
 
 #[repr(C)]
 pub(super) struct State {
+    pub(super) inventory_revision: u64,
     pub(super) games: *const Json,
     pub(super) capabilities: *const Json,
     pub(super) storage: *const Json,
@@ -129,6 +130,7 @@ struct Work {
 }
 
 struct Model {
+    inventory_revision: u64,
     cache: Cache,
     work: Work,
     checked: i64,
@@ -146,6 +148,7 @@ impl Default for Model {
         let mut status = [0; 24];
         set(&mut status, b"idle");
         Self {
+            inventory_revision: 0,
             cache: Cache::default(),
             work: Work::default(),
             checked: 0,
@@ -175,8 +178,28 @@ impl Model {
             })
     }
 
+    // Publish under the same Library mutex used by status reads. Polling
+    // changes to the job or the checked time do not invalidate inventory.
+    fn publish_inventory(&mut self, games: Option<Owned>, capabilities: Option<Owned>) {
+        // A failed scan keeps the previous games but can still withdraw capabilities.
+        let games_changed = games.is_some()
+            && !unsafe { json::same_projection(raw(&self.cache.games), raw(&games)) };
+        if games_changed
+            || !unsafe { json::same_projection(raw(&self.cache.capabilities), raw(&capabilities)) }
+        {
+            self.inventory_revision = self.inventory_revision.wrapping_add(1);
+        }
+        if games_changed {
+            self.cache.games = games;
+        }
+        self.cache.capabilities = capabilities;
+    }
+
     fn publish_measured(&mut self, games: Option<Owned>) {
-        self.cache.games = games;
+        if !unsafe { json::same_projection(raw(&self.cache.games), raw(&games)) } {
+            self.inventory_revision = self.inventory_revision.wrapping_add(1);
+            self.cache.games = games;
+        }
         self.checked = wall_time();
         self.updated = self.checked;
         self.work.refreshed = monotonic_seconds();
@@ -231,6 +254,7 @@ unsafe fn copy(field: &mut [c_char], value: *const c_char) {
 unsafe extern "C" fn orbit_library_state_locked() -> State {
     unsafe {
         inspect(|m| State {
+            inventory_revision: m.inventory_revision,
             games: raw(&m.cache.games),
             capabilities: raw(&m.cache.capabilities),
             storage: raw(&m.cache.storage),
@@ -615,8 +639,8 @@ unsafe extern "C" fn orbit_library_worker_inventory_locked(
     unsafe {
         modify(|m| {
             m.checked = wall_time();
-            if let Some(next) = Owned::new(next) {
-                m.cache.games = Some(next);
+            let games = Owned::new(next);
+            if games.is_some() {
                 m.updated = m.checked;
                 m.work.refreshed = monotonic_seconds();
                 copy(&mut m.version, version);
@@ -625,7 +649,7 @@ unsafe extern "C" fn orbit_library_worker_inventory_locked(
                     m.work.storage_attempted = monotonic_seconds();
                 }
             }
-            m.cache.capabilities = Owned::new(capabilities);
+            m.publish_inventory(games, Owned::new(capabilities));
             if answered {
                 orbit_library_worker_package_flags(can_install, can_stream);
             }
@@ -714,6 +738,7 @@ extern "C" fn library_stop() {
     unsafe {
         modify(|m| {
             m.work.started = false;
+            m.inventory_revision = m.inventory_revision.wrapping_add(1);
             m.cache = Cache::default();
         });
     }

@@ -4,9 +4,8 @@ use regex::Regex;
 use reqwest::{Method, blocking::Client};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
@@ -53,6 +52,17 @@ const LONG: &[Config] = &[
 ];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_BUSY_INTERVAL: Duration = Duration::from_secs(2);
+
+// Keep the first two busy polls responsive and preserve the final
+// one-second polling opportunity before the trial deadline.
+fn trial_delay(busy_polls: usize, remaining: Duration) -> Duration {
+    if busy_polls > 2 && remaining > MAX_BUSY_INTERVAL {
+        MAX_BUSY_INTERVAL
+    } else {
+        POLL_INTERVAL.min(remaining)
+    }
+}
 const RESULT_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Parser)]
@@ -138,18 +148,7 @@ fn payload_sha256(path: Option<&Path>) -> Result<Option<String>> {
     let Some(path) = path.or_else(|| fallback.is_file().then_some(fallback)) else {
         return Ok(None);
     };
-    let mut file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut magic = [0; 4];
-    file.read_exact(&mut magic)?;
-    ensure!(
-        &magic == b"\x7fELF",
-        "{} must be an ELF file",
-        path.display()
-    );
-    let mut digest = Sha256::new();
-    digest.update(magic);
-    io::copy(&mut file, &mut digest)?;
-    Ok(Some(format!("{:x}", digest.finalize())))
+    Ok(Some(crate::elf::inspect(path, None, None)?.sha256))
 }
 
 #[derive(Deserialize)]
@@ -282,6 +281,7 @@ impl Console {
             Some(body),
             REQUEST_TIMEOUT,
         )?;
+        let mut busy_polls = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(
@@ -292,7 +292,11 @@ impl Console {
             if let Some(result) = new_result(previous, &status)? {
                 return Ok(result);
             }
-            thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+            busy_polls = if status.busy { busy_polls + 1 } else { 0 };
+            thread::sleep(trial_delay(
+                busy_polls,
+                deadline.saturating_duration_since(Instant::now()),
+            ));
         }
     }
 

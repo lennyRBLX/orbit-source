@@ -100,7 +100,7 @@ impl Drop for Handle {
     }
 }
 
-fn metadata(header: &sys::HeaderDataEx) -> Result<Entry> {
+fn metadata(header: &sys::HeaderDataEx) -> Result<Entry<'static>> {
     if header.flags & (sys::RHDF_SPLITBEFORE | sys::RHDF_SPLITAFTER) != 0 {
         return Err(Failure::Decoder(MULTIPART));
     }
@@ -117,7 +117,7 @@ fn metadata(header: &sys::HeaderDataEx) -> Result<Entry> {
     let directory = header.flags & sys::RHDF_DIRECTORY != 0;
     let size = u64::from(header.unp_size_high) << 32 | u64::from(header.unp_size);
     Ok(Entry {
-        path,
+        path: path.into(),
         directory,
         size_bytes: if directory { 0 } else { size },
         special: header.redir_type != 0
@@ -188,10 +188,11 @@ pub(super) fn decode(file: &File, password: &str, sink: &Sink<'_>, inspect: bool
                 return Err(Failure::Decoder(TOO_MANY));
             }
             let entry = metadata(&header)?;
+            let encrypted = entry.encrypted;
             let included = if listing {
                 let include = sink.check(&entry)?;
                 if !inspect {
-                    checked.push((entry.clone(), include));
+                    checked.push((entry, include));
                 }
                 false
             } else {
@@ -199,12 +200,12 @@ pub(super) fn decode(file: &File, password: &str, sink: &Sink<'_>, inspect: bool
                 if expected != &entry {
                     return Err(Failure::Decoder(DAMAGED));
                 }
+                if *included {
+                    sink.begin(expected)?;
+                }
                 *included
             };
-            if included {
-                sink.begin(&entry)?;
-            }
-            context.writing = included && !entry.directory;
+            context.writing = included && !checked[index].0.directory;
             let action = if context.writing {
                 sys::RAR_TEST
             } else {
@@ -213,7 +214,7 @@ pub(super) fn decode(file: &File, password: &str, sink: &Sink<'_>, inspect: bool
             let result =
                 unsafe { sys::RARProcessFile(archive.0, action, ptr::null_mut(), ptr::null_mut()) };
             context.writing = false;
-            context.check(result, entry.encrypted)?;
+            context.check(result, encrypted)?;
             if included {
                 sink.end()?;
             }

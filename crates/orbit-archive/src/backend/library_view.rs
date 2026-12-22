@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use super::{
     extract::copy_text,
     fs,
+    http_response::Revision,
     json::{self, Json},
     library_projection::{Owned, Row, add, add_text, current_title_id, flag, number, success},
     library_state::State,
@@ -198,7 +199,31 @@ extern "C" fn orbit_library_dismiss(input: *const Json, error: *mut c_char, cap:
     202
 }
 
-fn snapshot(refresh: bool) -> Option<Owned> {
+/// File guards need the last known paths even while a refresh is pending.
+pub(super) fn guarded_game_paths() -> Option<Vec<CString>> {
+    let locked = LibraryLock::acquire();
+    let mut state = locked.state();
+    state.request_if_due(false, false, monotonic_seconds());
+    let mut paths = Vec::new();
+    for game in Row(state.games).rows() {
+        if game.flag(c"installed") != Some(true) && game.flag(c"mounted") != Some(true) {
+            continue;
+        }
+        let path = game.text(c"path");
+        if !path.is_empty() {
+            paths.try_reserve(1).ok()?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(path.to_bytes_with_nul().len())
+                .ok()?;
+            bytes.extend_from_slice(path.to_bytes_with_nul());
+            paths.push(CString::from_vec_with_nul(bytes).ok()?);
+        }
+    }
+    Some(paths)
+}
+
+fn snapshot(refresh: bool, requested: Option<&CStr>) -> Option<Owned> {
     let output = {
         let locked = LibraryLock::acquire();
         let now = monotonic_seconds();
@@ -240,19 +265,21 @@ fn snapshot(refresh: bool) -> Option<Owned> {
             0
         };
         number(entry, c"refreshAfter", retry as f64);
-        for (key, value) in [
-            (c"games", state.games),
-            (c"capabilities", state.capabilities),
-        ] {
-            add(
-                entry,
-                key,
-                if value.is_null() {
-                    Owned::array()?
-                } else {
-                    Row(value).duplicate()?
-                },
-            )?;
+        if Revision::Inventory(state.inventory_revision).include(entry, requested)? {
+            for (key, value) in [
+                (c"games", state.games),
+                (c"capabilities", state.capabilities),
+            ] {
+                add(
+                    entry,
+                    key,
+                    if value.is_null() {
+                        Owned::array()?
+                    } else {
+                        Row(value).duplicate()?
+                    },
+                )?;
+            }
         }
         let action = if state.action.is_null() {
             Owned::null()?
@@ -290,7 +317,12 @@ fn snapshot(refresh: bool) -> Option<Owned> {
 
 #[unsafe(no_mangle)]
 extern "C" fn library_snapshot(refresh: bool) -> *mut Json {
-    snapshot(refresh).map_or(ptr::null_mut(), Owned::into_raw)
+    inventory(refresh, None)
+}
+
+pub(super) fn inventory(refresh: bool, requested: Option<&CStr>) -> *mut Json {
+    snapshot(refresh, if refresh { None } else { requested })
+        .map_or(ptr::null_mut(), Owned::into_raw)
 }
 
 fn storage_snapshot(refresh: bool) -> Option<Owned> {

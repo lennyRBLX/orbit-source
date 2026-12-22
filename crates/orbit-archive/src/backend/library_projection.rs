@@ -15,8 +15,6 @@ pub(super) const LIBRARY_GAMES: usize = 4096;
 const SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 unsafe extern "C" {
-    fn orbit_catalog_view_curated_locked() -> *const Json;
-    fn catalog_archive_game_for_title_locked(title: *const c_char) -> *const Json;
     fn cJSON_CreateBool(flag: c_int) -> *mut Json;
     fn cJSON_CreateNull() -> *mut Json;
     fn cJSON_AddNullToObject(object: *mut Json, key: *const c_char) -> *mut Json;
@@ -309,12 +307,9 @@ fn library_icon(item: *mut Json, game: Row, id: &CStr) {
 pub(super) fn artwork(item: *mut Json, id: &CStr, title: *mut c_char, capacity: usize) {
     let entry = Row(item);
     let icon = entry.text(c"icon");
-    let _orbit = OrbitLock::acquire();
-    let release = unsafe { Row(orbit_catalog_view_curated_locked()) }
-        .rows()
-        .find(|release| release.text(c"titleId") == id)
-        .unwrap_or(Row(ptr::null()));
-    let game = Row(unsafe { catalog_archive_game_for_title_locked(id.as_ptr()) });
+    let orbit = OrbitLock::acquire();
+    let (game, release) = super::catalog_index::artwork_locked(&orbit, id);
+    let (game, release) = (Row(game), Row(release));
     let mut cover = release.text(c"cover");
     let mut fallback = release.text(c"coverFallback");
     let game_id = game.text(c"id");
@@ -675,12 +670,24 @@ unsafe extern "C" fn orbit_library_add_artwork(
 }
 
 pub(super) fn preserve_sizes(next: Row, previous: Row) {
+    // Both inventories stay pinned by LibraryLock. Keep first-match semantics,
+    // including an older row that has no known size.
+    let mut previous_by_key = None;
     for row in next
         .rows()
         .filter(|row| row.text(c"sizeStatus") == c"unknown" && row.flag(c"onDrive") == Some(true))
     {
         let key = row.text(c"sourceKey");
-        if let Some(old) = previous.rows().find(|old| old.text(c"sourceKey") == key) {
+        let index = previous_by_key.get_or_insert_with(|| {
+            let mut index = std::collections::HashMap::new();
+            for old in previous.rows() {
+                // The text is owned by previous, not the transient Row wrapper.
+                let key = unsafe { json::text(old.0, c"sourceKey") };
+                index.entry(key).or_insert(old);
+            }
+            index
+        });
+        if let Some(old) = index.get(key) {
             let bytes = old.member(c"sizeBytes");
             if bytes.number().is_some() {
                 for (field, copy) in [

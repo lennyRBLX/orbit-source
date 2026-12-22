@@ -8,7 +8,7 @@ import { formatNumber, placeName, t, tn } from "../i18n";
 import { chainMessage } from "../Installation";
 import { Artwork, downloadArtwork } from "../Artwork";
 import { downloadFirmwareNote } from "../firmware";
-import { jobActions, jobIdentity, jobStatusWithRemoval, jobTiming, jobVerificationLabel, progressOf, type DownloadView, type JobAction, type JobCommand } from "../jobs";
+import { jobActions, jobIdentity, jobStatusWithRemoval, jobTiming, jobVerificationLabel, progressOf, type DownloadSummary, type DownloadView, type JobAction, type JobCommand } from "../jobs";
 import { CrossbarList, type XbRow } from "./CrossbarList";
 import { Glyph, type GlyphName } from "./Glyph";
 import { Ring } from "./Ring";
@@ -37,6 +37,7 @@ const commandGlyph: Record<JobCommand, GlyphName> = {
 
 export function CrossbarDownloads({
   groups,
+  queue,
   queuePositions,
   view,
   setView,
@@ -57,6 +58,7 @@ export function CrossbarDownloads({
   dialogs,
 }: {
   groups: Record<DownloadView, Job[]>;
+  queue: DownloadSummary;
   queuePositions: ReadonlyMap<string, number>;
   view: DownloadView;
   setView: (view: DownloadView) => void;
@@ -101,7 +103,6 @@ export function CrossbarDownloads({
     const { release, title } = jobIdentity(job, game);
     const drive = drives.find((d) => d.id === job.storageId);
     const { extracting, done, total, percent } = progressOf(job);
-    const actions = jobActions(job, { busy: !!busy, drives, queuePositions, power });
     const status = jobStatusWithRemoval(job);
     const lost = !drive && job.status !== "complete";
     const timing = jobTiming(job, done, total);
@@ -134,9 +135,6 @@ export function CrossbarDownloads({
             .join(" · ");
     const warn = job.status === "error" || lost;
     const moving = job.status !== "queued" && job.status !== "cancelled" && job.status !== "complete" && done > 0;
-    // Store's order: the first action leads, View in Library leads a finished one.
-    const finished = job.status === "complete" && openLibrary;
-    const shown = actions.slice(0, finished ? 1 : 2);
     return {
       key: job.id,
       render: (focused) => (
@@ -174,45 +172,50 @@ export function CrossbarDownloads({
           </span>
         </>
       ),
-      actions: (
-        <>
-          {finished && (
-            <button className="primary" onClick={() => openLibrary(job)}>
-              <Glyph name="books" size={15} stroke={2} />
-              {t("View in Library")}
-            </button>
-          )}
-          {shown.map((a, i) => button(job, a, !finished && i === 0))}
-          {actions.length > shown.length && (
-            <span className="xb-menu-anchor">
-              <button className="xb-more" aria-label={t("More")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
-                <Glyph name="more" size={16} stroke={2} />
+      actions: () => {
+        const actions = jobActions(job, { busy: !!busy, drive, queuePositions, power });
+        const finished = job.status === "complete" && openLibrary;
+        const shown = actions.slice(0, finished ? 1 : 2);
+        return (
+          <>
+            {finished && (
+              <button className="primary" onClick={() => openLibrary(job)}>
+                <Glyph name="books" size={15} stroke={2} />
+                {t("View in Library")}
               </button>
-              {menu && (
-                <span className="xb-menu" role="menu" aria-label={title} data-own-arrows onKeyDown={(e) => menuKeys(e, () => setMenu(false))}>
-                  {/* Every action, as More shows in the design. */}
-                  {actions.map((a, i) => (
-                    <button
-                      key={a.command}
-                      role="menuitem"
-                      autoFocus={i === firstEnabled(actions)}
-                      disabled={a.disabled}
-                      onClick={() => doCommand(job, a.command)}
-                    >
-                      <Glyph name={commandGlyph[a.command]} size={16} stroke={2} />
-                      <span>
-                        <strong>{a.command === "cancel-dialog" && job.status !== "cancelled" ? t("Cancel download") : t(a.label)}</strong>
-                        {a.disabled && a.command === "move-up" && <small>{t("Already first")}</small>}
-                        {a.disabled && a.command === "move-down" && <small>{t("Already last")}</small>}
-                      </span>
-                    </button>
-                  ))}
-                </span>
-              )}
-            </span>
-          )}
-        </>
-      ),
+            )}
+            {shown.map((a, i) => button(job, a, !finished && i === 0))}
+            {actions.length > shown.length && (
+              <span className="xb-menu-anchor">
+                <button className="xb-more" aria-label={t("More")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
+                  <Glyph name="more" size={16} stroke={2} />
+                </button>
+                {menu && (
+                  <span className="xb-menu" role="menu" aria-label={title} data-own-arrows onKeyDown={(e) => menuKeys(e, () => setMenu(false))}>
+                    {/* Every action, as More shows in the design. */}
+                    {actions.map((a, i) => (
+                      <button
+                        key={a.command}
+                        role="menuitem"
+                        autoFocus={i === firstEnabled(actions)}
+                        disabled={a.disabled}
+                        onClick={() => doCommand(job, a.command)}
+                      >
+                        <Glyph name={commandGlyph[a.command]} size={16} stroke={2} />
+                        <span>
+                          <strong>{a.command === "cancel-dialog" && job.status !== "cancelled" ? t("Cancel download") : t(a.label)}</strong>
+                          {a.disabled && a.command === "move-up" && <small>{t("Already first")}</small>}
+                          {a.disabled && a.command === "move-down" && <small>{t("Already last")}</small>}
+                        </span>
+                      </button>
+                    ))}
+                  </span>
+                )}
+              </span>
+            )}
+          </>
+        );
+      },
     };
   };
   const folderRow = (f: (typeof folders)[number]): XbRow => ({
@@ -293,14 +296,12 @@ export function CrossbarDownloads({
               ),
             },
           ];
-  const running = groups.Active.filter((j) => j.status === "downloading");
-  const speed = running.reduce((n, j) => n + (j.speed || 0), 0);
-  const share = running.length ? running.reduce((n, j) => n + progressOf(j).percent, 0) / running.length / 100 : 0;
+  const { speed, mean } = queue;
   const projected = drives.find((d) => d.external) || drives[0];
   // Failed: the download that needs its archive password, as the design's card.
   const locked = view === "Failed" ? list.find((j) => j.canEnterArchivePassword) : undefined;
   const lockedTitle = locked && (locked.title || gameForJob(locked)?.title || locked.filename);
-  const lockedActions = locked ? jobActions(locked, { busy: !!busy, drives, queuePositions, power }) : [];
+  const lockedActions = locked ? jobActions(locked, { busy: !!busy, drive: drives.find(d => d.id === locked.storageId), queuePositions, power }) : [];
   return (
     <section className="xb-page xb-downloads">
       <div className="xb-split">
@@ -335,7 +336,7 @@ export function CrossbarDownloads({
                 <p className="xb-card-line">
                   {speed > 0 && (
                     <span>
-                      <Ring fraction={share} size={26} />
+                      <Ring fraction={mean} size={26} />
                       {`${bytes(speed)}/s`}
                     </span>
                   )}

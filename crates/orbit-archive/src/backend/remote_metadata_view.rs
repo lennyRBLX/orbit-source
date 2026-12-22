@@ -175,11 +175,8 @@ impl Options {
         visible: bool,
     ) {
         self.number += 1;
-        let mut request = cache::cached(route.id(), now);
-        if request.is_none() && unsafe { remote_metadata_option(route) } {
-            request = cache::enqueue(route.id(), now);
-            self.pending = true;
-        }
+        let (request, pending) = cache::lookup_option(route, now);
+        self.pending |= pending;
         if let Some((_, request)) = &request {
             snapshot(views, route, request, text(&selected.remote_group), visible);
         }

@@ -32,7 +32,6 @@ pub(super) struct Finish {
     pub(super) route: *const Release,
     pub(super) response: *mut Response,
     pub(super) writer: *mut *mut c_void,
-    pub(super) headers: *mut c_void,
     pub(super) fd: c_int,
     pub(super) dir: c_int,
     pub(super) note: *const c_char,
@@ -71,7 +70,6 @@ struct State {
 }
 
 unsafe extern "C" {
-    fn curl_slist_free_all(list: *mut c_void);
     fn orbit_transfer_controlled(transfer: *mut Transfer) -> bool;
     fn orbit_transfer_forget_storage(transfer: *mut Transfer);
     fn orbit_transfer_finish_state_locked(job: *mut Job) -> State;
@@ -133,7 +131,6 @@ impl Finish {
 
     fn cleanup(&mut self) {
         unsafe {
-            curl_slist_free_all(self.headers);
             if !(*self.writer).is_null() {
                 let response = &mut *self.response;
                 if transfer_writer_finish(

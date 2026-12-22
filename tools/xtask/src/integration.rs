@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -106,22 +106,23 @@ impl BigStream {
         }
     }
 }
-/// `/big.pkg`'s bytes from `next` up to `end`, made as they are sent.
-struct BigBody {
+/// Generate the selected range from absolute offsets as the socket drains.
+struct GeneratedBody {
     next: usize,
     end: usize,
+    byte: fn(usize) -> u8,
 }
-impl std::io::Read for BigBody {
+impl std::io::Read for GeneratedBody {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let length = out.len().min(self.end - self.next);
         for (i, byte) in out[..length].iter_mut().enumerate() {
-            *byte = big_byte(self.next + i);
+            *byte = (self.byte)(self.next + i);
         }
         self.next += length;
         Ok(length)
     }
 }
-fn big_response(req: &Request, length: usize) -> Response<BigBody> {
+fn big_response(req: &Request, length: usize) -> Response<GeneratedBody> {
     let (mut first, mut last, mut status) = (0, length - 1, 200);
     if let Some((a, b)) = req
         .headers()
@@ -145,7 +146,7 @@ fn big_response(req: &Request, length: usize) -> Response<BigBody> {
             Header::from_bytes("Content-Range", format!("bytes {first}-{last}/{length}")).unwrap(),
         );
     }
-    let body = BigBody { next: first, end: last + 1 };
+    let body = GeneratedBody { next: first, end: last + 1, byte: big_byte };
     Response::new(StatusCode(status), headers, body, Some(last + 1 - first), None)
         .with_chunked_threshold(usize::MAX)
 }
@@ -157,14 +158,20 @@ fn big_byte(offset: usize) -> u8 {
 }
 struct Reply {
     code: u16,
-    data: Vec<u8>,
+    data: Box<dyn Read + Send>,
+    length: usize,
     headers: Vec<(String, String)>,
 }
 impl Reply {
     fn body(code: u16, data: impl Into<Vec<u8>>) -> Self {
+        let data = data.into();
+        Self::reader(code, data.len(), Cursor::new(data))
+    }
+    fn reader(code: u16, length: usize, data: impl Read + Send + 'static) -> Self {
         Self {
             code,
-            data: data.into(),
+            length,
+            data: Box::new(data),
             headers: Vec::new(),
         }
     }
@@ -218,17 +225,24 @@ impl Provider {
                 Reply::body(404, Vec::new()).header("Set-Cookie", "fixture-art=ignored; Path=/")
             );
         }
+        let generated;
         let data = match path {
             "/parallel.pkg" => None,
-            "/image.zip" => Some(self.archive.clone()),
-            "/protected.zip" => Some(self.protected_archive.clone()),
-            "/remote-image" => Some(self.ufs.clone()),
+            "/image.zip" => Some(&self.archive),
+            "/protected.zip" => Some(&self.protected_archive),
+            "/remote-image" => Some(&self.ufs),
             "/game.pkg" | "/disc.ffpkg" | "/part.bin" | "/replacement.bin"
-            | "/pspkg-provider/vikingfile.com/d/TESTTOKEN/provider.pkg" => Some(package()),
-            _ if path == format!("/orbit-package/{}.pkg", "f".repeat(64)) => Some(package()),
+            | "/pspkg-provider/vikingfile.com/d/TESTTOKEN/provider.pkg" => {
+                generated = package();
+                Some(&generated)
+            }
+            _ if path == format!("/orbit-package/{}.pkg", "f".repeat(64)) => {
+                generated = package();
+                Some(&generated)
+            }
             _ => return Ok(Reply::body(404, Vec::new())),
         };
-        let length = data.as_ref().map_or(PARALLEL_BYTES, Vec::len);
+        let length = data.map_or(PARALLEL_BYTES, Vec::len);
         let mut first = 0;
         let mut last = length - 1;
         let mut status = 200;
@@ -251,15 +265,19 @@ impl Provider {
         if first > last {
             return Ok(Reply::body(416, Vec::new()));
         }
-        let bytes = if let Some(data) = data {
-            data[first..=last].to_vec()
+        let reply = if let Some(data) = data {
+            Reply::body(status, &data[first..=last])
         } else {
             if status == 206 && first < last {
                 self.parallel_ranges.push((first, last));
             }
-            (first..=last).map(parallel_byte).collect()
+            Reply::reader(status, last + 1 - first, GeneratedBody {
+                next: first,
+                end: last + 1,
+                byte: parallel_byte,
+            })
         };
-        let mut reply = Reply::body(status, bytes)
+        let mut reply = reply
             .header("Content-Type", "application/octet-stream")
             .header("ETag", "\"file\"");
         if status == 206 {
@@ -455,8 +473,9 @@ impl Fixture {
                     state.lock().unwrap().get(&req)
                 };
                 let reply = result.unwrap_or_else(|e| Reply::body(500, e.to_string()));
-                let mut response = Response::from_data(reply.data)
-                    .with_status_code(StatusCode(reply.code))
+                let mut response = Response::new(
+                    StatusCode(reply.code), Vec::new(), reply.data, Some(reply.length), None,
+                )
                     .with_chunked_threshold(usize::MAX);
                 for (k, v) in reply.headers {
                     response.add_header(Header::from_bytes(k, v).unwrap());
@@ -744,19 +763,21 @@ fn check_parallel_download(service: &Service, fixture: &Fixture, home: &Path) ->
         Ok(Some(id))
     })?;
     wait(|| service.job(&id, "complete"))?;
-    let ranges = &fixture.provider.lock().unwrap().parallel_ranges;
-    ensure!(
-        ranges.len() > 1,
-        "expected multiple range requests, saw {ranges:?}"
-    );
-    let data = fs::read(home.join("parallel.pkg"))?;
-    ensure!(data.len() == PARALLEL_BYTES);
-    ensure!(
-        data.into_iter()
-            .enumerate()
-            .all(|(offset, actual)| actual == parallel_byte(offset)),
-        "parallel response bytes were written out of order"
-    );
+    let ranges = fixture.provider.lock().unwrap().parallel_ranges.len();
+    ensure!(ranges > 1, "expected multiple range requests, saw {ranges}");
+    let mut file = fs::File::open(home.join("parallel.pkg"))?;
+    let mut buf = [0; 64 * 1024];
+    let mut offset = 0;
+    while offset < PARALLEL_BYTES {
+        let size = buf.len().min(PARALLEL_BYTES - offset);
+        file.read_exact(&mut buf[..size])?;
+        ensure!(
+            buf[..size].iter().enumerate().all(|(i, &byte)| byte == parallel_byte(offset+i)),
+            "parallel response bytes were written out of order"
+        );
+        offset += size;
+    }
+    ensure!(file.read(&mut buf[..1])? == 0, "unexpected trailing parallel response bytes");
     Ok(())
 }
 
@@ -1446,9 +1467,14 @@ pub fn icons() -> Result<()> {
     }
     let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
     let service = Service::start(dir, &fixture, port, true)?;
-    let system = service.call("/system", None)?;
-    ensure!(system["receiveSocketBuffer"].as_u64().unwrap_or_default() > 0);
+    // Check the recovered listener without expanding every activity poll.
     let diagnostics = service.call("/diagnostics", None)?;
+    ensure!(
+        diagnostics["receiveSocketBuffer"]
+            .as_u64()
+            .unwrap_or_default()
+            > 0
+    );
     let events = diagnostics["events"]
         .as_array()
         .context("missing HTTP lifecycle diagnostics")?;

@@ -7,7 +7,7 @@ use super::{
     extract::copy_text,
     json::{self, Json},
     library_projection::{Owned, Row},
-    transfer_curl::{Easy, LoopbackPost, ResponseBody, error_string, loopback_post},
+    transfer_curl::{Easy, LoopbackPost, ResponseBody, WorkerHandle, error_string, loopback_post},
 };
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
@@ -204,6 +204,40 @@ pub(super) unsafe extern "C" fn shadowmount_request(
     };
     unsafe {
         shadowmount_request_with_handle(easy.ptr(), port, route, body, bytes, error, capacity)
+    }
+}
+
+/// Reuse only read-only status calls on one serial worker and one port.
+/// Submissions and cancellation keep their independent, one-shot requests.
+#[derive(Default)]
+pub(super) struct Reader(WorkerHandle<c_int>);
+
+impl Reader {
+    pub(super) fn request(
+        &mut self,
+        port: c_int,
+        route: &CStr,
+        body: &CStr,
+        error: Option<&mut [c_char]>,
+    ) -> Option<Owned> {
+        let (error, capacity) = error.map_or((ptr::null_mut(), 0), |buffer| {
+            (buffer.as_mut_ptr(), buffer.len())
+        });
+        self.0.send(port, |easy| {
+            let reply = Owned::new(unsafe {
+                shadowmount_request_with_handle(
+                    easy.ptr(),
+                    port,
+                    route.as_ptr(),
+                    body.as_ptr(),
+                    0,
+                    error,
+                    capacity,
+                )
+            });
+            let keep = reply.is_some();
+            (reply, keep)
+        })?
     }
 }
 

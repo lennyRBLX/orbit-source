@@ -10,7 +10,7 @@ use super::{
     library_state::Snapshot,
     library_view::{LibraryLock, monotonic_seconds},
     release::text,
-    shadowmount_transport::request,
+    shadowmount_transport::Reader,
 };
 
 const INVENTORY_GAP: i64 = 30;
@@ -195,8 +195,10 @@ fn next_task() -> Option<Task> {
     }
 }
 
-fn version(port: c_int) -> Option<Owned> {
-    request(port, c"version", c"{}", None).filter(|row| success(row.row()))
+fn version(reader: &mut Reader, port: c_int) -> Option<Owned> {
+    reader
+        .request(port, c"version", c"{}", None)
+        .filter(|row| success(row.row()))
 }
 
 fn publish_package_caps(caps: Row) {
@@ -213,8 +215,12 @@ fn publish_package_caps(caps: Row) {
 /// slow reply doesn't turn a link installation into a full download. Returns
 /// whether it answered.
 pub(super) fn refresh_package_caps() -> bool {
+    refresh_caps(&mut Reader::default())
+}
+
+fn refresh_caps(reader: &mut Reader) -> bool {
     let port = unsafe { shadowmount_port() };
-    let Some(reply) = version(port) else {
+    let Some(reply) = version(reader, port) else {
         return false;
     };
     let row = reply.row();
@@ -231,12 +237,12 @@ pub(super) fn refresh_package_caps() -> bool {
     true
 }
 
-fn refresh_storage(capacity: bool, track_job: bool) {
+fn refresh_storage(reader: &mut Reader, capacity: bool, track_job: bool) {
     if capacity {
-        library_refresh::read_storage(unsafe { shadowmount_port() });
+        library_refresh::read_storage(reader, unsafe { shadowmount_port() });
     }
     if track_job {
-        library_refresh::read_job(unsafe { shadowmount_port() });
+        library_refresh::read_job(reader, unsafe { shadowmount_port() });
     }
     let _lock = LibraryLock::acquire();
     const UNSUPPORTED: &CStr = /* i18n */
@@ -244,7 +250,7 @@ fn refresh_storage(capacity: bool, track_job: bool) {
     unsafe { orbit_library_worker_finish_storage_locked(capacity, UNSUPPORTED.as_ptr()) };
 }
 
-fn inventory(boot_versions_requested: &mut bool) {
+fn inventory(reader: &mut Reader, boot_versions_requested: &mut bool) {
     const DISABLED: &CStr = /* i18n */
         c"Run ShadowMount with its local HTTP API enabled to see installed games and games on your drives.";
     const UNSUPPORTED: &CStr = /* i18n */
@@ -258,7 +264,7 @@ fn inventory(boot_versions_requested: &mut bool) {
     let mut capabilities = None;
     let mut detail = [0; 256];
     let port = unsafe { shadowmount_port() };
-    let version = version(port);
+    let version = version(reader, port);
     let version_row = version.as_ref().map(Owned::row);
     if let Some(version_row) = version_row.as_ref() {
         if version_row.member(c"api_version").number() == Some(1.0) {
@@ -271,7 +277,7 @@ fn inventory(boot_versions_requested: &mut bool) {
                 Owned::array()
             };
             version_text = version_row.text(c"shadowmount_version");
-            let response = request(
+            let response = reader.request(
                 port,
                 c"games",
                 c"{\"include_size\":false}",
@@ -330,21 +336,22 @@ fn inventory(boot_versions_requested: &mut bool) {
 }
 
 pub(super) fn run() {
+    let mut reader = Reader::default();
     let mut boot_versions_requested = false;
     while let Some(task) = next_task() {
         match task {
             Task::Command(input) => unsafe { orbit_library_worker_execute_command(input.ptr()) },
-            Task::PollJob => library_refresh::read_job(unsafe { shadowmount_port() }),
-            Task::Inventory => inventory(&mut boot_versions_requested),
+            Task::PollJob => library_refresh::read_job(&mut reader, unsafe { shadowmount_port() }),
+            Task::Inventory => inventory(&mut reader, &mut boot_versions_requested),
             Task::Storage {
                 capacity,
                 track_job,
-            } => refresh_storage(capacity, track_job),
+            } => refresh_storage(&mut reader, capacity, track_job),
             Task::Packages => {
-                refresh_package_caps();
+                refresh_caps(&mut reader);
             }
             Task::Scan => library_refresh::scan(),
-            Task::Measure => library_refresh::measure(),
+            Task::Measure => library_refresh::measure(&mut reader),
             Task::Drives => library_refresh::check_drives(),
         }
     }

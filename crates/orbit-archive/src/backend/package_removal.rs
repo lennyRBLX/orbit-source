@@ -1,5 +1,5 @@
 use std::{
-    ffi::{CStr, c_char, c_int},
+    ffi::{CStr, CString, c_char, c_int},
     ptr,
 };
 
@@ -42,18 +42,40 @@ unsafe extern "C" fn orbit_packages_registered_source(
     })
 }
 
+fn installing(lock: &Lock) -> impl Iterator<Item = CString> + '_ {
+    records(lock.state().receipts).flat_map(|record| {
+        array(record, c"packages")
+            .filter(|&item| in_flight(item))
+            .map(move |item| receipt_path_with_cap(record, text(item, c"filename"), 2400))
+    })
+}
+
+/// Listings may reuse one snapshot. Actions still check receipts under a live lock.
+pub(in crate::backend) struct Installing(Vec<CString>);
+
+impl Installing {
+    pub(in crate::backend) fn snapshot() -> Option<Self> {
+        let lock = Lock::acquire();
+        let mut paths = Vec::new();
+        for path in installing(&lock) {
+            paths.try_reserve(1).ok()?;
+            paths.push(path);
+        }
+        Some(Self(paths))
+    }
+
+    pub(in crate::backend) fn busy(&self, path: &CStr) -> bool {
+        self.0
+            .iter()
+            .any(|target| below(target.to_bytes(), path.to_bytes()))
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn packages_path_busy(path: *const c_char) -> bool {
     let path = unsafe { CStr::from_ptr(path) }.to_bytes();
     let lock = Lock::acquire();
-    records(lock.state().receipts).any(|record| {
-        array(record, c"packages")
-            .filter(|&item| in_flight(item))
-            .any(|item| {
-                let target = receipt_path_with_cap(record, text(item, c"filename"), 2400);
-                below(target.to_bytes(), path)
-            })
-    })
+    installing(&lock).any(|target| below(target.to_bytes(), path))
 }
 
 struct Removal<'a> {
@@ -68,6 +90,7 @@ impl Drop for Removal<'_> {
             let lock = Lock::acquire();
             if let Some(record) = record_by_origin(lock.state().receipts, self.origin) {
                 remove(record, c"removingFiles");
+                super::history_changed();
             }
         }
     }
@@ -87,6 +110,7 @@ fn claim(origin: &CStr, deleting: bool) -> Option<Removal<'_>> {
     let snapshot = Document::copy(record)?;
     if deleting {
         remove(record, c"removingFiles");
+        super::history_changed();
         let flag = unsafe { json::cJSON_AddBoolToObject(record, c"removingFiles".as_ptr(), 1) };
         if flag.is_null() {
             return None;

@@ -263,6 +263,17 @@ fn initialize() -> bool {
     true
 }
 
+// Published once before the listener starts. Readers may hold other locks,
+// including the Library mutex, and must not acquire OrbitLock here.
+static INSTANCE_ID: std::sync::OnceLock<[c_char; 33]> = std::sync::OnceLock::new();
+
+pub(super) fn instance_id() -> Option<&'static str> {
+    super::release::text(INSTANCE_ID.get()?)
+        .to_str()
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
 fn pairing(config: &ServiceConfig) -> CString {
     stage(c"process-identity", c"started", 0);
     if unsafe { orbit_service_identity() } {
@@ -279,6 +290,7 @@ fn pairing(config: &ServiceConfig) -> CString {
     let value = unsafe { libc::strtoul(random.as_ptr(), ptr::null_mut(), 16) };
     let code = CString::new(format!("{:06}", value % 1_000_000)).expect("decimal pairing code");
     unsafe { orbit_service_pairing(instance.as_ptr(), code.as_ptr()) };
+    let _ = INSTANCE_ID.set(instance);
 
     let mode = if config.desktop {
         "DESKTOP PREVIEW (game transfers disabled)"

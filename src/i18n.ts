@@ -80,6 +80,40 @@ let current: Language = "en";
 let table: Catalogue = {};
 let plurals = new Intl.PluralRules("en");
 let numbers = new Intl.NumberFormat("en");
+const numberFormats = new Map<string, Intl.NumberFormat>();
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+const numberOptions = new Set(["style", "unit", "unitDisplay", "minimumFractionDigits", "maximumFractionDigits"]);
+const dateOptions = new Set(["dateStyle", "timeStyle", "timeZone", "year", "month", "day", "hour", "minute"]);
+
+// Cache the plain option sets used by the UI. Leave other Intl options and
+// custom prototypes to the platform, including its normal validation errors.
+function formatKey(options: object, allowed: Set<string>) {
+  if (Object.getPrototypeOf(options) !== Object.prototype) return;
+  const keys = Object.getOwnPropertyNames(options);
+  if (keys.some(key => !allowed.has(key))) return;
+  return JSON.stringify(options, keys.sort());
+}
+
+function cachedFormat<T>(cache: Map<string, T>, key: string | undefined, create: () => T) {
+  if (key === undefined) return create();
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const formatter = create();
+  if (cache.size >= 16) cache.delete(cache.keys().next().value!);
+  cache.set(key, formatter);
+  return formatter;
+}
+
+// Check the system zone once per synchronous render, even on browsers that
+// don't expose a time-zone change event. UTC catalogue dates skip this probe.
+let localZone: string | undefined;
+function systemZone() {
+  if (!localZone) {
+    localZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    queueMicrotask(() => { localZone = undefined; });
+  }
+  return localZone;
+}
 
 function known(code: string | null | undefined): Language | undefined {
   return languages.find((language) => language.code === code)?.code;
@@ -138,6 +172,9 @@ export function applyCatalogue(code: Language, catalogue: Catalogue) {
   current = code;
   plurals = new Intl.PluralRules(code);
   numbers = new Intl.NumberFormat(locale(code));
+  numberFormats.clear();
+  dateFormats.clear();
+  localZone = undefined;
 }
 
 // Called once before the first render.
@@ -202,16 +239,18 @@ export function formatNumber(
   value: number,
   options?: Intl.NumberFormatOptions,
 ) {
-  return options
-    ? new Intl.NumberFormat(locale(current), options).format(value)
-    : numbers.format(value);
+  if (!options) return numbers.format(value);
+  return cachedFormat(numberFormats, formatKey(options, numberOptions),
+    () => new Intl.NumberFormat(locale(current), options)).format(value);
 }
 
 export function formatDate(
   value: Date | number,
   options?: Intl.DateTimeFormatOptions,
 ) {
-  return new Intl.DateTimeFormat(locale(current), options).format(value);
+  const key = formatKey(options ?? {}, dateOptions);
+  return cachedFormat(dateFormats, key === undefined ? undefined : (options?.timeZone ?? systemZone()) + key,
+    () => new Intl.DateTimeFormat(locale(current), options)).format(value);
 }
 
 // Catalogue genres combine names: "Adventure / Action".

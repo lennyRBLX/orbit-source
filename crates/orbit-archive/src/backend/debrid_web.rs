@@ -1,8 +1,9 @@
 //! TorBox web-download metadata and verified file handoff.
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_int, c_uint, c_void},
     ptr,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
 };
 
 use libc::time_t;
@@ -176,16 +177,134 @@ impl Page {
     }
 }
 
-struct CachedPage {
-    revision: c_uint,
-    expires: time_t,
-    page: Page,
+// Charge the owned strings as well as spare row capacity. Pages larger
+// than the cache can still be read and handed to concurrent waiters.
+const PAGE_BYTES: usize = 1024 * 1024;
+const PAGE_LIMIT: usize = 16;
+
+impl Page {
+    fn retained(&self) -> usize {
+        let mut bytes = size_of::<Self>() + self.rows.capacity() * size_of::<Summary>();
+        for row in &self.rows {
+            bytes += row.url.as_bytes_with_nul().len();
+            if let SummaryFile::File(file) = &row.file {
+                bytes += file.name.as_bytes_with_nul().len();
+            }
+        }
+        bytes
+    }
 }
 
-static CACHE: Mutex<Option<CachedPage>> = Mutex::new(None);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageKey {
+    revision: c_uint,
+    offset: usize,
+}
+
+struct CachedPage {
+    key: PageKey,
+    expires: time_t,
+    bytes: usize,
+    page: Arc<Page>,
+}
+
+type PageResult = (Option<Arc<Page>>, time_t);
+
+struct Reading {
+    // Detail reads share the request limit, never a page or a result.
+    key: Option<PageKey>,
+    result: OnceLock<PageResult>,
+}
+
+struct Pages {
+    ready: VecDeque<CachedPage>,
+    reading: Option<Arc<Reading>>,
+}
+
+struct PageCache {
+    pages: Mutex<Pages>,
+    changed: Condvar,
+}
+
+impl PageCache {
+    const fn new() -> Self {
+        Self {
+            pages: Mutex::new(Pages {
+                ready: VecDeque::new(),
+                reading: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    // None elects this caller to read. Only page misses and details wait,
+    // so a first-page hit can proceed during a slow account scan.
+    fn begin(&self, key: Option<PageKey>) -> Option<PageResult> {
+        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(key) = key
+                && let Some(hit) = pages
+                    .ready
+                    .iter()
+                    .find(|p| p.key == key && p.expires > now())
+            {
+                return Some((Some(Arc::clone(&hit.page)), 0));
+            }
+            let Some(active) = pages.reading.clone() else {
+                pages.reading = Some(Arc::new(Reading {
+                    key,
+                    result: OnceLock::new(),
+                }));
+                return None;
+            };
+            while active.result.get().is_none() {
+                pages = self
+                    .changed
+                    .wait(pages)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if key.is_some() && active.key == key {
+                return active.result.get().cloned();
+            }
+        }
+    }
+
+    fn finish(&self, page: Option<Arc<Page>>, retry: time_t) {
+        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = pages.reading.take().expect("account reader");
+        if let (Some(key), Some(page)) = (active.key, &page) {
+            let now = now();
+            let bytes = page.retained();
+            pages
+                .ready
+                .retain(|p| p.key.revision == key.revision && p.expires > now);
+            if bytes <= PAGE_BYTES {
+                let mut total = bytes + pages.ready.iter().map(|entry| entry.bytes).sum::<usize>();
+                while pages.ready.len() >= PAGE_LIMIT || total > PAGE_BYTES {
+                    total -= pages.ready.pop_front().expect("cached page").bytes;
+                }
+                pages.ready.push_back(CachedPage {
+                    key,
+                    expires: now.saturating_add(CACHE_TTL),
+                    bytes,
+                    page: Arc::clone(page),
+                });
+            }
+        }
+        let _ = active.result.set((page, retry));
+        self.changed.notify_all();
+    }
+}
+
+static CACHE: PageCache = PageCache::new();
 
 pub(super) fn clear_cache() {
-    *CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    CACHE
+        .pages
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ready
+        .clear();
 }
 
 struct Lookup<'a> {
@@ -246,28 +365,76 @@ impl Lookup<'_> {
         }
     }
 
-    fn account_size(&mut self, release: &Release, url: &CStr, revision: c_uint) -> Option<i64> {
-        let mut cached = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    fn allowed(&mut self, release: &Release, revision: c_uint) -> bool {
         if halted(ptr::null_mut()) {
-            return None;
+            return false;
         }
-        if cached
-            .as_ref()
-            .is_none_or(|page| page.revision != revision || now() >= page.expires)
-        {
-            *cached = self.page(0).map(|page| CachedPage {
-                revision,
-                expires: now().saturating_add(CACHE_TTL),
-                page,
-            });
+        let _lock = OrbitLock::acquire();
+        if revision != debrid_cache_revision_locked(release) {
+            return false;
         }
-        let first = &cached.as_ref()?.page;
-        let (mut offset, mut following) = (0usize, None);
-        loop {
-            let page = following.as_ref().unwrap_or(first);
+        self.retry = self.retry.max(cache_backoff());
+        if self.retry <= now() {
+            self.retry = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_read(
+        &mut self,
+        release: &Release,
+        revision: c_uint,
+        page: Option<Arc<Page>>,
+    ) -> bool {
+        // Publish backoff and check the revision before waking the next reader.
+        let _lock = OrbitLock::acquire();
+        let current = revision == debrid_cache_revision_locked(release);
+        if current {
+            orbit_debrid_cache_retry_locked(self.retry);
+            CACHE.finish(page, self.retry);
+        } else {
+            CACHE.finish(None, 0);
+        }
+        current
+    }
+
+    fn account_page(&mut self, release: &Release, key: PageKey) -> Option<Arc<Page>> {
+        if let Some((page, retry)) = CACHE.begin(Some(key)) {
+            self.retry = retry;
+            return page;
+        }
+        let page = if self.allowed(release, key.revision) {
+            self.page(key.offset).map(Arc::new)
+        } else {
+            None
+        };
+        if self.finish_read(release, key.revision, page.clone()) {
+            page
+        } else {
+            None
+        }
+    }
+
+    fn account_size(&mut self, release: &Release, url: &CStr, revision: c_uint) -> Option<i64> {
+        let mut offset = 0;
+        while self.allowed(release, revision) {
+            let page = self.account_page(release, PageKey { revision, offset })?;
             for row in page.rows.iter().filter(|row| row.url == url) {
                 let size = match &row.file {
-                    SummaryFile::Detail(id) => self.detail(release, url, *id),
+                    SummaryFile::Detail(id) => {
+                        let _ = CACHE.begin(None);
+                        let size = if self.allowed(release, revision) {
+                            self.detail(release, url, *id)
+                        } else {
+                            None
+                        };
+                        if !self.finish_read(release, revision, None) {
+                            return None;
+                        }
+                        size
+                    }
                     SummaryFile::File(file) => file.metadata_size(release),
                 };
                 if size.is_some() || self.retry != 0 {
@@ -278,8 +445,8 @@ impl Lookup<'_> {
                 return None;
             }
             offset = offset.checked_add(page.count)?;
-            following = Some(self.page(offset)?);
         }
+        None
     }
 }
 
@@ -488,5 +655,43 @@ mod tests {
             file(c"Game.rar.001", release.size).metadata_size(&release),
             None
         );
+
+        // A later page may load while an earlier hit is served. A failed
+        // read releases its slot and a different account never sees the page.
+        let cache = PageCache::new();
+        let first = PageKey {
+            revision: 1,
+            offset: 0,
+        };
+        let second = PageKey {
+            offset: PAGE_SIZE,
+            ..first
+        };
+        let page = Arc::new(Page {
+            rows: vec![Summary {
+                url: c"https://example.org/Game.pkg".to_owned(),
+                file: SummaryFile::Detail(42),
+            }],
+            count: PAGE_SIZE,
+        });
+        assert!(cache.begin(Some(first)).is_none());
+        cache.finish(Some(page.clone()), 0);
+        assert!(cache.begin(Some(second)).is_none());
+        let hit = cache.begin(Some(first)).unwrap().0.unwrap();
+        assert!(Arc::ptr_eq(&page, &hit));
+        assert_eq!(hit.count, PAGE_SIZE);
+        cache.finish(None, 0);
+        assert!(cache.begin(Some(second)).is_none());
+        cache.finish(Some(page.clone()), 0);
+        assert!(cache.begin(Some(second)).is_some());
+        assert!(
+            cache
+                .begin(Some(PageKey {
+                    revision: 2,
+                    ..first
+                }))
+                .is_none()
+        );
+        cache.finish(None, 0);
     }
 }

@@ -233,8 +233,12 @@ fn save(path: &Path, report: &Value, new_report: bool) -> Result<()> {
     fs::create_dir_all(parent)?;
     validate_output(path)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temporary, report)?;
-    writeln!(temporary)?;
+    {
+        let mut out = std::io::BufWriter::new(&mut temporary);
+        serde_json::to_writer_pretty(&mut out, report)?;
+        writeln!(out)?;
+        out.flush()?;
+    }
     if new_report {
         temporary.persist_noclobber(path)
     } else {
@@ -251,29 +255,59 @@ fn scan(
     output: &Path,
     new_report: bool,
 ) -> Result<bool> {
-    let done: HashSet<u64> = report["results"]
+    let mut present = HashSet::new();
+    let mut done = HashSet::new();
+    for row in report["results"]
         .as_array()
         .context("Report results must be an array")?
-        .iter()
-        .filter(|row| {
-            matches!(
+    {
+        if let Some(id) = row["archiveId"].as_u64() {
+            present.insert(id);
+            if matches!(
                 row["status"].as_str(),
                 Some("candidate" | "no_provider_links" | "missing")
-            )
-        })
-        .filter_map(|row| row["archiveId"].as_u64())
-        .collect();
+            ) {
+                done.insert(id);
+            }
+        }
+    }
     report["status"] = json!("running");
     report["resumedAt"] = json!(now());
     save(output, report, new_report)?;
+    // Only local captures can be replayed after interruption. Report
+    // progress after its checkpoint, including on a stop or read error.
+    let batch = if matches!(reader, Reader::Captures(_)) {
+        16
+    } else {
+        1
+    };
+    let mut pending = Vec::new();
+    let checkpoint = |report: &Value, pending: &mut Vec<Value>| -> Result<()> {
+        save(output, report, false)?;
+        let mut stdout = std::io::stdout().lock();
+        for progress in pending.drain(..) {
+            writeln!(stdout, "{progress}")?;
+        }
+        Ok(stdout.flush()?)
+    };
     for id in ids.iter().copied().filter(|id| !done.contains(id)) {
-        let result = match reader {
-            Reader::Captures(reader) => reader.get(id)?,
-            Reader::Http(reader) => reader.get(id),
+        let fetched = match reader {
+            Reader::Captures(reader) => reader.get(id),
+            Reader::Http(reader) => Ok(reader.get(id)),
         };
-        let status = result["status"]
-            .as_str()
-            .context("Archive result has no status")?;
+        let result = match fetched.and_then(|row| {
+            ensure!(row["status"].is_string(), "Archive result has no status");
+            Ok(row)
+        }) {
+            Ok(row) => row,
+            Err(error) => {
+                if !pending.is_empty() {
+                    checkpoint(report, &mut pending)?;
+                }
+                return Err(error);
+            }
+        };
+        let status = &result["status"];
         let stop = result["stop"] == true;
         let progress = json!({
             "archiveId": id, "status": status,
@@ -283,20 +317,23 @@ fn scan(
         let rows = report["results"]
             .as_array_mut()
             .context("Report results must be an array")?;
-        rows.retain(|row| row["archiveId"] != id);
+        if !present.insert(id) {
+            rows.retain(|row| row["archiveId"] != id);
+        }
         rows.push(result);
         report["status"] = json!(if stop { "stopped" } else { "running" });
         report["updatedAt"] = json!(now());
-        save(output, report, false)?;
-        println!("{progress}");
-        std::io::stdout().flush()?;
+        pending.push(progress);
+        if stop || pending.len() == batch {
+            checkpoint(report, &mut pending)?;
+        }
         if stop {
             return Ok(false);
         }
     }
     report["status"] = json!("complete");
     report["finishedAt"] = json!(now());
-    save(output, report, false)?;
+    checkpoint(report, &mut pending)?;
     Ok(true)
 }
 

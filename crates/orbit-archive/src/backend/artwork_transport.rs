@@ -37,16 +37,32 @@ impl Body {
             return true;
         }
         let offset = self.0.len();
-        let extra = bytes.len() + if offset == 0 { HEADER } else { 0 };
-        if bytes.len() > MAX_BYTES - self.bytes().len() || self.0.try_reserve_exact(extra).is_err()
-        {
+        let Some(required) = offset.max(HEADER).checked_add(bytes.len()) else {
             return false;
+        };
+        if required > HEADER + MAX_BYTES {
+            return false;
+        }
+        let capacity = self.capacity();
+        if required > capacity {
+            let target = capacity
+                .saturating_add(capacity / 2)
+                .clamp(required, HEADER + MAX_BYTES);
+            if self.0.try_reserve_exact(target - offset).is_err()
+                && (target == required || self.0.try_reserve_exact(required - offset).is_err())
+            {
+                return false;
+            }
         }
         if offset == 0 {
             self.0.resize(HEADER, 0);
         }
         self.0.extend_from_slice(bytes);
         true
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.0.capacity()
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
@@ -293,5 +309,22 @@ mod tests {
         );
         assert_eq!(sniff(b"\x00\x00\x00\x15ftypmif1xxxxavis", true), None);
         assert_eq!(sniff(b"<svg onload=alert(1)>", true), None);
+
+        // Fragmented input grows in bounded steps. An oversized tail must
+        // leave the exact-limit payload and the handoff header intact.
+        let mut body = Body::default();
+        let chunk = [42u8; 4096];
+        let mut grows = 0;
+        for _ in 0..MAX_BYTES / chunk.len() {
+            let old = body.capacity();
+            assert!(body.append(&chunk));
+            grows += usize::from(old != body.capacity());
+        }
+        assert!(grows < 32);
+        assert!(!body.append(&[1]));
+        let body = unsafe { Body::recover(body.into_raw()) };
+        assert!(body.capacity() <= HEADER + MAX_BYTES);
+        assert_eq!(body.bytes().len(), MAX_BYTES);
+        assert!(body.bytes().iter().all(|&byte| byte == 42));
     }
 }

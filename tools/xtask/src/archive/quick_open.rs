@@ -64,6 +64,31 @@ fn merge(ranges: &[Range<u64>], gap: u64) -> Vec<Range<u64>> {
     merged
 }
 
+pub(super) fn plan(fp: &Archive<'_>, index: &[Range<u64>]) -> Result<Option<Vec<Range<u64>>>> {
+    let requests = fp.limits.requests.saturating_sub(fp.progress.requests + 8);
+    let bytes = fp.limits.bytes.saturating_sub(fp.progress.bytes + 65536);
+    let fits = |spans: &[Range<u64>]| {
+        spans.len() <= requests && spans.iter().map(|r| r.end - r.start).sum::<u64>() <= bytes
+    };
+    let missing = fp.uncovered(index)?;
+    for gap in [1024, 4096, 16384, 65536] {
+        let merged = merge(&missing, gap);
+        if merged.len() > requests {
+            continue;
+        }
+        // Prefer splitting around cached islands. Only read through one
+        // when the extra seeks would consume the traversal reserve.
+        let split = fp.uncovered(&merged)?;
+        if fits(&split) {
+            return Ok(Some(split));
+        }
+        if fits(&merged) {
+            return Ok(Some(merged));
+        }
+    }
+    Ok(None)
+}
+
 pub fn prefetch(
     fp: &mut Archive<'_>,
     main_start: u64,
@@ -120,18 +145,12 @@ pub fn prefetch(
             return Ok(json!({"used": false, "reason": code}));
         }
     };
-    let requests = fp.limits.requests.saturating_sub(fp.progress.requests + 8);
-    let bytes = fp.limits.bytes.saturating_sub(fp.progress.bytes + 65536);
-    for gap in [1024, 4096, 16384, 65536] {
-        let merged = merge(&index, gap);
-        if merged.len() <= requests && merged.iter().map(|r| r.end - r.start).sum::<u64>() <= bytes
-        {
-            let fetched = fp.prefetch(&merged)?;
-            return Ok(
-                json!({"used": true, "indexRecords": index.len(), "prefetchRequests": fetched,
+    if let Some(spans) = plan(fp, &index)? {
+        let fetched = fp.prefetch(&spans)?;
+        return Ok(
+            json!({"used": true, "indexRecords": index.len(), "prefetchRequests": fetched,
                 "originalHeadersVerifiedBy": "Full standard-header traversal; index copies are never trusted"}),
-            );
-        }
+        );
     }
     Ok(json!({"used": false, "reason": "index_prefetch_budget"}))
 }

@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { api } from "./api";
-import type { UpdateStatus as Status } from "./updateStatus";
+import { useEffect, useState } from "react";
+import { useUpdates } from "./updateStatus";
 import { t } from "./i18n";
 import { rich } from "./Rich";
 import {
@@ -12,59 +11,20 @@ import {
 } from "./restartVerification";
 export function Updates({ onStopped }: { onStopped: () => void }) {
   const [restart, setRestart] = useState(() => readRestart(restartStorage()));
-  const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [stopped, setStopped] = useState(false);
   // Orbit restarting itself: its port closes for a few seconds, then a new session answers.
-  const [restarting, setRestarting] = useState(false);
-  const restartingRef = useRef(false);
-  restartingRef.current = restarting || status?.phase === "restarting";
+  const { status, error: pollError, restarting, now, act: submit } = useUpdates(!stopped && "settings");
   const [restartSince, setRestartSince] = useState(0);
   useEffect(() => setRestartSince(restarting ? Date.now() : 0), [restarting]);
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (stopped) return;
-    let active = true;
-    let loading = false;
-    const refresh = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const next = await api<Status>("/updates");
-        if (active) {
-          setStatus(next);
-          setError("");
-          if (next.phase !== "restarting") setRestarting(false);
-        }
-      } catch (e) {
-        if (active && !restartingRef.current) setError((e as Error).message);
-        else if (active) setRestarting(true);
-      } finally {
-        loading = false;
-      }
-    };
-    void refresh();
-    const timer = setInterval(() => {
-      setNow(Date.now());
-      void refresh();
-    }, 2000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [stopped]);
   async function act(action: "check" | "stop" | "restart") {
     setSending(true);
     setError("");
     try {
-      const next = await api<Status>("/updates", {
-        action,
-        ...(action === "check" ? {} : { confirmed: true }),
-      });
-      setStatus(next);
+      const next = await submit(action);
       if (action === "stop") {
         setRestart(rememberRestart(next, restartStorage()));
         setStopped(true);
@@ -72,7 +32,6 @@ export function Updates({ onStopped }: { onStopped: () => void }) {
       }
       if (action === "restart") {
         setRestart(rememberRestart(next, restartStorage()));
-        setRestarting(true);
         setConfirmRestart(false);
       }
     } catch (e) {
@@ -281,9 +240,9 @@ export function Updates({ onStopped }: { onStopped: () => void }) {
           )}
         </>
       )}
-      {error && (
+      {(error || pollError) && (
         <p className="form-error" role="alert">
-          {error}
+          {error || pollError}
         </p>
       )}
     </section>

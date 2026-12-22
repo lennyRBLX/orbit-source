@@ -10,14 +10,14 @@ use crate::{MAX_ENTRIES, is_special_seven};
 const MEMORY_LIMIT_KIB: usize = 256 * 1024;
 const BAD_SIGNATURE: &str = "This download is not a readable 7z archive.";
 
-fn metadata(entry: &ArchiveEntry, encrypted: bool) -> Entry {
+fn metadata(entry: &ArchiveEntry, encrypted: bool) -> Entry<'_> {
     let attributes = if entry.has_windows_attributes {
         entry.windows_attributes
     } else {
         0
     };
     Entry {
-        path: entry.name.clone(),
+        path: entry.name.as_str().into(),
         size_bytes: if entry.is_directory { 0 } else { entry.size },
         directory: entry.is_directory,
         special: entry.is_anti_item || is_special_seven(attributes, entry.is_directory),
@@ -132,7 +132,7 @@ pub(super) fn decode(file: &File, password: &str, sink: &Sink<'_>, inspect: bool
         let entry = metadata(file, archive.is_file_encrypted(index));
         let include = sink.check(&entry)?;
         if !inspect {
-            checked.push(include.then_some(entry));
+            checked.push(include);
         }
     }
     sink.finish_checks()?;
@@ -153,7 +153,7 @@ pub(super) fn decode(file: &File, password: &str, sink: &Sink<'_>, inspect: bool
         );
         let end = start + decoder.entry_count();
         let entries = &checked[start..end];
-        let Some(last) = entries.iter().rposition(Option::is_some) else {
+        let Some(last) = entries.iter().rposition(|&include| include) else {
             continue;
         };
         let encrypted = archive.is_file_encrypted(start + last);
@@ -163,8 +163,11 @@ pub(super) fn decode(file: &File, password: &str, sink: &Sink<'_>, inspect: bool
         let mut index = 0;
         let mut callback_result = Ok(());
         let decoded = decoder.for_each_entries(&mut |_, data| {
-            let entry = entries[index].as_ref();
-            match stream(data, entry, &mut buffer, sink) {
+            let entry = entries[index].then(|| {
+                let i = start + index;
+                metadata(&archive.files[i], archive.is_file_encrypted(i))
+            });
+            match stream(data, entry.as_ref(), &mut buffer, sink) {
                 Ok(result) => result?,
                 Err(error) => {
                     callback_result = Err(error);
@@ -182,9 +185,10 @@ pub(super) fn decode(file: &File, password: &str, sink: &Sink<'_>, inspect: bool
             return Err(Failure::Decoder(DAMAGED));
         }
     }
-    for (entry, block) in checked.iter().zip(&archive.stream_map.file_block_index) {
-        if let (Some(entry), None) = (entry, block) {
-            sink.begin(entry)?;
+    for (i, &include) in checked.iter().enumerate() {
+        if include && archive.stream_map.file_block_index[i].is_none() {
+            let entry = metadata(&archive.files[i], archive.is_file_encrypted(i));
+            sink.begin(&entry)?;
             sink.end()?;
         }
     }

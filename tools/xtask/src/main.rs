@@ -4,6 +4,7 @@ mod benchmark;
 mod catalog_tests;
 mod console;
 mod dependencies;
+mod elf;
 mod embed;
 mod host_tests;
 mod i18n;

@@ -20,9 +20,10 @@ import { formatNumber, placeName, t, tn } from "./i18n";
 import { useInterfacePrefs } from "./interfaces/choice";
 import { CrossbarDownloads } from "./interfaces/CrossbarDownloads";
 import { PanoramaDownloads } from "./interfaces/PanoramaDownloads";
-import { inactive, jobIdentity, jobStatusLabel, jobTiming, jobVerificationLabel, powerJobAction, progressOf, running, unpackShort, waiting, type DownloadView } from "./jobs";
+import { jobActions, jobIdentity, jobStatusLabel, jobTiming, jobVerificationLabel, powerJobAction, progressOf, waiting, type DownloadSummary, type DownloadView } from "./jobs";
 export function Downloads({
   jobs,
+  queue,
   games,
   drives,
   action,
@@ -36,6 +37,7 @@ export function Downloads({
   preferredDrive,
 }: {
   jobs: Job[];
+  queue: DownloadSummary;
   power?: System["power"];
   games: Game[];
   drives: Storage[];
@@ -143,6 +145,16 @@ export function Downloads({
           ?.focus({ preventScroll: true });
     });
   }
+  const confirmCancel = (job: Job) => {
+    setForget(false);
+    setError("");
+    setCancel(job);
+  };
+  const requestPassword = (job: Job) => {
+    setArchivePassword("");
+    setError("");
+    setPasswordJob(job);
+  };
   async function run(job: Job, name: string, remove = false) {
     if (job.removingFiles) return;
     if (name === "power" && powerJobAction(job, power)) { setMessage(""); setPowerJob({ job, enabled: !(power?.enabled && power.jobId === job.id) }); return; }
@@ -281,6 +293,7 @@ export function Downloads({
     return (
       <CrossbarDownloads
         groups={groups}
+        queue={queue}
         queuePositions={queuePositions}
         view={view}
         setView={(v) => {
@@ -295,16 +308,8 @@ export function Downloads({
         error={error}
         message={message}
         run={run}
-        cancel={(job) => {
-          setForget(false);
-          setError("");
-          setCancel(job);
-        }}
-        password={(job) => {
-          setArchivePassword("");
-          setError("");
-          setPasswordJob(job);
-        }}
+        cancel={confirmCancel}
+        password={requestPassword}
         clear={() => clearSelectedHistory()}
         browse={browse}
         addLinks={addLinks}
@@ -326,16 +331,8 @@ export function Downloads({
         error={error}
         message={message}
         run={run}
-        cancel={(job) => {
-          setForget(false);
-          setError("");
-          setCancel(job);
-        }}
-        password={(job) => {
-          setArchivePassword("");
-          setError("");
-          setPasswordJob(job);
-        }}
+        cancel={confirmCancel}
+        password={requestPassword}
         clear={(v) => {
           // The clear dialog and its request follow the view.
           setView(v);
@@ -449,10 +446,9 @@ export function Downloads({
           {groups[view].map((j) => {
             const g = gameForJob(j);
             const { release, title } = jobIdentity(j, g);
-            const active = running(j);
             const { extracting, done, total, percent: progress } = progressOf(j);
-            const position = queuePositions.get(j.id) ?? -1;
             const drive = drives.find((d) => d.id === j.storageId);
+            const actions = jobActions(j, { busy: !!busy, drive, queuePositions, power, list: true });
             return (
               <article
                 className="queue-row"
@@ -533,94 +529,28 @@ export function Downloads({
                   )}
                   <InstallationSummary job={j} />
                   <div className="queue-actions">
-                    {j.status === "complete" && !j.streamInstall && <button disabled={!!busy} onClick={() => void run(j, "packages")}>{installationLabel(j)}</button>}
-                    {j.canEnterArchivePassword && <button disabled={!!busy || !drive} onClick={() => {
-                      setArchivePassword(""); setError(""); setPasswordJob(j);
-                    }}>{t("Enter archive password")}</button>}
-                    {j.status !== "complete" ? (
-                      <>
-                        <button
-                          disabled={!!busy || (!active && !drive)}
-                          onClick={() =>
-                            void run(
-                              j,
-                              active
-                                ? "pause"
-                                : j.status === "error"
-                                  ? "retry"
-                                  : "resume",
-                            )
-                          }
-                        >
-                          {active
-                            ? t("Pause")
-                            : j.status === "error"
-                              ? t("Retry download")
-                              : j.status === "cancelled" && !j.received
-                                ? t("Start again")
-                                : t("Resume")}
+                    {actions.map(({ command, label, disabled }) => {
+                      if (command === "move-down") return null;
+                      if (command === "move-up") return (
+                        <div key="order" className="queue-order" role="group"
+                          aria-label={t("Queue position for {title}", { title })}>
+                          <button disabled={disabled} aria-label={t("Move {title} up", { title })}
+                            onClick={() => void run(j, "move-up")}>{t(label)}</button>
+                          <button disabled={actions.find(a => a.command === "move-down")?.disabled}
+                            aria-label={t("Move {title} down", { title })}
+                            onClick={() => void run(j, "move-down")}>{t("↓ Move down")}</button>
+                        </div>
+                      );
+                      return (
+                        <button key={command} disabled={disabled} onClick={() => {
+                          if (command === "cancel-dialog") confirmCancel(j);
+                          else if (command === "password") requestPassword(j);
+                          else void run(j, command);
+                        }}>
+                          {command === "packages" ? installationLabel(j) : t(label)}
                         </button>
-                        <button
-                          disabled={!!busy}
-                          onClick={() => {
-                            setForget(false);
-                            setError("");
-                            setCancel(j);
-                          }}
-                        >
-                          {j.status === "cancelled"
-                            ? t("Delete download")
-                            : t("Cancel")}
-                        </button>
-                      </>
-                    ) : null}
-                    {unpackShort(j) && drive && (
-                      <button disabled={!!busy} onClick={() => void run(j, "free-space")}>
-                        {t("Free up space")}
-                      </button>
-                    )}
-                    {j.canRefreshLink && (
-                      <button disabled={!!busy} onClick={() => void run(j, "refresh-link")}>
-                        {t("Refresh download link")}
-                      </button>
-                    )}
-                    {j.canReplaceLink && (
-                      <button disabled={!!busy} onClick={() => void run(j, "replace-link")}>
-                        {t("Replace link")}
-                      </button>
-                    )}
-                    {waiting(j) && (
-                      <div
-                        className="queue-order"
-                        role="group"
-                        aria-label={t("Queue position for {title}", { title })}
-                      >
-                        <button
-                          disabled={!!busy || position <= 0}
-                          aria-label={t("Move {title} up", { title })}
-                          onClick={() => void run(j, "move-up")}
-                        >
-                          {t("↑ Move up")}
-                        </button>
-                        <button
-                          disabled={!!busy || position === queuePositions.size - 1}
-                          aria-label={t("Move {title} down", { title })}
-                          onClick={() => void run(j, "move-down")}
-                        >
-                          {t("↓ Move down")}
-                        </button>
-                      </div>
-                    )}
-                    {inactive(j) &&
-                      (j.status === "complete" || j.received === 0) && (
-                        <button
-                          disabled={!!busy}
-                          onClick={() => void run(j, "remove")}
-                        >
-                          {t("Remove from history")}
-                        </button>
-                      )}
-                    {powerJobAction(j, power, !!busy) && <button disabled={!!busy || !!j.removingFiles} onClick={() => void run(j, "power")}>{t(powerJobAction(j, power)!.label)}</button>}
+                      );
+                    })}
                   </div>
                 </div>
               </article>

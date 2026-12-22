@@ -541,9 +541,18 @@ fn game_flags(
                 if titles >= 64 {
                     return None;
                 }
-                flags |= 1 << super::catalog_index::title_platform(title)?;
-                unsafe { project_text(ids, None, value) }?;
                 titles += 1;
+                if let Some(platform) = super::catalog_index::title_platform(title) {
+                    flags |= 1 << platform;
+                    unsafe { project_text(ids, None, value) }?;
+                } else {
+                    // Some releases include additional four-letter product codes.
+                    // Count these against the limit but never infer an owner or platform.
+                    let prefix = crate::title_id::Platform::title_prefix(title)?;
+                    if !prefix.iter().all(u8::is_ascii_uppercase) {
+                        return None;
+                    }
+                }
             }
             11 => {
                 if preview_count >= 64 {

@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "./api";
-import type { UpdateStatus } from "./updateStatus";
+import { useUpdates } from "./updateStatus";
 import { t } from "./i18n";
 
 const dismissedKey = "orbit.dismissed-update.v1";
@@ -16,7 +15,7 @@ export function UpdateNotice({
   // Crossbar, Cinema and Panorama mark Settings while an update is available.
   onAvailable?: (available: boolean) => void;
 }) {
-  const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const { status } = useUpdates(enabled && "notice");
   const available = enabled && !!status?.updateAvailable;
   useEffect(() => onAvailable?.(available), [available, onAvailable]);
   const [dismissed, setDismissed] = useState(() => {
@@ -26,45 +25,6 @@ export function UpdateNotice({
       return "";
     }
   });
-  useEffect(() => {
-    if (!enabled) {
-      setStatus(null);
-      return;
-    }
-    let active = true,
-      loading = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
-      if (loading || document.visibilityState === "hidden") return;
-      loading = true;
-      clearTimeout(timer);
-      let delay = 60_000;
-      try {
-        // The backend coalesces this across tabs and devices. It never installs a file.
-        const next = await api<UpdateStatus>("/updates", {
-          action: "check",
-          automatic: true,
-        });
-        if (active) setStatus(next);
-        if (next.busy) delay = 2000;
-      } catch {
-        // Connectivity and provider errors must not interrupt opening the app.
-      } finally {
-        loading = false;
-        if (active) timer = setTimeout(() => void refresh(), delay);
-      }
-    };
-    void refresh();
-    const visible = () => {
-      if (document.visibilityState === "visible") void refresh();
-    };
-    document.addEventListener("visibilitychange", visible);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", visible);
-    };
-  }, [enabled]);
   if (
     !enabled ||
     hidden ||

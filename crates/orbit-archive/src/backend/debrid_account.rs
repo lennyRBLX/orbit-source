@@ -489,6 +489,8 @@ fn finish_check(key: Secret<KEY_CAP>, mut check: Check, mut result: Option<([c_c
     };
     state.busy = false;
     drop(state);
+    super::debrid_web::clear_cache();
+    super::debrid_resolve::clear_cache_requests();
     unsafe { remote_torbox_changed_locked() };
 }
 
@@ -558,6 +560,7 @@ extern "C" fn debrid_stop() {
         unsafe { orbit_state_wake_workers_locked() };
         state.thread.take()
     };
+    super::debrid_resolve::stop_cache_requests();
     if let Some(thread) = thread {
         let _ = thread.join();
     }
@@ -669,6 +672,8 @@ fn action(input: *const Json) -> Result<(), Failure> {
         state.checked = 0;
         state.revision = state.revision.wrapping_add(1);
         drop(state);
+        super::debrid_web::clear_cache();
+        super::debrid_resolve::clear_cache_requests();
         unsafe { remote_torbox_changed_locked() };
         return if unsafe { state_save_locked() } == 0 {
             Ok(())

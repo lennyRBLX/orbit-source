@@ -48,6 +48,7 @@ unsafe extern "C" {
 }
 
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
+static VIEWS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static REPLACEMENTS: AtomicUsize = AtomicUsize::new(0);
 static CACHE: Mutex<[Option<View>; 2]> = Mutex::new([None, None]);
 
@@ -59,13 +60,27 @@ struct Key {
 }
 
 impl Key {
-    fn capture() -> Self {
-        Self {
-            generation: GENERATION.load(Ordering::Relaxed),
-            catalog: REPLACEMENTS.load(Ordering::Relaxed),
-            firmware: unsafe { orbit_catalog_view_firmware_locked() },
-        }
+    fn capture() -> [Self; 2] {
+        let catalog = REPLACEMENTS.load(Ordering::Relaxed);
+        let firmware = unsafe { orbit_catalog_view_firmware_locked() };
+        VIEWS.each_ref().map(|view| Self {
+            generation: view.load(Ordering::Relaxed),
+            catalog,
+            firmware,
+        })
     }
+
+    fn revision(self, slot: usize) -> Option<CString> {
+        let instance = super::service::instance_id()?;
+        let Self { generation, catalog, firmware } = self;
+        CString::new(format!("{instance}.{catalog}.{firmware}.{slot}.{generation}"))
+            .ok()
+    }
+}
+
+pub(super) fn revisions_locked() -> Option<[CString; 2]> {
+    let [games, addons] = Key::capture();
+    Some([games.revision(0)?, addons.revision(1)?])
 }
 
 struct View {
@@ -188,26 +203,40 @@ fn cache() -> MutexGuard<'static, [Option<View>; 2]> {
     CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn response_body(addons: bool, gzip: &mut bool) -> Option<Arc<Body>> {
+fn detach_obsolete(views: &mut [Option<View>; 2], current: [Key; 2]) -> [Option<View>; 2] {
+    std::array::from_fn(|slot| views[slot].take_if(|view| view.key != current[slot]))
+}
+
+fn response_body(addons: bool, gzip: &mut bool) -> Option<(Arc<Body>, Key)> {
     let slot = usize::from(addons);
-    let (key, plain, snapshot) = {
-        let _orbit = OrbitLock::acquire();
-        let key = Key::capture();
-        let cached = cache()[slot]
+    let (key, plain, snapshot) = loop {
+        let orbit = OrbitLock::acquire();
+        let current = Key::capture();
+        let key = current[slot];
+        let mut views = cache();
+        let retired = detach_obsolete(&mut views, current);
+        if retired.iter().any(Option::is_some) {
+            // Release both locks before freeing the old bodies, then recheck
+            // firmware, generation and both slots before allocating a snapshot.
+            drop(views);
+            drop(orbit);
+            drop(retired);
+            continue;
+        }
+        let cached = views[slot]
             .as_ref()
-            .filter(|view| view.key == key)
             .map(|view| (Arc::clone(&view.plain), view.gzip.clone()));
+        drop(views);
         if let Some((plain, compressed)) = cached {
             if !*gzip {
-                return Some(plain);
+                return Some((plain, key));
             }
             if let Some(compressed) = compressed {
-                return Some(compressed);
+                return Some((compressed, key));
             }
-            (key, Some(plain), None)
-        } else {
-            (key, None, Some(Snapshot::capture(addons)?))
+            break (key, Some(plain), None);
         }
+        break (key, None, Some(Snapshot::capture(addons)?));
     };
 
     // JSON printing and compression must not hold the native state mutex.
@@ -215,41 +244,65 @@ fn response_body(addons: bool, gzip: &mut bool) -> Option<Arc<Body>> {
         plain
     } else {
         let plain = Arc::new(snapshot?.render()?);
-        let mut views = cache();
-        if GENERATION.load(Ordering::Relaxed) == key.generation {
-            let same = views[slot].as_ref().is_some_and(|view| view.key == key);
-            if !same {
-                views[slot] = Some(View {
-                    key,
-                    plain: Arc::clone(&plain),
-                    gzip: None,
-                });
-            }
+        let _orbit = OrbitLock::acquire();
+        if Key::capture()[slot] == key {
+            cache()[slot].get_or_insert_with(|| View {
+                key,
+                plain: Arc::clone(&plain),
+                gzip: None,
+            });
         }
         plain
     };
     if !*gzip {
-        return Some(plain);
+        return Some((plain, key));
     }
     let Ok(packed) = compress(&plain) else {
         *gzip = false;
-        return Some(plain);
+        return Some((plain, key));
     };
     let packed = Arc::new(packed);
+    let _orbit = OrbitLock::acquire();
     let mut views = cache();
     if let Some(view) = &mut views[slot]
         && view.key == key
+        && Key::capture()[slot] == key
         && Arc::ptr_eq(&view.plain, &plain)
         && view.gzip.is_none()
     {
         view.gzip = Some(Arc::clone(&packed));
     }
-    Some(packed)
+    Some((packed, key))
+}
+
+pub(super) fn generation() -> usize {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+// Remote mirror groups only appear in append_remote, which is games-only.
+// An unknown provider, a shared setting, or a replacement invalidates both.
+pub(super) fn provider_changed_locked(id: Option<&CStr>, provider: bool, mirrors: bool) {
+    let affected = if provider {
+        id.and_then(|id| unsafe { release_find(id.as_ptr()).as_ref() })
+            .map(|release| release.addon_id[0] != 0 && text(&release.source) != c"remote")
+    } else {
+        Some(false)
+    };
+    invalidate_views(affected != Some(true) || mirrors, affected != Some(false));
+}
+
+fn invalidate_views(games: bool, addons: bool) {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    for (view, dirty) in VIEWS.iter().zip([games, addons]) {
+        if dirty {
+            view.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub(super) extern "C" fn catalog_view_invalidate_locked() {
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    invalidate_views(true, true);
 }
 
 #[unsafe(no_mangle)]
@@ -265,7 +318,15 @@ extern "C" fn catalog_generation_locked() -> c_ulong {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn catalog_view_get(addons: bool, gzip: *mut bool) -> *const Body {
-    response_body(addons, unsafe { &mut *gzip }).map_or(ptr::null(), Arc::into_raw)
+    response_body(addons, unsafe { &mut *gzip }).map_or(ptr::null(), |(body, _)| Arc::into_raw(body))
+}
+
+// Use the key captured under the same lock as the snapshot, including when
+// a later publication wins the cache race during printing or compression.
+pub(super) fn http_body(addons: bool, gzip: &mut bool) -> Option<(*mut c_void, Option<CString>)> {
+    let (body, key) = response_body(addons, gzip)?;
+    let revision = key.revision(usize::from(addons));
+    Some((Arc::into_raw(body).cast_mut().cast(), revision))
 }
 
 #[unsafe(no_mangle)]
@@ -287,7 +348,8 @@ unsafe extern "C" fn catalog_body_release(raw: *mut c_void) {
 
 #[unsafe(no_mangle)]
 extern "C" fn catalog_view_clear() {
-    *cache() = [None, None];
+    let retired = std::mem::take(&mut *cache());
+    drop(retired);
 }
 
 fn object_member(object: *const Json, key: &CStr) -> *const Json {
@@ -774,6 +836,45 @@ mod tests {
                 .read_to_end(&mut uncompressed)
                 .unwrap();
             assert_eq!(uncompressed, plain.bytes());
+        }
+        // Retire both lists before a new capture, even when it fails. An
+        // active response stays valid and a current slot survives a recheck.
+        {
+            let key = Key {
+                generation: 1,
+                catalog: 1,
+                firmware: 1,
+            };
+            let view = |key| {
+                let plain = Arc::new(Body::Bytes(b"[]".to_vec()));
+                let gzip = Some(Arc::new(compress(&plain).unwrap()));
+                Some(View { key, plain, gzip })
+            };
+            let mut views = [view(key), view(key)];
+            let reader = views[0].as_ref().unwrap().plain.clone();
+            let gzip = Arc::downgrade(views[1].as_ref().unwrap().gzip.as_ref().unwrap());
+            let next = Key {
+                generation: 2,
+                ..key
+            };
+            // A scoped change retires only the affected projection. A full
+            // replacement must then retire the other one as well.
+            drop(detach_obsolete(&mut views, [next, key]));
+            assert!(views[0].is_none() && views[1].is_some());
+            assert!(gzip.upgrade().is_some());
+            drop(detach_obsolete(&mut views, [next; 2]));
+            assert!(views.iter().all(Option::is_none));
+            assert!(gzip.upgrade().is_none());
+            assert_eq!(reader.bytes(), b"[]");
+            views = [
+                view(next),
+                view(Key {
+                    firmware: 2,
+                    ..next
+                }),
+            ];
+            drop(detach_obsolete(&mut views, [next; 2]));
+            assert!(views[0].is_some() && views[1].is_none());
         }
         // response handle retains its bytes after the cache releases its copy
         {

@@ -35,6 +35,8 @@ fn archives(server: &Fixture, revision: u64, change_route: bool) -> Result<WireA
     varint(&mut game, 5 * 8 + 5);
     game.extend(12.5_f32.to_le_bytes());
     string(&mut game, 8, index);
+    // A well-formed auxiliary code must not mask the real platform or gain artwork.
+    string(&mut game, 9, "BREW05001");
     string(&mut game, 9, "PPSA10001");
     string(&mut game, 10, "https://images.example.org/cover.png");
     string(&mut game, 11, "https://images.example.org/screenshot.png");
@@ -183,6 +185,7 @@ fn startup(suite: &Suite) -> Result<()> {
         panic!("expected one game")
     };
     assert_eq!(row["gameId"], "package-fixture");
+    assert_eq!(row["titleIds"], json!(["PPSA10001"]));
     assert_eq!(row["catalogueOnly"], true);
     assert_eq!(row["releaseRegions"], json!(["EUR", "USA"]));
     assert_eq!(row["collections"], json!(["Archive Collection"]));
@@ -309,6 +312,20 @@ fn refresh(suite: &Suite) -> Result<()> {
     let (2, WireValue::Bytes(game)) = catalog_wire::field(&mut fields)? else {
         anyhow::bail!("missing fixture game");
     };
+    // Unknown product codes must still satisfy the shape and count limits.
+    let mut malformed = game.to_vec();
+    string(&mut malformed, 9, "BREW0500X");
+    let mut overflow = game.to_vec();
+    for _ in 0..63 {
+        string(&mut overflow, 9, "BREW05001");
+    }
+    for invalid in [malformed, overflow] {
+        WireArchives::new(REVISION + 1, [&[invalid], &[], &[], &[]], 1, 0, 0)?.serve(&server);
+        assert_eq!(call!(service, "catalog-refresh"), 202);
+        assert_eq!(settled(&service)["revision"], REVISION);
+        assert_eq!(fs::read(&persisted)?, cache);
+    }
+
     let repeated = [game.to_vec(), game.to_vec()];
     let duplicate = WireArchives::new(REVISION + 1, [&repeated, &[], &[], &[]], 2, 0, 0)?;
     duplicate.serve(&server);
@@ -379,10 +396,22 @@ fn restore_saved_queue(suite: &Suite) -> Result<()> {
     state["jobs"][0]["etag"] = json!(r#"W/"weak""#);
     let rejected = serde_json::to_vec(&state)?;
     fs::write(&path, &rejected)?;
-    let result = Command::new(&suite.binary).arg(directory.path()).output()?;
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid saved queue"));
+    // Recovery skips unsafe rows while keeping the rest of the queue usable.
+    // Require a byte-exact backup before the service accepts a new save.
+    let recovered = suite.driver(directory.path())?;
+    assert_eq!(call!(recovered, "jobs"), json!([]));
+    let skipped = fs::read_dir(directory.path())?
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("state-skipped-downloads-")
+        })
+        .context("missing skipped-download backup")?;
+    assert_eq!(fs::read(skipped.path())?, rejected);
     assert_eq!(fs::read(&path)?, rejected);
+    drop(recovered);
 
     // Completed flexible layouts must remain readable by builds that allow one range.
     // Keep the pinned inode as decimal text so large values survive the JSON boundary.
@@ -504,23 +533,25 @@ pub(super) fn real_http() -> Result<()> {
                     .timeout(Duration::from_secs(3))
                     .build()?,
             };
-            let start = Instant::now();
-            let code = loop {
-                let remaining = Duration::from_secs(8).saturating_sub(start.elapsed());
-                let line = receive
-                    .recv_timeout(remaining)
-                    .context("waiting for host pairing code")?;
-                if let Some(pid) = line.strip_prefix("Host PID: ") {
-                    host.pid = pid.parse()?;
-                }
-                if let Some(code) = line.strip_prefix("Pairing code: ") {
-                    break code.to_owned();
-                }
-            };
+            if timed {
+                let line = receive.recv_timeout(Duration::from_secs(8))?;
+                host.pid = line
+                    .strip_prefix("Host PID: ")
+                    .context("host PID")?
+                    .parse()?;
+            }
+            drop(receive);
+            // Use the same local session as the link and artwork fixtures.
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                match host.get("system") {
-                    Ok(_) => break,
+                match host.get("session") {
+                    Ok(session) => {
+                        host.token = session["token"]
+                            .as_str()
+                            .context("session token")?
+                            .to_owned();
+                        break;
+                    }
                     Err(error) => {
                         ensure!(
                             Instant::now() < deadline && host.child.try_wait()?.is_none(),
@@ -530,8 +561,6 @@ pub(super) fn real_http() -> Result<()> {
                     }
                 }
             }
-            let pair = host.post("pair", json!({"code":code}))?;
-            host.token = pair["token"].as_str().context("pairing token")?.to_owned();
             Ok(host)
         }
 

@@ -32,10 +32,11 @@ macro_rules! call {
 }
 use call;
 
+#[derive(Clone)]
 struct Reply {
     status: u16,
     headers: Vec<(&'static str, String)>,
-    body: Vec<u8>,
+    body: Arc<[u8]>,
     request_delay: Duration,
 }
 
@@ -44,7 +45,7 @@ impl Reply {
         Self {
             status,
             headers: Vec::new(),
-            body: body.as_ref().to_vec(),
+            body: Arc::from(body.as_ref()),
             request_delay: Duration::ZERO,
         }
     }
@@ -67,11 +68,17 @@ impl Reply {
         self
     }
 
-    fn respond(&self, request: Request) {
+    fn respond(self, request: Request) {
         thread::sleep(self.request_delay);
-        let mut response = Response::from_data(self.body.clone())
-            .with_status_code(StatusCode(self.status))
-            .with_chunked_threshold(usize::MAX);
+        let length = self.body.len();
+        let mut response = Response::new(
+            StatusCode(self.status),
+            Vec::new(),
+            std::io::Cursor::new(self.body),
+            Some(length),
+            None,
+        )
+        .with_chunked_threshold(usize::MAX);
         for (name, value) in &self.headers {
             response.add_header(Header::from_bytes(*name, value.as_str()).unwrap());
         }
@@ -97,7 +104,7 @@ struct Routes {
 }
 
 impl Routes {
-    fn respond(&mut self, mut request: Request) {
+    fn select(&mut self, request: &mut Request) -> Reply {
         let header = |name: &str| {
             request
                 .headers()
@@ -126,11 +133,9 @@ impl Routes {
         let post = (request.method().as_str() == "POST")
             .then(|| self.posts.get(&path))
             .flatten();
-        if let Some(download) = post.or_else(|| self.downloads.get(&path)) {
-            download.respond(request);
-            return;
-        }
-        Reply::new(404, []).respond(request);
+        post.or_else(|| self.downloads.get(&path))
+            .cloned()
+            .unwrap_or_else(|| Reply::new(404, []))
     }
 }
 
@@ -158,8 +163,9 @@ impl Fixture {
         let worker_stop = stop.clone();
         let worker = thread::spawn(move || {
             while !worker_stop.load(Ordering::Relaxed) {
-                if let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(40)) {
-                    worker_routes.lock().unwrap().respond(request);
+                if let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(40)) {
+                    let reply = worker_routes.lock().unwrap().select(&mut request);
+                    reply.respond(request);
                 }
             }
         });

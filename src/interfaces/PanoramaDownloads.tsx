@@ -109,15 +109,20 @@ export function PanoramaDownloads({
     else if (command === "password") password(job);
     else void run(job, command);
   };
-  const facts = (job: Job) => {
-    const game = gameForJob(job);
-    const { release, title } = jobIdentity(job, game);
-    const drive = drives.find((d) => d.id === job.storageId);
-    return { game, release, drive, title, actions: jobActions(job, { busy: !!busy, drives, queuePositions, power }) };
+  const driveById = new Map<string, Storage>();
+  for (const drive of drives) if (!driveById.has(drive.id)) driveById.set(drive.id, drive);
+  const commands = new Map<Job, JobAction[]>();
+  const actionsFor = (job: Job) => {
+    let actions = commands.get(job);
+    if (!actions) {
+      actions = jobActions(job, { busy: !!busy, drive: driveById.get(job.storageId), queuePositions, power });
+      commands.set(job, actions);
+    }
+    return actions;
   };
   const label = (job: Job, a: JobAction) => (a.command === "cancel-dialog" && job.status !== "cancelled" ? t("Cancel download") : t(a.label));
   // A focused download's buttons on its tile, More with every action beside it.
-  const tileButtons = (job: Job, actions: JobAction[]) => (
+  const tileButtons = (job: Job, title: string, actions: JobAction[]) => (
     <>
       {actions
         .filter((a) => a.command !== "move-up" && a.command !== "move-down" && a.command !== "refresh-link")
@@ -139,7 +144,7 @@ export function PanoramaDownloads({
               className="pn-flyout"
               style={place}
               role="menu"
-              aria-label={facts(job).title}
+              aria-label={title}
               data-own-arrows
               onKeyDown={(e) => menuKeys(e, () => setMenu(null))}
             >
@@ -167,7 +172,9 @@ export function PanoramaDownloads({
   );
   // One download as a tile: its state, title and progress; large for the first active one.
   const jobTile = (job: Job, size: "large" | "wide") => {
-    const { game, release, drive, title, actions } = facts(job);
+    const game = gameForJob(job);
+    const { release, title } = jobIdentity(job, game);
+    const drive = driveById.get(job.storageId);
     const { extracting, done, total, percent } = progressOf(job);
     const status = jobStatusWithRemoval(job);
     const lost = !drive && job.status !== "complete";
@@ -212,14 +219,14 @@ export function PanoramaDownloads({
         onClick={() => setCurrent(job.id)}
         onFocus={() => setCurrent(job.id)}
       >
-        {focused && job.status !== "complete" && job.status !== "error" ? tileButtons(job, actions) : null}
+        {focused && job.status !== "complete" && job.status !== "error" ? tileButtons(job, title, actionsFor(job)) : null}
       </PnTile>
     );
   };
   // A finished, failed or cancelled download's actions as tiles of their own.
   const actionTiles = (job: Job | undefined) => {
     if (!job) return null;
-    const { actions } = facts(job);
+    const actions = actionsFor(job);
     return (
       <>
         <InstallationSummary job={job} />

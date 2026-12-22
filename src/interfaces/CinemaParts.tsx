@@ -60,58 +60,70 @@ export function CinemaCollections({
   );
 }
 
-// A long name takes two lines at most, as on the PS5 app: the type steps down
-// (to about two thirds of the design's size) until it fits.
-function useTwoLines(title: string) {
+// Both layouts use the original two-pixel steps. The fixed stage prefers
+// one line, falling back to two half-size lines without moving the rows.
+function useTitleFit(title: string, fixed: boolean, logo?: string) {
   const ref = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    let active = true;
+    let frame = 0;
     const fit = () => {
-      el.style.fontSize = "";
-      const base = parseFloat(getComputedStyle(el).fontSize);
-      const line = () => parseFloat(getComputedStyle(el).lineHeight) || parseFloat(getComputedStyle(el).fontSize);
-      let size = base;
-      while (size > base * 0.64 && el.getBoundingClientRect().height > line() * 2.5) {
-        size -= 2;
-        el.style.fontSize = `${size}px`;
-      }
-    };
-    fit();
-    void document.fonts?.ready.then(fit);
-    window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
-  }, [title]);
-  return ref;
-}
-
-// Over rows, the stage never changes height, so the rows under it stay put:
-// a name takes one line, its type stepping down to half the design's size;
-// a longer one takes two lines at half size, in the same height.
-function useOneLine(title: string, on: boolean) {
-  const ref = useRef<HTMLHeadingElement>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || !on) return;
-    const fit = () => {
-      el.style.fontSize = "";
+      frame = 0;
+      if (el.closest("[hidden]")) return;
       el.classList.remove("two");
-      const base = parseFloat(getComputedStyle(el).fontSize);
-      let size = base;
-      while (size > base * 0.5 && el.scrollWidth > el.clientWidth + 1) {
-        size -= 2;
-        el.style.fontSize = `${size}px`;
+      el.style.fontSize = "";
+      const style = getComputedStyle(el);
+      const base = parseFloat(style.fontSize);
+      if (!base || !el.clientWidth) return;
+      const fits = () => fixed
+        ? el.scrollWidth <= el.clientWidth + 1
+        : el.getBoundingClientRect().height <= (parseFloat(style.lineHeight) || parseFloat(style.fontSize)) * 2.5;
+      if (fits()) return;
+      const limit = Math.ceil(base * (fixed ? 0.5 : 0.36) / 2);
+      const resize = (step: number) => { el.style.fontSize = `${base - 2 * step}px`; };
+      let low = 1, high = limit;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        resize(middle);
+        if (fits()) high = middle;
+        else low = middle + 1;
       }
-      if (el.scrollWidth > el.clientWidth + 1) {
-        el.classList.add("two");
-        el.style.fontSize = `${base * 0.5}px`;
+      resize(low);
+      // Verify the chosen size after wrapping and rounding.
+      if (!fits()) {
+        if (fixed) {
+          el.classList.add("two");
+          el.style.fontSize = `${base * 0.5}px`;
+        } else resize(limit);
       }
     };
+    const schedule = () => {
+      if (active && !frame) frame = requestAnimationFrame(fit);
+    };
     fit();
-    void document.fonts?.ready.then(fit);
-    window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
-  }, [title, on]);
+    // Hidden catalogue stages have no geometry. Refit after details close
+    // if a resize or font change happened while the stage was covered.
+    let hidden = false;
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(([entry]) => {
+      const visible = entry.contentRect.width > 0;
+      if (visible && hidden) schedule();
+      hidden = !visible;
+    });
+    observer?.observe(el);
+    const fonts = document.fonts;
+    if (fonts?.status === "loading") void fonts.ready.then(schedule);
+    fonts?.addEventListener?.("loadingdone", schedule);
+    window.addEventListener("resize", schedule);
+    return () => {
+      active = false;
+      observer?.disconnect();
+      cancelAnimationFrame(frame);
+      fonts?.removeEventListener?.("loadingdone", schedule);
+      window.removeEventListener("resize", schedule);
+    };
+  }, [title, fixed, logo]);
   return ref;
 }
 
@@ -132,8 +144,7 @@ export function CinemaStage({
   children?: ReactNode;
   fixed?: boolean;
 }) {
-  const twoLines = useTwoLines(fixed ? "" : title);
-  const oneLine = useOneLine(title, fixed);
+  const titleRef = useTitleFit(title, fixed, textLogo);
   // Down from the stage's buttons goes back to the item's frame in the strip.
   function key(e: KeyboardEvent<HTMLElement>) {
     if (e.key !== "ArrowDown" || !(e.target as HTMLElement).closest(".cn-actions, .cn-game-actions") || (e.target as HTMLElement).closest('[role="menu"]')) return;
@@ -147,7 +158,7 @@ export function CinemaStage({
   return (
     <section className={`cn-stage${fixed ? " cn-stage-fixed" : ""}`} aria-live="polite" onKeyDown={key} data-own-arrows>
       {(kicker || fixed) && <p className="cn-kicker">{kicker}</p>}
-      <h1 id={titleId} className="cn-title" ref={fixed ? oneLine : twoLines}>
+      <h1 id={titleId} className="cn-title" ref={titleRef}>
         <GameTitle logo={textLogo}>{title}</GameTitle>
       </h1>
       {children}
@@ -220,29 +231,40 @@ export function CinemaRows({
     const box = view.current;
     const frame = (e.target as HTMLElement).closest<HTMLElement>(".cn-frame");
     if (!box || !frame || !e.key.startsWith("Arrow")) return;
-    const lines: HTMLElement[][] = [];
-    box.querySelectorAll<HTMLElement>(".cn-row").forEach((row) => {
-      const frames = [...row.querySelectorAll<HTMLElement>(".cn-frame")];
-      if (row.classList.contains("cn-row-strip")) lines.push(frames);
-      else
-        frames.forEach((f, i) => {
-          if (i === 0 || f.offsetTop !== frames[i - 1].offsetTop) lines.push([]);
-          lines[lines.length - 1].push(f);
-        });
-    });
-    const at = lines.findIndex((l) => l.includes(frame));
-    if (at < 0) return;
+    const row = frame.closest<HTMLElement>(".cn-row");
+    if (!row) return;
+    const grid = row.classList.contains("cn-row-grid");
+    const adjacent = (item: HTMLElement, forward: boolean) =>
+      (forward ? item.nextElementSibling : item.previousElementSibling) as HTMLElement | null;
     let next: HTMLElement | undefined;
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-      // Lines run right to left in Arabic: the right arrow goes back along them.
-      next = lines[at][lines[at].indexOf(frame) + ((e.key === "ArrowRight") !== rightToLeft() ? 1 : -1)];
+      const sibling = adjacent(frame, (e.key === "ArrowRight") !== rightToLeft());
+      if (sibling && (!grid || sibling.offsetTop === frame.offsetTop)) next = sibling;
     } else {
-      const to = at + (e.key === "ArrowDown" ? 1 : -1);
-      if (to < 0) return;
+      const down = e.key === "ArrowDown";
+      const top = grid ? frame.offsetTop : 0;
+      let candidate = grid ? adjacent(frame, down) : null;
+      while (candidate && candidate.offsetTop === top) candidate = adjacent(candidate, down);
+      let targetGrid = grid;
+      if (!candidate) {
+        const section = adjacent(row, down);
+        if (!section && !down) return; // Up from the first line goes to the stage.
+        const frames = section?.querySelector(".cn-row-frames");
+        candidate = (down ? frames?.firstElementChild : frames?.lastElementChild) as HTMLElement | null;
+        targetGrid = !!section?.classList.contains("cn-row-grid");
+      }
+      const targetTop = targetGrid && candidate ? candidate.offsetTop : 0;
       const x = frame.getBoundingClientRect().left;
-      next = lines[to]?.reduce((a, b) =>
-        Math.abs(b.getBoundingClientRect().left - x) < Math.abs(a.getBoundingClientRect().left - x) ? b : a,
-      );
+      let nearest = Infinity;
+      while (candidate && (!targetGrid || candidate.offsetTop === targetTop)) {
+        const distance = Math.abs(candidate.getBoundingClientRect().left - x);
+        // In reverse traversal an equal candidate comes earlier in DOM order.
+        if (distance < nearest || (!down && distance === nearest)) {
+          nearest = distance;
+          next = candidate;
+        }
+        candidate = adjacent(candidate, down);
+      }
     }
     e.preventDefault();
     next?.focus({ preventScroll: true });

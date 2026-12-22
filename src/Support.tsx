@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { shareSnapshot } from "./snapshot";
 import { api } from "./api";
 import { t } from "./i18n";
 import { Modal, Icon } from "./components";
@@ -10,15 +11,50 @@ export function SupportPanel() {
   const [selected, select] = useState(fallback.links[0].url);
   const [showQR, setShowQR] = useState(false);
   useEffect(() => {
-    let alive = true;
-    api<typeof fallback>("/support").then(value => {
-      if (alive && Array.isArray(value.links) && value.links.length) setLinks(value.links);
-    }).catch(() => {});
-    return () => { alive = false; };
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending = true;
+    let loading = false;
+    const refresh = async () => {
+      clearTimeout(timer);
+      if (!pending || loading || controller.signal.aborted || document.hidden) return;
+      loading = true;
+      try {
+        const value = await api<typeof fallback & { refreshing?: boolean }>("/support", undefined, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (Array.isArray(value.links) && value.links.length) {
+          setLinks(previous => shareSnapshot(previous, value.links));
+        }
+        pending = value.refreshing === true;
+        if (pending && !document.hidden) timer = setTimeout(refresh, 1_000);
+      } catch {
+        // Keep the last usable links when the service is unavailable.
+        pending = false;
+      } finally {
+        loading = false;
+      }
+    };
+    document.addEventListener("visibilitychange", refresh);
+    void refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, []);
   const current = links.find(link => link.url === selected) || links[0];
-  const size = current.qr.length;
-  const path = current.qr.flatMap((row, y) => [...row].flatMap((v, x) => v === "1" ? [`M${x+4} ${y+4}h1v1h-1z`] : [])).join("");
+  const size = current.qr?.length ?? 0;
+  const path = useMemo(() => {
+    const commands: string[] = [];
+    current.qr?.forEach((row, y) => {
+      for (let x = 0; x < row.length; x++) {
+        if (row[x] === "1") commands.push(`M${x+4} ${y+4}h1v1h-1z`);
+      }
+    });
+    return commands.join("");
+  }, [current.qr]);
   return <section className="orbit-support" aria-label={t("Support Orbit")}>
     <h2>{t("Support Orbit")}</h2>
     <p className="support-lead">{t("Orbit stays free.")}</p>
@@ -34,9 +70,9 @@ export function SupportPanel() {
     </div>
     <div className="support-actions">
       <a href={current.url} className="primary support-open" target="_blank" rel="noopener noreferrer">{t("Open support page")} ↗</a>
-      <button type="button" aria-expanded={showQR} onClick={() => setShowQR(value => !value)}>{showQR ? t("Hide QR code") : t("Show QR code")}</button>
+      {size > 0 && <button type="button" aria-expanded={showQR} onClick={() => setShowQR(value => !value)}>{showQR ? t("Hide QR code") : t("Show QR code")}</button>}
     </div>
-    {showQR && <figure className="support-qr">
+    {showQR && size > 0 && <figure className="support-qr">
       <svg viewBox={`0 0 ${size+8} ${size+8}`} role="img" aria-label={t("Scan with your phone")} shapeRendering="crispEdges">
         <rect width={size+8} height={size+8} fill="white"/><path d={path} fill="black"/>
       </svg>

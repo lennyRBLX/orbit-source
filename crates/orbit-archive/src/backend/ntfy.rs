@@ -19,7 +19,7 @@ use super::{
     provider_network::{DISALLOW_USER, Part, Url},
     public_feed::running_version,
     release::{set, text},
-    transfer_curl::post_notification,
+    transfer_curl::{Easy, WorkerHandle, post_notification},
 };
 
 const FILE: &CStr = c"ntfy.json";
@@ -200,12 +200,14 @@ struct Message {
 }
 
 struct Sender {
+    revision: u64,
     settings: Settings,
     queue: VecDeque<Message>,
     thread: Option<JoinHandle<()>>,
 }
 
 static SENDER: Mutex<Sender> = Mutex::new(Sender {
+    revision: 0,
     settings: Settings::EMPTY,
     queue: VecDeque::new(),
     thread: None,
@@ -220,7 +222,13 @@ fn enqueue(queue: &mut VecDeque<Message>, message: Message) {
     queue.push_back(message);
 }
 
-fn post(settings: &Settings, message: &CStr, kind: Kind, cancel: Option<&AtomicBool>) -> c_long {
+fn post(
+    easy: &Easy,
+    settings: &Settings,
+    message: &CStr,
+    kind: Kind,
+    cancel: Option<&AtomicBool>,
+) -> c_long {
     let mut address = Vec::from(text(&settings.server).to_bytes());
     address.push(b'/');
     address.extend_from_slice(text(&settings.topic).to_bytes());
@@ -245,7 +253,15 @@ fn post(settings: &Settings, message: &CStr, kind: Kind, cancel: Option<&AtomicB
     };
     let password = settings.password.text();
     let credentials = (!password.is_empty()).then_some((settings.username.text(), password));
-    post_notification(&address, message, &agent, headers, credentials, cancel)
+    post_notification(
+        easy,
+        &address,
+        message,
+        &agent,
+        headers,
+        credentials,
+        cancel,
+    )
 }
 
 fn test_outcome(status: c_long) -> Result<(), &'static CStr> {
@@ -259,9 +275,13 @@ fn test_outcome(status: c_long) -> Result<(), &'static CStr> {
 }
 
 fn run() {
+    let mut connection = WorkerHandle::default();
     loop {
-        let (message, settings) = {
+        let (message, settings, revision) = {
             let sender = SENDER.lock().unwrap_or_else(PoisonError::into_inner);
+            if sender.queue.is_empty() {
+                connection.retire();
+            }
             let mut sender = WAKE
                 .wait_while(sender, |sender| {
                     sender.queue.is_empty() && !STOPPING.load(Ordering::SeqCst)
@@ -274,16 +294,25 @@ fn run() {
                 .queue
                 .pop_front()
                 .expect("sender woke with a queued message");
-            (message, sender.settings.clone())
+            (message, sender.settings.clone(), sender.revision)
         };
         // A failed notification is dropped instead of delaying the messages behind it.
         if settings.enabled && settings.target() {
-            post(
-                &settings,
-                text(&message.text),
-                message.kind,
-                Some(&STOPPING),
-            );
+            connection.send(revision, |easy| {
+                let code = post(
+                    easy,
+                    &settings,
+                    text(&message.text),
+                    message.kind,
+                    Some(&STOPPING),
+                );
+                (
+                    (),
+                    (200..300).contains(&code) && !STOPPING.load(Ordering::SeqCst),
+                )
+            });
+        } else {
+            connection.retire();
         }
     }
 }
@@ -326,6 +355,7 @@ fn configure(input: *const Json) -> Result<(), Failure> {
         }
     }
     persist(unsafe { orbit_state_dir() }, &next).map_err(|_| (503, SAVE_FAILED))?;
+    sender.revision = sender.revision.wrapping_add(1);
     sender.settings = next;
     Ok(())
 }
@@ -333,10 +363,9 @@ fn configure(input: *const Json) -> Result<(), Failure> {
 #[unsafe(no_mangle)]
 extern "C" fn ntfy_load() {
     if let Some(settings) = stored(unsafe { orbit_state_dir() }) {
-        SENDER
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .settings = settings;
+        let mut sender = SENDER.lock().unwrap_or_else(PoisonError::into_inner);
+        sender.revision = sender.revision.wrapping_add(1);
+        sender.settings = settings;
     }
 }
 
@@ -396,7 +425,11 @@ unsafe extern "C" fn ntfy_test(
         .clone();
     let failure = if settings.target() {
         let message = unsafe { CStr::from_ptr(message) };
-        test_outcome(post(&settings, message, Kind::Done, None)).map_err(|reason| (502, reason))
+        test_outcome(
+            Easy::unconfigured()
+                .map_or(0, |easy| post(&easy, &settings, message, Kind::Done, None)),
+        )
+        .map_err(|reason| (502, reason))
     } else {
         Err((409, MISSING_SERVER))
     };

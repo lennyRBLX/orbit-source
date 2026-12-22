@@ -83,7 +83,7 @@ build/orbit_runtime.elf build/orbit_store.elf build/orbit_core.elf build/orbit_t
 	$(XTASK) deps bootstrap
 build/generated/ca.h: .deps/cacert.pem $(EMBED_INPUTS)
 	$(XTASK) embed ca
-build/generated/assets.h: $(WEB_SOURCES) $(EMBED_INPUTS) tools/xtask/src/web.rs
+build/generated/assets.h: $(WEB_SOURCES) $(EMBED_INPUTS) tools/xtask/src/web.rs tools/xtask/src/web_bundle.rs
 	deno task typecheck
 	$(XTASK) web build
 build/generated/network.h build/generated/launcher.h build/generated/launcher-manifest.json &: $(EMBED_INPUTS) config/network.json launcher/sce_sys/param.json launcher/sce_sys/icon0.png
@@ -91,14 +91,55 @@ build/generated/network.h build/generated/launcher.h build/generated/launcher-ma
 host: build/orbit-host
 safari: host
 	$(XTASK) web safari
-build/orbit-host: $(SOURCES) $(HEADERS) $(GENERATED)
-	$(HOST_CC) $(HOST_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -DORBIT_DESKTOP $(SOURCES) -o $@ $(HOST_LDFLAGS) -lcurl -lmicrohttpd $(HOST_ARCHIVE_LIBS) -lssl -lcrypto -lpthread -lm
-build/orbit-test: $(SOURCES) $(HEADERS) $(GENERATED)
-	$(HOST_CC) $(HOST_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -DORBIT_DESKTOP -DORBIT_TEST $(SOURCES) -o $@ $(HOST_LDFLAGS) -lcurl -lmicrohttpd $(HOST_ARCHIVE_LIBS) -lssl -lcrypto -lpthread -lm
+HOST_COMPILE = $(HOST_CC) $(HOST_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -DORBIT_DESKTOP
+TEST_COMPILE = $(HOST_COMPILE) -DORBIT_TEST
+RUNTIME_COMPILE = $(PAYLOAD_CC)
+EMBED_COMPILE = $(PAYLOAD_CC) -DORBIT_EMBED_RUNTIME
+CORE_COMPILE = $(PS5_CC) $(CPPFLAGS) $(CFLAGS) -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include
+HOST_NATIVE_DEPS := .deps/host/lib/libarchive.a .deps/host/lib/libmicrohttpd.a $(HOST_ARCHIVE_CRYPTO_STAMP)
+PS5_NATIVE_DEPS := $(PS5_LIB)/lib/libarchive.a $(PS5_LIB)/lib/orbit-libarchive-openssl
+NATIVE_INPUTS := $(GENERATED) .deps/sqlite/sqlite3.h .deps/cjson/cJSON.h
+
+# Refresh the variant stamp only when its effective command or toolchain
+# changes. Keeping one stamp per variant also handles switching flags back.
+.PHONY: force-native-flags
+build/obj/%/flags: force-native-flags
+	@mkdir -p $(@D)
+	@set -e; { printf '%s\n' '$($*_COMPILE)'; command -v $(firstword $($*_COMPILE)); $(firstword $($*_COMPILE)) --version; } > $@.tmp; \
+	  if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+# Include the guard throughout the actual dependency closure of every
+# shared unit. A future macro-dependent unit must get a distinct object.
+build/obj/runtime-guard.h: Makefile
+	@mkdir -p $(@D)
+	@echo '#pragma GCC poison ORBIT_EMBED_RUNTIME' > $@
+
+define native_objects
+$(1)_OBJECTS := $(patsubst %.c,build/obj/$(1)/%.o,$(2))
+$$($(1)_OBJECTS): build/obj/$(1)/%.o: %.c build/obj/$(1)/flags Makefile | $$(NATIVE_INPUTS) $(3)
+	@mkdir -p $$(@D)
+	$$($(1)_COMPILE) $$(NATIVE_GUARD) -MMD -MP -MF $$@.d -MT $$@ -c $$< -o $$@
+-include $$($(1)_OBJECTS:%=%.d)
+endef
+
+$(eval $(call native_objects,HOST,$(SOURCES),$(HOST_NATIVE_DEPS)))
+$(eval $(call native_objects,TEST,$(SOURCES),$(HOST_NATIVE_DEPS)))
+$(eval $(call native_objects,CORE,$(SOURCES),$(PS5_NATIVE_DEPS)))
+$(eval $(call native_objects,RUNTIME,$(PAYLOAD_SOURCES),$(PS5_NATIVE_DEPS)))
+$(eval $(call native_objects,EMBED,backend/main.c,$(PS5_NATIVE_DEPS)))
+SHARED_OBJECTS := $(filter-out build/obj/RUNTIME/backend/main.o,$(RUNTIME_OBJECTS))
+$(SHARED_OBJECTS): NATIVE_GUARD := -include build/obj/runtime-guard.h
+$(SHARED_OBJECTS): build/obj/runtime-guard.h
+STORE_OBJECTS := $(subst build/obj/RUNTIME/backend/main.o,$(EMBED_OBJECTS),$(RUNTIME_OBJECTS))
+
+build/orbit-host: $(HOST_OBJECTS)
+	$(HOST_COMPILE) $(HOST_OBJECTS) -o $@ $(HOST_LDFLAGS) -lcurl -lmicrohttpd $(HOST_ARCHIVE_LIBS) -lssl -lcrypto -lpthread -lm
+build/orbit-test: $(TEST_OBJECTS)
+	$(TEST_COMPILE) $(TEST_OBJECTS) -o $@ $(HOST_LDFLAGS) -lcurl -lmicrohttpd $(HOST_ARCHIVE_LIBS) -lssl -lcrypto -lpthread -lm
 payload: build/orbit_store.elf
 # The runtime is the copy saved on the console for payload managers to start.
-build/orbit_runtime.elf: $(PAYLOAD_SOURCES) $(HEADERS) launcher/install.h $(GENERATED) Makefile
-	$(PAYLOAD_CC) $(PAYLOAD_SOURCES) -o $@ $(PAYLOAD_LIBS) $(PS5_WRAPS)
+build/orbit_runtime.elf: $(RUNTIME_OBJECTS) Makefile
+	$(PAYLOAD_CC) $(RUNTIME_OBJECTS) -o $@ $(PAYLOAD_LIBS) $(PS5_WRAPS)
 	$(PS5_STRIP) --strip-debug $@
 # The public payload: the same server and icon setup, carrying the runtime it saves.
 build/orbit-runtime-image.o: build/orbit_runtime.elf
@@ -106,14 +147,14 @@ build/orbit-runtime-image.o: build/orbit_runtime.elf
 	  --rename-section .data=.rodata,alloc,load,readonly,data,contents \
 	  --redefine-sym _binary_build_orbit_runtime_elf_start=orbit_runtime_image \
 	  --redefine-sym _binary_build_orbit_runtime_elf_end=orbit_runtime_image_end $< $@
-build/orbit_store.elf: $(PAYLOAD_SOURCES) $(HEADERS) launcher/install.h $(GENERATED) build/orbit-runtime-image.o Makefile
-	$(PAYLOAD_CC) -DORBIT_EMBED_RUNTIME $(PAYLOAD_SOURCES) build/orbit-runtime-image.o -o $@ $(PAYLOAD_LIBS) $(PS5_WRAPS)
+build/orbit_store.elf: $(STORE_OBJECTS) build/orbit-runtime-image.o Makefile
+	$(EMBED_COMPILE) $(STORE_OBJECTS) build/orbit-runtime-image.o -o $@ $(PAYLOAD_LIBS) $(PS5_WRAPS)
 .PHONY: trace-payload
 trace-payload: $(PS5_ARCHIVE_DEPS) $(GENERATED)
 	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -nostartfiles -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(filter-out backend/main.c,$(SOURCES)) $(TRACE_DIR)/orbit-main.c diagnostics/fs_probe.c $(TRACE_DIR)/trace-crt1.o -o $(TRACE_ELF) $(PS5_BACKEND_LIBS) $(TRACE_LIBS) $(PS5_WRAPS)
 payload-core: build/orbit_core.elf
-build/orbit_core.elf: $(SOURCES) $(HEADERS) $(GENERATED) Makefile
-	$(PS5_CC) $(CPPFLAGS) $(CFLAGS) -Wno-unreachable-code-generic-assoc -I$(PS5_LIB)/include $(SOURCES) -o $@ -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto $(PS5_WRAPS)
+build/orbit_core.elf: $(CORE_OBJECTS) Makefile
+	$(CORE_COMPILE) $(CORE_OBJECTS) -o $@ -L$(PS5_LIB)/lib -lcurl -lmicrohttpd $(ARCHIVE_LIBS) -lssl -lcrypto $(PS5_WRAPS)
 
 .PHONY: test-archives
 test-archives:

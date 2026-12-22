@@ -74,6 +74,13 @@ struct FilesWorkerStatus {
 };
 extern cJSON *orbit_files_worker_status(const struct FilesWorkerStatus *snapshot);
 
+bool orbit_files_blocks_shutdown(void) {
+    pthread_mutex_lock(&lock);
+    bool blocks = present && strcmp(op.state, "complete") && strcmp(op.state, "cancelled");
+    pthread_mutex_unlock(&lock);
+    return blocks;
+}
+
 cJSON *files_status(void) {
     pthread_mutex_lock(&lock);
     const struct FilesWorkerStatus snapshot = {

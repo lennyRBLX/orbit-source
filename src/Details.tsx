@@ -5,7 +5,7 @@ import { GameInsights } from "./GameInsights";
 import { GameDetailFacts, GameDetailThumbnail, GamePreviews, GameRatings } from "./GameDetailsMedia";
 import { mergeInsights } from "./insights";
 import { AddonInfo } from "./AddonInfo";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Icon } from "./components";
 import { openFreeSpace } from "./FreeSpace";
 import { GameSheet, type SheetView } from "./GameSheet";
@@ -28,7 +28,7 @@ import {
 import { defaultDrive, downloadSpacePlan, releaseState } from "./collection";
 import { gamePlatform, gamePlatforms, type PlayStationPlatform } from "./platform";
 import type { BrowserSelection } from "./browserHandoff";
-import { genreName, placeName, t } from "./i18n";
+import { genreName, language, placeName, t } from "./i18n";
 import { firmwareLabel, firmwareWarning } from "./firmware";
 import { rich } from "./Rich";
 import "./details.css";
@@ -124,6 +124,16 @@ export function Details({
   const [sheet, setSheet] = useState<SheetView | null>(
     initialSelection ? "downloads" : null,
   );
+  // Store opens source and storage as nested lists in the download sheet.
+  // Return to the row first, then let a second Back dismiss the sheet.
+  const closeDrop = () => {
+    if (!drop) return;
+    setDrop(null);
+    document.querySelector<HTMLElement>(`.game-sheet [data-setting="${drop}"]`)?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (sheet !== "downloads") setDrop(null);
+  }, [sheet]);
   const [panoramaEverything, setPanoramaEverything] = useState(false);
   const page = useRef<HTMLElement>(null);
   const tagline = game.tagline?.trim();
@@ -189,7 +199,8 @@ export function Details({
   const community = titleDetails.data;
   const insights = mergeInsights(community?.insights, game.insights);
   const [pspkgListing, setPspkgListing] = useState("");
-  const downloadPlatforms = gamePlatforms([...game.releases, ...(community?.releases ?? [])]);
+  const downloadPlatforms = useMemo(() => gamePlatforms([...game.releases, ...(community?.releases ?? [])]),
+    [game.releases, community?.releases]);
   const showPlatformChoice = downloadPlatforms.length > 1;
   const handoff = platformChoice ? undefined : initialSelection;
   const handoffRelease = handoff && (community?.releases.find(r => r.id === handoff.releaseId) ??
@@ -199,21 +210,26 @@ export function Details({
   const requestedPlatform = platformChoice ?? (handoffRelease && gamePlatform(handoffRelease)) ?? returnListing?.platform;
   const downloadPlatform = requestedPlatform && downloadPlatforms.includes(requestedPlatform)
     ? requestedPlatform : downloadPlatforms[0];
-  const platformReleases = game.releases.filter(r => gamePlatform(r) === downloadPlatform);
-  const packagedAnchor = platformReleases.find(r => r.catalogueOnly);
   const isPspkgListing = (r: Release) => r.sourceId === "remote" && r.provider === "PSPKG";
-  const communityOptions = [
-    ...platformReleases.map((r) => community?.releases.find((extra) => extra.id === r.id) ?? r),
-    ...(community?.releases.filter((r) => !game.releases.some((existing) => existing.id === r.id)) ?? []),
-  ].filter(r => gamePlatform(r) === downloadPlatform && !r.catalogueOnly && !isPspkgListing(r));
+  const { platformReleases, packagedAnchor, communityOptions, metadataIds } = useMemo(() => {
+    const extra = community?.releases ?? [];
+    const first = new Map<string, Release>();
+    for (const r of extra) if (!first.has(r.id)) first.set(r.id, r);
+    const original = new Set(game.releases.map(r => r.id));
+    const platformReleases = game.releases.filter(r => gamePlatform(r) === downloadPlatform);
+    const communityOptions = [
+      ...platformReleases.map(r => first.get(r.id) ?? r),
+      ...extra.filter(r => !original.has(r.id)),
+    ].filter(r => gamePlatform(r) === downloadPlatform && !r.catalogueOnly && !isPspkgListing(r));
+    return {
+      platformReleases, packagedAnchor: platformReleases.find(r => r.catalogueOnly), communityOptions,
+      metadataIds: communityOptions.filter(r => r.providerMetadata).map(r => r.id).join(","),
+    };
+  }, [game.releases, community?.releases, downloadPlatform]);
   // An account check can toggle busy without invalidating the last revision.
   const torboxRevision = debrid.status?.connected ? debrid.status.revision : undefined;
-  const metadataIds = communityOptions
-    .filter((r) => r.providerMetadata)
-    .map((r) => r.id)
-    .join(",");
   const providerFiles = useProviderMetadata(metadataIds, system, torboxRevision);
-  const catalogueOptions = communityOptions.map((r) => {
+  const catalogueOptions = useMemo(() => communityOptions.map((r) => {
     const file = providerFiles[r.id];
     if (!file) return r;
     return {
@@ -240,8 +256,10 @@ export function Details({
       metadataStatus: file.mirrorSizeConflict ? "ambiguous-size" : file.status,
       metadataSizeOnly: file.sizeOnly,
     };
-  });
-  const listings = community?.pspkgIndexed ? community.pspkg.filter(listing => listing.platform === downloadPlatform) : [];
+  }), [communityOptions, providerFiles]);
+  const listings = useMemo(() => community?.pspkgIndexed
+    ? community.pspkg.filter(listing => listing.platform === downloadPlatform) : [],
+    [community?.pspkgIndexed, community?.pspkg, downloadPlatform]);
   const browsingListing = listings.find(listing => listing.id === browser?.pspkgReleaseId &&
     (!browser?.pspkgGameId || browser.pspkgGameId === listing.gameId));
   const pspkgHere = browsingListing ? browser : null;
@@ -249,32 +267,40 @@ export function Details({
     listings.find(option => option.titleIdMatch) ?? listings[0];
   const listingId = listing?.id;
   const listingGameId = listing?.gameId ?? packagedAnchor?.gameId ?? game.id;
-  const fetched = listingId && pspkgHere?.pspkgReleaseId === listingId
-    ? pspkgDownloadOptions(game, listingId, pspkgHere.pspkgLinks ?? [], downloadPlatform, listingGameId) : [];
-  const options = [
-    ...catalogueOptions.filter((option) => !fetched.length || option.id !== listingId),
-    ...fetched,
-  ];
-  const availableReleases = options.filter((r) => !r.providerMissing ||
-    (r.torboxCached && torboxAvailable(debrid.status, r)));
-  const releases = sortDownloadLinks(availableReleases, (option) => torboxAvailable(debrid.status, option),
-    !!debrid.status?.connected);
-  const sections = downloadSections(releases);
+  const links = listingId && pspkgHere?.pspkgReleaseId === listingId ? pspkgHere.pspkgLinks : undefined;
+  const options = useMemo(() => {
+    if (!listingId || !links?.length) return catalogueOptions;
+    const fetched = pspkgDownloadOptions(game, listingId, links, downloadPlatform, listingGameId);
+    return fetched.length ? [...catalogueOptions.filter(r => r.id !== listingId), ...fetched] : catalogueOptions;
+  }, [catalogueOptions, game, listingId, links, downloadPlatform, listingGameId]);
+  const availableReleases = useMemo(() => options.filter((r) => !r.providerMissing ||
+    (r.torboxCached && torboxAvailable(debrid.status, r))), [options, debrid.status]);
+  const storeChooser = iface === "store" && (sheet === "source" || (sheet === "downloads" && drop === "source"));
+  const chooserVisible = storeChooser || iface === "panorama" ||
+    (iface === "crossbar" && xbMenu === "version") || (iface === "cinema" && sheet === "downloads");
+  const sections = useMemo(() => {
+    if (!chooserVisible) return [];
+    const sorted = sortDownloadLinks(availableReleases, option => torboxAvailable(debrid.status, option),
+      !!debrid.status?.connected);
+    return downloadSections(sorted).map(({ kind, options }) => ({
+      kind, options: options.map(option => {
+        const version = releaseVersion(option);
+        const file = !option.pspkgListingId ? option.filename || option.filenameHint || "" :
+          [...new Set([option.pspkgGroup, option.filename || option.pspkgLabel, !option.filename && option.edition])]
+            .filter(Boolean).join(" · ");
+        const keywords = sourceKeywords(option).filter(word => word.toLowerCase() !== version.toLowerCase()).join(" · ");
+        return { option, version, file, keywords, provider: sourceProviders(option),
+          format: downloadFormatLabel(option), firmware: firmwareLabel(option) };
+      }),
+    }));
+  }, [chooserVisible, availableReleases, debrid.status, language()]);
   const sectionTitle = (kind: typeof sections[number]["kind"]) =>
     kind === "addon" ? t("Add-ons") : kind === "unknown" ? t("Unknown") : sections.length > 1 ? t("Game") : "";
-  const optionFile = (option: Release) => !option.pspkgListingId ? option.filename || option.filenameHint || "" :
-    [...new Set([option.pspkgGroup, option.filename || option.pspkgLabel, !option.filename && option.edition])]
-      .filter(Boolean).join(" · ");
-  // Version, edition, DLC, backport and firmware labels; the version is
-  // already shown on its own when Orbit knows it.
-  const optionKeywords = (option: Release) => {
-    const version = releaseVersion(option).toLowerCase();
-    return sourceKeywords(option).filter((keyword) => keyword.toLowerCase() !== version).join(" · ");
-  };
   const cacheLabel = (option: Release, prefix = "") =>
     option.torboxCached && torboxAvailable(debrid.status, option) ? prefix + t("Cached") : "";
   // Preserve the game and its library actions when every download option is missing.
-  const gameOptions = availableReleases.filter(r => !r.pspkgContentKind || r.pspkgContentKind === "game");
+  const gameOptions = useMemo(() => availableReleases.filter(r => !r.pspkgContentKind || r.pspkgContentKind === "game"),
+    [availableReleases]);
   const sourceFilters = browseFilters && { ...browseFilters, platform: "" };
   const release = options.find((r) => r.id === releaseId) ||
     (gameOptions.length ? preferredRelease(gameOptions, sourceFilters) : undefined) ||
@@ -288,7 +314,7 @@ export function Details({
   const noDownloadOptions = !selectedOptionAvailable && (release.catalogueOnly || isPspkgListing(release));
   const version = releaseVersion(release);
   const genre = genreName(game.genre || "");
-  const currentVersion = useCurrentGameVersion(game.addonId || release.homebrew ||
+  const currentVersion = useCurrentGameVersion(!chooserVisible || game.addonId || release.homebrew ||
     (packagedAnchor && !community && titleDetails.loading) ? "" : release.gameId,
     gamePlatform(release), release.id, system);
   const latestLabel = (option: Release) =>
@@ -550,7 +576,7 @@ export function Details({
   const showPspkg = !game.addonId && !!listingId;
   const fetchDisabled = downloadRefreshing || pending || !!browser?.active || !browser?.available;
   // Saved PSPKG sources (they list their providers) or links fetched this session.
-  const pspkgKnown = fetched.length > 0 || (pspkgHere?.pspkgLinks?.length ?? 0) > 0 ||
+  const pspkgKnown = (pspkgHere?.pspkgLinks?.length ?? 0) > 0 ||
     !!community?.releases.some(r => gamePlatform(r) === downloadPlatform && (r.providers?.length ?? 0) > 0);
   const fetchLabel = pspkgKnown ? t("Refresh PSPKG") : t("Fetch PSPKG");
   const fetchButton = showPspkg && (
@@ -653,7 +679,7 @@ export function Details({
     </dl>
   );
   // Source and Save to open as vertical lists under their rows.
-  const sourceList = (
+  const sourceList = storeChooser && (
     <>
     {showPlatformChoice && showPspkg && (
       <>
@@ -664,7 +690,7 @@ export function Details({
     {sections.map(({kind, options}) => (
       <Fragment key={kind}>
         {sectionTitle(kind) && <h3 className="sheet-choice-heading">{sectionTitle(kind)}</h3>}
-        {options.map((option) => {
+        {options.map(({ option, provider, format, file, keywords, version, firmware }) => {
           const presence = releaseState(option, jobs, library);
           return (
             <button
@@ -673,30 +699,30 @@ export function Details({
               aria-pressed={release.id === option.id}
               data-initial-focus={release.id === option.id || undefined}
               disabled={pending || browser?.active}
-              onClick={() => { setDrop(null); chooseRelease(option.id); }}
+              onClick={() => { closeDrop(); chooseRelease(option.id); }}
             >
               <span className="sheet-choice-check">
                 {release.id === option.id && <Icon name="check" />}
               </span>
               <span>
                 <strong>
-                  {sourceProviders(option)} · {downloadFormatLabel(option)}
+                  {provider} · {format}
                 </strong>
-                {optionFile(option) && <small>{optionFile(option)}</small>}
-                {optionKeywords(option) && <small>{optionKeywords(option)}</small>}
+                {file && <small>{file}</small>}
+                {keywords && <small>{keywords}</small>}
                 <small>
                   {latestLabel(option)}
                   {option.titleId}
-                  {releaseVersion(option) &&
-                    ` · ${t("version {version}", { version: releaseVersion(option) })}`}
+                  {version &&
+                    ` · ${t("version {version}", { version })}`}
                 </small>
                 <small>
                   {displaySize(option)}
                   {cacheLabel(option, " · ")}
                   {presence && ` · ${t(presence.label)}`}
                 </small>
-                {firmwareLabel(option) && (
-                  <small className={option.firmwareIssue ? "firmware-note warn" : "firmware-note"}>{firmwareLabel(option)}</small>
+                {firmware && (
+                  <small className={option.firmwareIssue ? "firmware-note warn" : "firmware-note"}>{firmware}</small>
                 )}
               </span>
             </button>
@@ -718,7 +744,7 @@ export function Details({
           disabled={pending || browser?.active}
           onClick={() => {
             setDestination(option.id);
-            setDrop(null);
+            closeDrop();
             if (sheet === "storage") setSheet("downloads");
           }}
         >
@@ -1067,26 +1093,29 @@ export function Details({
         disabled: pending || !!browser?.active,
       })) :
       xbMenu === "version"
-        ? sections.flatMap(({kind, options}) => options.map((option, index) => ({
-            key: option.id,
-            heading: index === 0 && sectionTitle(kind),
-            on: release.id === option.id,
-            title: `${sourceProviders(option)} · ${downloadFormatLabel(option)}`,
-            sub: <>{latestLabel(option)}{[
-              displaySize(option),
-              optionFile(option),
-              optionKeywords(option),
-              cacheLabel(option),
-              releaseVersion(option) && t("version {version}", { version: releaseVersion(option) }),
-              option.region,
-              releaseState(option, jobs, library)?.label && t(releaseState(option, jobs, library)!.label),
-              firmwareLabel(option),
-            ]
-              .filter(Boolean)
-              .join(" · ")}</>,
-            choose: () => setReleaseId(option.id),
-            disabled: false,
-          })))
+        ? sections.flatMap(({kind, options}) => options.map(({ option, provider, format, file, keywords, version, firmware }, index) => {
+            const presence = releaseState(option, jobs, library);
+            return {
+              key: option.id,
+              heading: index === 0 && sectionTitle(kind),
+              on: release.id === option.id,
+              title: `${provider} · ${format}`,
+              sub: <>{latestLabel(option)}{[
+                displaySize(option),
+                file,
+                keywords,
+                cacheLabel(option),
+                version && t("version {version}", { version }),
+                option.region,
+                presence && t(presence.label),
+                firmware,
+              ]
+                .filter(Boolean)
+                .join(" · ")}</>,
+              choose: () => setReleaseId(option.id),
+              disabled: false,
+            };
+          }))
         : xbMenu === "using"
           ? [
               { key: "direct", on: !torbox, title: t("{provider} directly", { provider: releaseProvider(release) }), sub: "", choose: () => setDelivery("direct"), disabled: !!release.providerMissing },
@@ -1346,17 +1375,17 @@ export function Details({
           )}
           {sections.map(({kind, options}, i) => (
             <PnGroup key={kind} className="pn-versions" title={sectionTitle(kind) || t("Versions")} foot={i === sections.length - 1 && <p className="pn-group-fine">{t("Available from your enabled sources.")}</p>}>
-              {options.map((option) => {
+              {options.map(({ option, provider, format, file, keywords, version, firmware }) => {
                 const presence = releaseState(option, jobs, library);
                 return (
                   <PnTile
                     key={option.id}
                     size="wide"
                     tone="dark"
-                    kicker={sourceProviders(option)}
-                    title={`${downloadFormatLabel(option)} · ${displaySize(option)}`}
-                    sub={<>{latestLabel(option)}{[cacheLabel(option), releaseVersion(option) && t("version {version}", { version: releaseVersion(option) }), option.region,
-                      optionFile(option), optionKeywords(option), presence && t(presence.label), firmwareLabel(option)]
+                    kicker={provider}
+                    title={`${format} · ${displaySize(option)}`}
+                    sub={<>{latestLabel(option)}{[cacheLabel(option), version && t("version {version}", { version }), option.region,
+                      file, keywords, presence && t(presence.label), firmware]
                       .filter(Boolean)
                       .join(" · ")}</>}
                     check={release.id === option.id}
@@ -1579,7 +1608,7 @@ export function Details({
                     <Fragment key={kind}>
                       <p className="cn-section-label">{sectionTitle(kind) || t("Version")}</p>
                       <div className="cn-cards cn-choices">
-                        {options.map((option) => {
+                        {options.map(({ option, provider, format, file, keywords, version, firmware }) => {
                           const presence = releaseState(option, jobs, library);
                           const on = release.id === option.id;
                           return (
@@ -1590,20 +1619,20 @@ export function Details({
                               disabled={pending || browser?.active}
                               onClick={() => setReleaseId(option.id)}
                             >
-                              <small>{sourceProviders(option)}</small>
-                              <strong>{downloadFormatLabel(option)}</strong>
-                              {optionFile(option) && <small>{optionFile(option)}</small>}
-                              {optionKeywords(option) && <small>{optionKeywords(option)}</small>}
+                              <small>{provider}</small>
+                              <strong>{format}</strong>
+                              {file && <small>{file}</small>}
+                              {keywords && <small>{keywords}</small>}
                               <small>
                                 {latestLabel(option)}
                                 {displaySize(option)}
                                 {cacheLabel(option, " · ")}
-                                {releaseVersion(option) && ` · ${t("version {version}", { version: releaseVersion(option) })}`}
+                                {version && ` · ${t("version {version}", { version })}`}
                                 {option.region && ` · ${option.region}`}
                               </small>
                               {presence && <small className="cn-choice-note">{t(presence.label)}</small>}
-                              {firmwareLabel(option) && (
-                                <small className={option.firmwareIssue ? "cn-choice-note firmware-note warn" : "cn-choice-note firmware-note"}>{firmwareLabel(option)}</small>
+                              {firmware && (
+                                <small className={option.firmwareIssue ? "cn-choice-note firmware-note warn" : "cn-choice-note firmware-note"}>{firmware}</small>
                               )}
                               {on && <Glyph name="check" size={16} stroke={2.4} />}
                             </button>
@@ -1797,15 +1826,11 @@ export function Details({
                     : t("Download options")
           }
           close={() => (sheet === "everything" ? closeEverything() : setSheet(null))}
-          back={() =>
-            sheet === "everything"
-              ? closeEverything()
-              : setSheet(
-                  sheet === "downloads" || sheet === "about"
-                    ? null
-                    : "downloads",
-                )
-          }
+          back={() => {
+            if (sheet === "downloads" && drop) closeDrop();
+            else if (sheet === "everything") closeEverything();
+            else setSheet(sheet === "downloads" || sheet === "about" ? null : "downloads");
+          }}
         >
           {sheet === "downloads" && downloadSettings}
           {sheet === "everything" && <StoreEverything m={everything} close={closeEverything} />}

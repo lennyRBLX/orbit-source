@@ -29,7 +29,7 @@ pub(super) fn ident(row: *const Json, key: &CStr) -> u64 {
 
 #[repr(C)]
 #[derive(PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     device: u64,
     inode: u64,
     size: i64,
@@ -48,7 +48,7 @@ impl Stamp {
         }
     }
 
-    fn receipt(package: *const Json) -> Self {
+    pub(super) fn receipt(package: *const Json) -> Self {
         Self {
             device: ident(package, c"device"),
             inode: ident(package, c"inode"),

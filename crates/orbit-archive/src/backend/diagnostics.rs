@@ -401,7 +401,11 @@ extern "C" fn diagnostics_stage(phase: *const c_char, status: *const c_char, res
 /// Must not be called with the Orbit state lock held.
 pub(super) fn stage_ms(phase: &CStr, ok: bool, started: std::time::Instant) {
     let ms = c_int::try_from(started.elapsed().as_millis()).unwrap_or(c_int::MAX);
-    diagnostics_stage(phase.as_ptr(), if ok { c"ok" } else { c"error" }.as_ptr(), ms);
+    diagnostics_stage(
+        phase.as_ptr(),
+        if ok { c"ok" } else { c"error" }.as_ptr(),
+        ms,
+    );
 }
 
 const PHASES: &[&CStr] = &[
@@ -577,6 +581,24 @@ pub(super) fn snapshot() -> *mut Json {
         let recent = array(object, c"events");
         for event in events {
             append(recent, event.json());
+        }
+    }
+    number(
+        object,
+        c"receiveSocketBuffer",
+        f64::from(super::http_listener::orbit_http_listener_receive_buffer()),
+    );
+    let pools = child(object, c"connectionPools");
+    for (name, status) in [c"public", c"other"]
+        .into_iter()
+        .zip(super::transfer_curl::share::diagnostics())
+    {
+        if let Some((features, failures)) = status {
+            let pool = child(pools, name);
+            flag(pool, c"dns", features & 1 != 0);
+            flag(pool, c"tlsSessions", features & 2 != 0);
+            flag(pool, c"connections", features & 4 != 0);
+            number(pool, c"attachmentFailures", failures as f64);
         }
     }
     number(object, c"eventLimit", EVENT_LIMIT as f64);

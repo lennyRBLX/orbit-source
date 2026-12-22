@@ -50,7 +50,8 @@ export class ApiError extends Error {
 export async function api<T>(path: string, body?: unknown, {
   timeoutMs = 12000,
   signal,
-}: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
+  viewRevision,
+}: { timeoutMs?: number; signal?: AbortSignal; viewRevision?: string } = {}): Promise<T> {
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal?.aborted) abort();
@@ -66,6 +67,12 @@ export async function api<T>(path: string, body?: unknown, {
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
+    if (response.ok && viewRevision && response.headers.get("X-Orbit-View-Revision") !== viewRevision) {
+      // Publication or a service restart raced the system poll. Discard
+      // the old target before spending time parsing the list.
+      controller.abort();
+      throw new ApiError(t("Catalogue refresh is unavailable."), 409);
+    }
     const data = await response.json();
     if (!response.ok)
       // Orbit's fixed messages are catalogue keys, so they arrive translated.

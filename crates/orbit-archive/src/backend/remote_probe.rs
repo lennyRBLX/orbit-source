@@ -163,84 +163,141 @@ impl<'cancel> Probe<'cancel> {
     }
 }
 
-enum Cached {
+enum Cached<T> {
     Loading,
-    Ready {
-        expires: Instant,
-        probe: Arc<Probe<'static>>,
-    },
+    Ready { expires: Instant, probe: Arc<T> },
 }
 
-struct CacheEntry {
+struct CacheEntry<T> {
     url: CString,
     range: bool,
-    response: Cached,
+    response: Cached<T>,
 }
 
-static CACHE: Mutex<[Option<CacheEntry>; CACHE_CAP]> = Mutex::new([const { None }; CACHE_CAP]);
-static CHANGED: Condvar = Condvar::new();
+struct ResponseCache<T> {
+    entries: Mutex<[Option<CacheEntry<T>>; CACHE_CAP]>,
+    changed: Condvar,
+}
+
+static CACHE: ResponseCache<Probe<'static>> = ResponseCache::new();
+
+pub(super) fn expire_metadata(now: Option<Instant>) -> Option<Instant> {
+    CACHE.expire(now)
+}
 
 fn cached_metadata(url: &CStr, range: bool) -> Option<Arc<Probe<'static>>> {
-    if url.count_bytes() >= 2048 {
-        return None;
+    CACHE.get(url, range, || {
+        Probe::fetch(url, Request::metadata(range), None)
+    })
+}
+
+impl<T> ResponseCache<T> {
+    const fn new() -> Self {
+        Self {
+            entries: Mutex::new([const { None }; CACHE_CAP]),
+            changed: Condvar::new(),
+        }
     }
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let slot = loop {
-        let now = Instant::now();
-        let hit = cache.iter().flatten().find_map(|entry| {
-            if entry.range != range || entry.url.as_c_str() != url {
-                return None;
-            }
-            match &entry.response {
-                Cached::Ready { expires, .. } if *expires <= now => None,
-                response => Some(response),
-            }
-        });
-        match hit {
-            Some(Cached::Loading) => {
-                cache = CHANGED.wait(cache).unwrap_or_else(PoisonError::into_inner);
-            }
-            Some(Cached::Ready { probe, .. }) => return Some(probe.clone()),
-            None => {
-                break cache
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, entry)| match entry {
-                        None => Some((None, index)),
-                        Some(CacheEntry {
-                            response: Cached::Ready { expires, .. },
-                            ..
-                        }) => Some((Some(*expires), index)),
-                        Some(_) => None,
-                    })
-                    .min()
-                    .map(|(_, index)| index);
+
+    /// Retire only completed responses. Readers may still hold their own Arc.
+    /// A missing deadline flushes all ready entries at shutdown.
+    fn expire(&self, now: Option<Instant>) -> Option<Instant> {
+        let mut retired = [const { None }; CACHE_CAP];
+        let mut next = None;
+        let mut cache = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        for (entry, old) in cache.iter_mut().zip(&mut retired) {
+            if let Some(CacheEntry {
+                response: Cached::Ready { expires, .. },
+                ..
+            }) = entry
+            {
+                if now.is_none_or(|now| *expires <= now) {
+                    *old = entry.take();
+                } else {
+                    next = Some(next.map_or(*expires, |time: Instant| time.min(*expires)));
+                }
             }
         }
-    };
-    if let Some(slot) = slot {
-        cache[slot] = Some(CacheEntry {
-            url: url.to_owned(),
-            range,
-            response: Cached::Loading,
-        });
+        drop(cache);
+        drop(retired);
+        next
     }
-    drop(cache);
 
-    let probe = Arc::new(Probe::fetch(url, Request::metadata(range), None));
-    if let Some(slot) = slot {
-        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        // Loading slots are reserved and cannot be evicted.
-        cache[slot]
-            .as_mut()
-            .expect("loading provider response")
-            .response = Cached::Ready {
-            expires: Instant::now() + CACHE_TTL,
-            probe: probe.clone(),
+    fn get(&self, url: &CStr, range: bool, fetch: impl FnOnce() -> T) -> Option<Arc<T>> {
+        if url.count_bytes() >= 2048 {
+            return None;
+        }
+        let mut cache = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = loop {
+            let now = Instant::now();
+            let hit = cache.iter().flatten().find_map(|entry| {
+                if entry.range != range || entry.url.as_c_str() != url {
+                    return None;
+                }
+                match &entry.response {
+                    Cached::Ready { expires, .. } if *expires <= now => None,
+                    response => Some(response),
+                }
+            });
+            match hit {
+                Some(Cached::Loading) => {
+                    cache = self
+                        .changed
+                        .wait(cache)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(Cached::Ready { probe, .. }) => return Some(probe.clone()),
+                None => {
+                    break cache
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, entry)| match entry {
+                            None => Some((None, index)),
+                            Some(CacheEntry {
+                                response: Cached::Ready { expires, .. },
+                                ..
+                            }) => Some((Some(*expires), index)),
+                            Some(_) => None,
+                        })
+                        .min()
+                        .map(|(_, index)| index);
+                }
+            }
         };
-        CHANGED.notify_all();
+        let retired = slot.and_then(|slot| {
+            cache[slot].replace(CacheEntry {
+                url: url.to_owned(),
+                range,
+                response: Cached::Loading,
+            })
+        });
+        drop(cache);
+        drop(retired);
+
+        let probe = Arc::new(fetch());
+        if let Some(slot) = slot {
+            let mut cache = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = !cache
+                .iter()
+                .flatten()
+                .any(|entry| matches!(entry.response, Cached::Ready { .. }));
+            // Loading slots are reserved and cannot be evicted.
+            cache[slot]
+                .as_mut()
+                .expect("loading provider response")
+                .response = Cached::Ready {
+                expires: Instant::now() + CACHE_TTL,
+                probe: probe.clone(),
+            };
+            self.changed.notify_all();
+            drop(cache);
+            // A public lookup outside the worker can start a new expiry window.
+            if first {
+                super::remote_metadata::signal(false);
+            }
+        }
+        Some(probe)
     }
-    Some(probe)
 }
 
 fn metadata_response(
@@ -418,7 +475,8 @@ unsafe extern "C" fn remote_download_verify(
 }
 
 fn ban_page(body: &[u8]) -> bool {
-    body.windows(9).any(|part| part.eq_ignore_ascii_case(b"ip banned"))
+    body.windows(9)
+        .any(|part| part.eq_ignore_ascii_case(b"ip banned"))
 }
 
 /// Whether the download URL answered with an IP-ban page. Reads the page
@@ -503,6 +561,10 @@ impl<'a> ArchiveItem<'a> {
             id: &path[..count],
             target,
         })
+    }
+
+    fn metadata_url(&self) -> CString {
+        CString::new([ARCHIVE_METADATA, self.id].concat()).expect("validated Archive.org item ID")
     }
 
     fn address(&self, name: &[u8], capacity: usize) -> Option<CString> {
@@ -616,9 +678,18 @@ fn archive_file(
     address_capacity: Option<usize>,
 ) -> Result<(Option<CString>, FileMetadata), ArchiveError> {
     let item = ArchiveItem::parse(page, release.filename.len()).ok_or(ArchiveError::Unavailable)?;
-    let url =
-        CString::new([ARCHIVE_METADATA, item.id].concat()).expect("validated Archive.org item ID");
-    let probe = Probe::fetch(&url, Request::metadata(false), cancel);
+    let url = item.metadata_url();
+    // Only public item JSON is shared. Selection and the current account
+    // check below still run for each file, and resolution always fetches fresh.
+    let cached;
+    let fresh;
+    let probe = if cancel.is_none() && address_capacity.is_none() {
+        cached = cached_metadata(&url, false).ok_or(ArchiveError::Unavailable)?;
+        &*cached
+    } else {
+        fresh = Probe::fetch(&url, Request::metadata(false), cancel);
+        &fresh
+    };
     let info = probe.info(false);
     if info.missing {
         return Err(ArchiveError::Missing);
@@ -1175,6 +1246,41 @@ mod tests {
                 Some(c"https://archive.org/download/fixture/Game%20Plus%2B.pkg")
             );
             assert_eq!(selected.size, Some(c"2048"));
+        }
+        // Sibling downloads share the public listing. Sweep idle cache ownership
+        // at its exact deadline without disrupting loading or a live reader.
+        {
+            let cache = ResponseCache::new();
+            let listing =
+                br#"{"files":[{"name":"Public.pkg"},{"name":"Private.pkg","private":true}]}"#;
+            let first = ArchiveItem::parse(c"https://archive.org/download/fixture/Public.pkg", 160)
+                .unwrap();
+            let second =
+                ArchiveItem::parse(c"https://archive.org/download/fixture/Private.pkg", 160)
+                    .unwrap();
+            let reader = cache
+                .get(&first.metadata_url(), false, || {
+                    assert!(cache.expire(None).is_none());
+                    listing.to_vec()
+                })
+                .unwrap();
+            let sibling = cache
+                .get(&second.metadata_url(), false, || {
+                    panic!("duplicate listing")
+                })
+                .unwrap();
+            assert!(Arc::ptr_eq(&reader, &sibling));
+            let old = Arc::downgrade(&reader);
+            drop(sibling);
+            let expiry = cache.expire(Some(Instant::now())).unwrap();
+            assert!(cache.expire(Some(expiry)).is_none());
+            assert_eq!(reader.as_slice(), listing);
+            drop(reader);
+            assert!(old.upgrade().is_none());
+            let refreshed = cache
+                .get(&first.metadata_url(), false, || b"{}".to_vec())
+                .unwrap();
+            assert_eq!(refreshed.as_slice(), b"{}");
         }
         // archive distinguishes access and ambiguity from an explicit file
         {

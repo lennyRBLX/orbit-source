@@ -5,6 +5,52 @@ use support::evaluate;
 
 #[test]
 fn metadata_batches_cover_only_visible_titles_once() {
+    // Only changed catalogue lists are needed. Reject a racing replacement
+    // before parsing it, then reload both projections for a new instance.
+    {
+        let result = evaluate(
+            r#"
+            import { catalogueViews, loadViews } from "./src/catalog/views.ts";
+            const system = {version:"1", instanceId:"one", catalogueRevision:1,
+              gamesRevision:"g1", addonsRevision:"a1"};
+            const calls = [], seen = [];
+            let stale = false;
+            globalThis.fetch = async url => {
+              const games = url === "/api/v1/catalog";
+              calls.push(games ? "games" : "addons");
+              const view = games ? system.gamesRevision : system.addonsRevision;
+              if (!view && !games) return Response.json({}, {status:404});
+              const headers = new Headers();
+              if (view) headers.set("X-Orbit-View-Revision", stale && games ? "future" : view);
+              return Response.json([], {headers});
+            };
+            let loaded = {key:"", target:""};
+            async function poll() {
+              const next = catalogueViews(system);
+              try {
+                const lists = await loadViews(next, loaded, new AbortController().signal);
+                seen.push([!!lists.games, !!lists.addons]);
+                loaded = next;
+              } catch (error) { seen.push(error.status); }
+            }
+            await poll(); await poll();
+            system.gamesRevision = "g2"; await poll();
+            system.addonsRevision = "a2"; await poll();
+            system.gamesRevision = "g3"; system.addonsRevision = "a3";
+            stale = true; await poll(); stale = false; await poll();
+            system.instanceId = "two"; await poll();
+            delete system.gamesRevision; delete system.addonsRevision; await poll();
+            console.log(JSON.stringify({calls, seen}));
+            "#,
+        );
+        assert_eq!(
+            result,
+            json!({
+                "calls":["games","addons","games","addons","games","addons","games","addons","games","addons","games","addons"],
+                "seen":[[true,true],[false,false],[true,false],[false,true],409,[true,true],[true,true],[true,true]],
+            }),
+        );
+    }
     // visible batches request only their package metadata
     {
         let result = evaluate(
@@ -180,6 +226,57 @@ fn download_metadata_stays_per_source() {
 
 #[test]
 fn artwork_cache_shares_work_and_keeps_route_variants() {
+    // A suspended browser resumes with one idle timer. A reclaimed lease stays alive.
+    {
+        let result = evaluate(
+            r#"
+            import { acquireArtwork, cachedArtwork } from "./src/artworkCache.ts";
+            import { artworkRequest, gameArtwork } from "./src/artworkRoute.ts";
+            globalThis.window ??= globalThis;
+            let now = 1000;
+            Date.now = () => now;
+            const timers = new Map();
+            let serial = 0;
+            globalThis.setTimeout = (callback, delay) => {
+              timers.set(++serial, {callback, due: now + delay});
+              return serial;
+            };
+            globalThis.clearTimeout = id => timers.delete(id);
+            const advance = duration => {
+              now += duration;
+              for (const [id, timer] of [...timers]) {
+                if (timer.due > now) continue;
+                timers.delete(id);
+                timer.callback();
+              }
+            };
+            const revoked = [];
+            const revoke = URL.revokeObjectURL.bind(URL);
+            URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
+            globalThis.fetch = async () => new Response(new Uint8Array([1]), {headers: {"content-type": "image/png"}});
+            const cover = id => artworkRequest(gameArtwork(id, "cover"), "cover");
+            const a = cover("first"), b = cover("second");
+            const first = acquireArtwork(a), second = acquireArtwork(b);
+            const [one, two] = await Promise.all([first.ready, second.ready]);
+            first.release();
+            second.release();
+            const timersWhileIdle = timers.size;
+            advance(5 * 60_000);
+            const reopened = acquireArtwork(a);
+            advance(20 * 60_000);
+            const retained = await reopened.ready === one && cachedArtwork(a) === one && !revoked.includes(one);
+            const expired = revoked.length === 1 && revoked[0] === two && !cachedArtwork(b);
+            reopened.release();
+            advance(15 * 60_000);
+            console.log(JSON.stringify({timersWhileIdle, retained, expired,
+              final: revoked.length === 2 && revoked[1] === one && !timers.size}));
+            "#,
+        );
+        assert_eq!(
+            result,
+            json!({"timersWhileIdle": 1, "retained": true, "expired": true, "final": true}),
+        );
+    }
     // artwork requests share active work and keep recent results
     {
         let result = evaluate(
@@ -353,6 +450,55 @@ fn artwork_cache_shares_work_and_keeps_route_variants() {
 
 #[test]
 fn visible_artwork_is_fetched_first_and_collected_promptly() {
+    // Coalesce due cover tickets, leave bodies for the original GET and
+    // fall back on a missing status endpoint. A lone cover skips status.
+    {
+        let result = evaluate(
+            r#"
+            import { acquireArtwork } from "./src/artworkCache.ts";
+            import { artworkRequest, gameArtwork } from "./src/artworkRoute.ts";
+            let now = 0;
+            Date.now = () => now;
+            const tasks = new Map();
+            let serial = 0;
+            globalThis.clearTimeout = id => tasks.delete(id);
+            globalThis.setTimeout = (callback, delay) => {
+              const id = ++serial;
+              tasks.set(id, callback);
+              if (delay < 60_000) queueMicrotask(() => {
+                if (tasks.delete(id)) { now += delay; callback(); }
+              });
+              return id;
+            };
+            const status = [];
+            const reads = new Map();
+            globalThis.fetch = async url => {
+              const target = new URL(url, "http://fixture");
+              if (target.pathname === "/api/v1/artwork/status") {
+                const tickets = target.searchParams.get("tickets").split(",");
+                status.push(tickets.length);
+                return status.length === 1 ? Response.json({pending: 3}) : new Response(null, {status: 404});
+              }
+              const name = target.pathname.split("/")[4];
+              const count = (reads.get(name) || 0) + 1;
+              reads.set(name, count);
+              if (count === 1) return Response.json({pending: true, ticket: name.repeat(66)}, {status: 202});
+              return new Response(new Uint8Array([1]), {headers: {"content-type": "image/png"}});
+            };
+            async function load(name) {
+              const lease = acquireArtwork(artworkRequest(gameArtwork(name, "cover"), "cover"));
+              try { return !!(await lease.ready); } finally { lease.release(); }
+            }
+            const first = await load("a");
+            const pair = await Promise.all([load("b"), load("c")]);
+            console.log(JSON.stringify({first, pair, status, reads: [...reads]}));
+            "#,
+        );
+        assert_eq!(
+            result,
+            json!({"first":true,"pair":[true,true],"status":[2,2],"reads":[["a",2],["b",2],["c",2]]}),
+        );
+    }
     // visible previews get the next available artwork slot
     {
         let result = evaluate(
@@ -387,7 +533,16 @@ fn visible_artwork_is_fetched_first_and_collected_promptly() {
             console.log(JSON.stringify(calls));
             "#,
         );
-        assert_eq!(result, json!(["one/cover", "two/cover", "three/cover", "detail/preview-0", "queued/cover"]));
+        assert_eq!(
+            result,
+            json!([
+                "one/cover",
+                "two/cover",
+                "three/cover",
+                "detail/preview-0",
+                "queued/cover"
+            ])
+        );
     }
     // covers and previews collect pending results promptly
     {
@@ -456,4 +611,70 @@ fn visible_artwork_is_fetched_first_and_collected_promptly() {
             }),
         );
     }
+}
+
+#[test]
+fn activity_cache_keeps_inventory_progress_and_rejects_stale_favorites() {
+    // A matching status response must reuse both arrays and publish fresh work.
+    let result = evaluate(
+        r#"
+        import { restoreInventory } from "./src/snapshot.ts";
+        import { FavoriteCache } from "./src/favorites.ts";
+        const inventory = {
+          inventoryRevision: "console.i1", games: [{titleId:"PPSA12345", sizeBytes:10}],
+          capabilities: ["pkg_install"], action: null, refreshAfter: 0,
+        };
+        const base = restoreInventory(inventory, null);
+        const status = {inventoryRevision:"console.i1", inventoryUnchanged:true,
+          action:{state:"running"}, refreshAfter:3};
+        const update = restoreInventory(status, base, "console.i1");
+        const resized = restoreInventory({...inventory, inventoryRevision:"console.i2",
+          games:[{titleId:"PPSA12345", sizeBytes:18}], capabilities:[]}, update, "console.i1");
+        const calls = [], publishes = [];
+        let legacy = false;
+        globalThis.fetch = async (url, options) => {
+          const body = options.body ? JSON.parse(options.body) : null;
+          calls.push(body?.gameIds ?? body?.gameId ?? "read");
+          if (legacy) {
+            if (body?.gameId === "second") return Response.json({error:"Could not save favourites."}, {status:503});
+            return Response.json(["second", "unrelated"]);
+          }
+          return Response.json({favoritesRevision:"console.f2",favorites:["unrelated"]});
+        };
+        const cache = new FavoriteCache();
+        const full = {favoritesRevision:"console.f1", favorites:["first","second","unrelated"]};
+        const publish = ids => publishes.push(ids);
+        cache.poll().apply("console", full, publish);
+        const old = cache.poll();
+        old.apply("console", {favoritesRevision:"console.f1", favoritesUnchanged:true}, publish);
+        const change = cache.change(["first","second","first"], false, publish);
+        const during = cache.poll();
+        await change;
+        for (const poll of [old, during]) poll.apply("console", full, publish);
+        const after = cache.poll().query;
+        cache.reset();
+        const reset = cache.poll().query;
+        legacy = true;
+        cache.poll().apply("legacy", {favorites:full.favorites}, publish);
+        let failed = false;
+        try { await cache.change(["first", "second"], false, publish); } catch { failed = true; }
+        console.log(JSON.stringify({
+          reuse: update.games === base.games && update.capabilities === base.capabilities,
+          action:update.action.state, refresh:update.refreshAfter,
+          changed:[resized.games[0].sizeBytes, resized.capabilities.length],
+          missing:restoreInventory(status, null, "console.i1"),
+          mismatch:restoreInventory(status, base, "restart.i1"),
+          calls, publishes, after, reset, failed,
+        }));
+        "#,
+    );
+    assert_eq!(
+        result,
+        json!({
+            "reuse":true, "action":"running", "refresh":3, "changed":[18,0],
+            "missing":null, "mismatch":null, "after":"&favoritesRevision=console.f2",
+            "calls":[["first","second"],"first","second","read"], "reset":"", "failed":true,
+            "publishes":[["first","second","unrelated"],["unrelated"],["first","second","unrelated"],["second","unrelated"]],
+        })
+    );
 }

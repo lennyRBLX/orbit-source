@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use fancy_regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
@@ -170,27 +171,40 @@ pub fn run(args: &[&str]) -> Result<()> {
     }
     let report = options.report.unwrap().canonicalize()?;
     let out = options.output.unwrap();
-    if out.exists() {
-        ensure!(
-            out.canonicalize()? != report,
-            "output must differ from the original report"
-        );
-    }
+    let mut published = None;
     loop {
-        let data: Value = serde_json::from_slice(&fs::read(&report)?)?;
+        if out.exists() {
+            ensure!(
+                out.canonicalize()? != report,
+                "output must differ from the original report"
+            );
+        }
+        let input = fs::read(&report)?;
+        let digest = options.watch.then(|| Sha256::digest(&input));
+        if let Some((last, expected)) = &published
+            && digest.as_ref() == Some(last)
+            && crate::release::checksum(&out)
+                .as_ref()
+                .is_ok_and(|actual| actual == expected)
+        {
+            thread::sleep(Duration::from_secs(15));
+            continue;
+        }
+        let data: Value = serde_json::from_slice(&input)?;
+        drop(input);
         let mut rows = Vec::new();
         for r in data["results"].as_array().into_iter().flatten() {
             rows.push(json!({"releaseId":r.get("releaseId").context("missing releaseId")?,"game":r["game"],"archiveInspectionStatus":r["status"],"metadataHints":evidence(r)?}));
         }
         let output =
             json!({"sourceReport":report,"published":false,"applied":false,"results":rows});
-        crate::dependencies::write(
-            &out,
-            (serde_json::to_string_pretty(&output)? + "\n").as_bytes(),
-        )?;
+        let mut body = serde_json::to_vec_pretty(&output)?;
+        body.push(b'\n');
+        crate::dependencies::write(&out, &body)?;
         if !options.watch || !matches!(data["phase"].as_str(), Some("running" | "stopping")) {
             break;
         }
+        published = digest.map(|hash| (hash, format!("{:x}", Sha256::digest(&body))));
         thread::sleep(Duration::from_secs(15));
     }
     Ok(())

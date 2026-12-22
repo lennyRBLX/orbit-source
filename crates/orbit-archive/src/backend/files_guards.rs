@@ -2,8 +2,8 @@
 use std::ffi::{CStr, CString, c_char};
 
 use super::super::{
-    http_response::Request,
-    json::{self, Json},
+    library_view::guarded_game_paths,
+    package_receipts::Installing,
     queue_storage::{jobs, partial_name},
     state_lock::OrbitLock,
 };
@@ -12,7 +12,6 @@ use super::{absolute, admission, related, removal::Job};
 unsafe extern "C" {
     fn orbit_files_guard_state_path_locked() -> *const c_char;
     fn packages_path_busy(path: *const c_char) -> bool;
-    fn library_snapshot(refresh: bool) -> *mut Json;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,12 +35,16 @@ impl Reason {
     }
 }
 
-pub(super) struct Guards(Vec<(CString, Reason)>);
+pub(super) struct Guards {
+    paths: Vec<(CString, Reason)>,
+    installs: Option<Installing>,
+    inventory_failed: bool,
+}
 
 impl Guards {
     fn push(&mut self, path: CString, reason: Reason) {
         if !path.is_empty() {
-            self.0.push((path, reason));
+            self.paths.push((path, reason));
         }
     }
 
@@ -70,39 +73,48 @@ impl Guards {
         }
     }
 
-    fn library(&mut self) {
-        // Library snapshots can acquire the queue lock. Collect after releasing it.
-        let inventory = Request(unsafe { library_snapshot(false) });
-        for game in unsafe { json::children(inventory.field(c"games")) } {
-            let flag = |key: &CStr| unsafe {
-                json::cJSON_IsTrue(json::cJSON_GetObjectItemCaseSensitive(game, key.as_ptr())) != 0
-            };
-            if flag(c"installed") || flag(c"mounted") {
-                let path = unsafe { json::text(game, c"path") };
-                self.push(path.to_owned(), Reason::Game);
-            }
-        }
+    pub(super) fn listing() -> Self {
+        let mut guards = Self::collect();
+        guards.installs = Installing::snapshot();
+        guards
     }
 
     pub(super) fn collect() -> Self {
-        let mut guards = Self(Vec::new());
+        let mut guards = Self {
+            paths: Vec::new(),
+            installs: None,
+            inventory_failed: false,
+        };
         for path in admission::guard_paths().into_iter().flatten() {
             guards.push(path, Reason::Busy);
         }
         guards.downloads();
-        guards.library();
+        // Scheduling a refresh can acquire the queue lock. Release it first.
+        if let Some(paths) = guarded_game_paths()
+            && guards.paths.try_reserve(paths.len()).is_ok()
+        {
+            guards
+                .paths
+                .extend(paths.into_iter().map(|path| (path, Reason::Game)));
+        } else {
+            guards.inventory_failed = true;
+        }
         guards
     }
 
     pub(super) fn locked(&self, path: &CStr) -> &'static CStr {
         let found = self
-            .0
+            .paths
             .iter()
             .filter(|(guard, _)| related(guard.to_bytes(), path.to_bytes()))
             .map(|&(_, reason)| reason)
+            .chain(self.inventory_failed.then_some(Reason::Game))
             .min();
         if found.is_none_or(|reason| reason >= Reason::Install)
-            && unsafe { packages_path_busy(path.as_ptr()) }
+            && self.installs.as_ref().map_or_else(
+                || unsafe { packages_path_busy(path.as_ptr()) },
+                |snapshot| snapshot.busy(path),
+            )
         {
             Reason::Install.key()
         } else {

@@ -4,6 +4,7 @@
 // (POST /api/v1/downloads/<id>/replace-link), keeping the part already downloaded.
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { shareSnapshot } from "./snapshot";
 import { Modal } from "./components";
 import { Select } from "./Select";
 import { bytes, type Job, type Storage } from "./types";
@@ -71,29 +72,66 @@ export function AddLinks({
   const [status, setStatus] = useState<LinksStatus | null>(null);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
-  const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
+  const [retry, setRetry] = useState(0);
   const checking = sending || status?.state === "checking";
   const links = parseLinks(text);
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
 
-  // Follows the PS5's check of this batch until every link is added or refused.
-  async function follow(batch: string) {
-    while (alive.current) {
-      await new Promise((resolve) => setTimeout(resolve, 700));
-      if (!alive.current) return;
-      const next = await api<LinksStatus>("/links").catch(() => null);
-      if (!alive.current) return;
-      if (!next || next.id !== batch) continue;
-      setStatus(next);
-      void refresh().catch(() => {});
-      if (next.state !== "checking") return;
-    }
-  }
+  // A retry only reads the existing batch. Never send the submitted URLs again.
+  const batch = status?.state === "checking" && !error ? status.id : null;
+  useEffect(() => {
+    if (!batch || !status) return;
+    const controller = new AbortController();
+    let previous = status;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let running = false;
+    let delay = 700;
+    const follow = async () => {
+      clearTimeout(timer);
+      if (running || document.hidden || controller.signal.aborted) return;
+      running = true;
+      try {
+        const next = await api<LinksStatus>("/links", undefined, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (next.id !== batch) {
+          setError(t("This verification session is no longer active."));
+          return;
+        }
+        delay = 700;
+        const shared = shareSnapshot(previous, next);
+        if (shared !== previous) {
+          setStatus(shared);
+          if (shared.state !== "checking" || shared.items.some((item, index) =>
+            item.state === "queued" && previous.items[index]?.state !== "queued")) {
+            void refreshRef.current().catch(() => {});
+          }
+          previous = shared;
+          if (shared.state !== "checking") return;
+        }
+      } catch {
+        delay = Math.min(delay * 2, 10000);
+      } finally {
+        running = false;
+      }
+      if (!controller.signal.aborted && !document.hidden) timer = setTimeout(follow, delay);
+    };
+    if (retry) void follow();
+    else if (!document.hidden) timer = setTimeout(follow, delay);
+    document.addEventListener("visibilitychange", follow);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      document.removeEventListener("visibilitychange", follow);
+    };
+  }, [batch, retry]);
   async function submit() {
+    if (sending || status) return;
     const problem = replace ? linkProblem(links.slice(0, 1)) : linkProblem(links);
     if (problem) { setError(problem); return; }
     if (replace && links.length > 1) { setError(t("Paste one link.")); return; }
     if (!replace && !storageId) { setError(t("Connect a drive first.")); return; }
+    setRetry(0);
     setSending(true);
     setError("");
     try {
@@ -102,7 +140,9 @@ export function AddLinks({
         : await api<LinksStatus>("/links", { urls: links, storageId });
       setStatus(started);
       setSending(false);
-      await follow(started.id);
+      if (started.state !== "checking" || started.items.some(item => item.state === "queued")) {
+        void refreshRef.current().catch(() => {});
+      }
     } catch (e) {
       setError(t((e as Error).message));
       setSending(false);
@@ -159,11 +199,11 @@ export function AddLinks({
         ) : (
           <>
             <p role="status">
-              {status.state === "checking"
+              {error || (status.state === "checking"
                 ? t("Checking links and waiting for any provider verification…")
                 : replace
                   ? status.items[0]?.state === "queued" ? t("Link replaced. The download continues.") : t("The link wasn't replaced.")
-                  : t("{added} of {total} added to Downloads.", { added, total: status.items.length })}
+                  : t("{added} of {total} added to Downloads.", { added, total: status.items.length }))}
             </p>
             <ol className="link-results">
               {status.items.map((item, i) => (
@@ -178,7 +218,11 @@ export function AddLinks({
               ))}
             </ol>
             <div className="actions">
-              <button className="primary" type="button" disabled={status.state === "checking"} onClick={close} data-initial-focus>
+              {error && <button type="button" onClick={() => {
+                setError("");
+                setRetry(count => count + 1);
+              }}>{t("Try again")}</button>}
+              <button className="primary" type="button" disabled={status.state === "checking" && !error} onClick={close} data-initial-focus>
                 {t("Done")}
               </button>
               {!replace && status.state !== "checking" && (

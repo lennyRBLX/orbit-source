@@ -95,7 +95,44 @@ fn identity(owner: &mut Response, probe: &Response, length: i64) {
     owner.modified = probe.modified;
 }
 
-fn range_support(owner: *mut Transfer, conditions: *mut c_void, result: &mut c_uint) -> c_int {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeCheck {
+    Accepted,
+    Unsupported,
+    LocalFailure,
+    NoAnswer,
+    TransportFailure,
+    HttpFailure,
+}
+
+impl RangeCheck {
+    fn code(self) -> c_int {
+        match self {
+            Self::Accepted => 1,
+            Self::Unsupported => 0,
+            Self::NoAnswer => -2,
+            Self::LocalFailure | Self::TransportFailure | Self::HttpFailure => -1,
+        }
+    }
+
+    fn failure(response: &Response, code: c_uint) -> Self {
+        if response.status != 0 {
+            Self::HttpFailure
+        } else if response.error[0] == 0 && orbit_transfer_no_answer(code) {
+            Self::NoAnswer
+        } else {
+            Self::TransportFailure
+        }
+    }
+
+    fn banned(self, cancel: Option<&AtomicBool>, check: impl FnOnce() -> bool) -> bool {
+        matches!(self, Self::Unsupported | Self::HttpFailure)
+            && !cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+            && check()
+    }
+}
+
+fn range_support(owner: *mut Transfer, conditions: *mut c_void, result: &mut c_uint) -> RangeCheck {
     range_check(owner, conditions, result, false)
 }
 
@@ -103,7 +140,7 @@ fn range_support(owner: *mut Transfer, conditions: *mut c_void, result: &mut c_u
 /// are signed for GET only and answer HEAD with 403, so the file identity is
 /// read from the ranged response instead.
 pub(super) fn range_identity(owner: *mut Transfer, result: &mut c_uint) -> c_int {
-    range_check(owner, ptr::null_mut(), result, true)
+    range_check(owner, ptr::null_mut(), result, true).code()
 }
 
 fn range_check(
@@ -111,21 +148,21 @@ fn range_check(
     conditions: *mut c_void,
     result: &mut c_uint,
     record: bool,
-) -> c_int {
+) -> RangeCheck {
     let owner_state = unsafe { orbit_transfer_probe_state(owner) };
     let Some(probe) = Probe::new(owner, ptr::null_mut(), ptr::null(), Kind::Range) else {
         set(
             unsafe { &mut (*owner_state.response).error },
             b"Could not initialize range check.",
         );
-        return -1;
+        return RangeCheck::LocalFailure;
     };
     let Some(easy) = Easy::new(probe.ptr()) else {
         set(
             unsafe { &mut (*owner_state.response).error },
             b"Could not initialize range check.",
         );
-        return -1;
+        return RangeCheck::LocalFailure;
     };
     easy.range(0, 1, conditions);
     easy.timeout(30);
@@ -140,13 +177,13 @@ fn range_check(
             identity(owner, response, response.length);
         }
         *result = 0;
-        return 0;
+        return RangeCheck::Unsupported;
     }
     if *result == 0 && response.accepted && state.written == 1 {
         if record || (owner_state.probe && owner_state.guarded) {
             identity(owner, response, response.total);
         }
-        return 1;
+        return RangeCheck::Accepted;
     }
     owner.status = response.status;
     owner.challenge = response.challenge;
@@ -162,11 +199,7 @@ fn range_check(
         );
         set(&mut owner.error, message.as_bytes());
     }
-    if response.error[0] == 0 && response.status == 0 && orbit_transfer_no_answer(*result) {
-        -2
-    } else {
-        -1
-    }
+    RangeCheck::failure(response, *result)
 }
 
 #[unsafe(no_mangle)]
@@ -175,7 +208,7 @@ pub(super) unsafe extern "C" fn orbit_transfer_range_support(
     conditions: *mut c_void,
     result: *mut c_uint,
 ) -> c_int {
-    range_support(owner, conditions, unsafe { &mut *result })
+    range_support(owner, conditions, unsafe { &mut *result }).code()
 }
 
 struct ErrorBuffer {
@@ -212,10 +245,10 @@ unsafe extern "C" fn transfer_validate_capture(
     let mut result = 0;
     let checked = range_support(owner.ptr(), ptr::null_mut(), &mut result);
     let response = unsafe { &*owner.state().response };
-    if checked != 1 {
-        if !unsafe { cancel.as_ref() }.is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::SeqCst))
-            && unsafe { super::remote_probe::remote_download_banned((*release).url.as_ptr(), cancel) }
-        {
+    if checked != RangeCheck::Accepted {
+        if checked.banned(unsafe { cancel.as_ref() }, || unsafe {
+            super::remote_probe::remote_download_banned((*release).url.as_ptr(), cancel)
+        }) {
             buffer.fail(super::remote_probe::BANNED_TEXT.to_bytes());
             return super::remote_probe::BANNED;
         }
@@ -341,6 +374,35 @@ pub(super) unsafe extern "C" fn transfer_probe_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_checks_only_ambiguous_http_failures() {
+        let mut response: Response = unsafe { std::mem::zeroed() };
+        let cancel = AtomicBool::new(false);
+        let mut requests = 0;
+        let mut check = || {
+            requests += 1;
+            true
+        };
+        let timeout = RangeCheck::failure(&response, 28);
+        assert_eq!(timeout.code(), -2);
+        for result in [
+            RangeCheck::Accepted,
+            RangeCheck::LocalFailure,
+            timeout,
+            RangeCheck::failure(&response, 1),
+        ] {
+            assert!(!result.banned(Some(&cancel), &mut check));
+        }
+        response.status = 403;
+        let rejected = RangeCheck::failure(&response, 0);
+        assert_eq!(rejected.code(), -1);
+        assert!(rejected.banned(Some(&cancel), &mut check));
+        assert!(RangeCheck::Unsupported.banned(None, &mut check));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!rejected.banned(Some(&cancel), &mut check));
+        assert_eq!(requests, 2);
+    }
 
     #[test]
     fn link_size_uses_the_full_file_for_partial_probe_responses() {

@@ -3,13 +3,11 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
-use std::sync::{Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
 
 use super::{
     fs,
     json::{self, Json},
-    public_feed, state_file, text,
+    public_feed, text,
 };
 
 const FEED_URL: &CStr =
@@ -359,104 +357,49 @@ unsafe extern "C" fn announcements_parse(
     feed.unwrap_or_default().json(now, version)
 }
 
-enum CacheUpdate {
-    Replace(Feed),
-    Clear,
-}
-
-fn refresh(directory: RawFd) -> Option<CacheUpdate> {
+fn refresh(directory: RawFd) -> Option<Feed> {
     let (status, bytes) = public_feed::fetch(FEED_URL, c"ORBIT_TEST_ANNOUNCEMENTS_URL", MAX_FEED);
     match status {
         200 => {
             let feed = Feed::parse(&bytes)?;
-            let _ = state_file::replace_and_sync(directory, CACHE_NAME, CACHE_TEMP, &bytes);
-            Some(CacheUpdate::Replace(feed))
+            STATE.persist(directory, CACHE_NAME, CACHE_TEMP, &bytes);
+            Some(feed)
         }
         404 => {
             // The feed may not exist until the first announcement is posted.
             let _ = fs::unlink(directory, CACHE_NAME, false);
-            Some(CacheUpdate::Clear)
+            Some(Feed::default())
         }
         _ => None,
     }
 }
 
-#[derive(Default)]
-struct State {
-    feed: Feed,
-    loaded: bool,
-    checked: Option<libc::time_t>,
-    worker: Option<JoinHandle<Option<CacheUpdate>>>,
-}
-
-impl State {
-    fn finish(&mut self) {
-        if let Some(worker) = self.worker.take()
-            && let Ok(Some(update)) = worker.join()
-        {
-            self.feed = match update {
-                CacheUpdate::Replace(feed) => feed,
-                CacheUpdate::Clear => Feed::default(),
-            };
-        }
-    }
-
-    fn poll(&mut self, directory: RawFd, now: libc::time_t) {
-        if !self.loaded {
-            self.feed = public_feed::read_cache(directory, CACHE_NAME, MAX_FEED)
-                .and_then(|raw| Feed::parse(&raw))
-                .unwrap_or_default();
-            self.loaded = true;
-        }
-        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.finish();
-        }
-        let due = self
-            .checked
-            .is_none_or(|checked| now < checked || now.saturating_sub(checked) >= REFRESH);
-        if self.worker.is_none() && due {
-            self.checked = Some(now);
-            self.worker = thread::Builder::new()
-                .name("Orbit announcements".into())
-                .stack_size(1024 * 1024)
-                .spawn(move || refresh(directory))
-                .ok();
-        }
-    }
-}
-
-static STATE: Mutex<State> = Mutex::new(State {
-    feed: Feed(Vec::new()),
-    loaded: false,
-    checked: None,
-    worker: None,
-});
+static STATE: public_feed::Refresh<Feed> = public_feed::Refresh::new();
 
 pub(super) fn stop() {
-    // The HTTP listener is already quiescent. The worker never takes this lock.
-    STATE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .finish();
+    STATE.stop();
 }
 
 pub(super) fn status() -> *mut Json {
     let directory = unsafe { orbit_state_dir() };
     let now = unsafe { libc::time(ptr::null_mut()) };
     let version = public_feed::running_version();
-    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    state.poll(directory, now);
+    let (feed, refreshing) = STATE.poll(
+        "Orbit announcements",
+        now,
+        REFRESH,
+        || {
+            public_feed::read_cache(directory, CACHE_NAME, MAX_FEED)
+                .and_then(|raw| Feed::parse(&raw))
+                .unwrap_or_default()
+        },
+        move |_, _| refresh(directory),
+    );
     let result = unsafe { json::cJSON_CreateObject() };
-    let list = state.feed.json(now, version);
+    let list = feed.json(now, version);
     if unsafe { json::cJSON_AddItemToObject(result, c"announcements".as_ptr(), list) } == 0 {
         unsafe { json::cJSON_Delete(list) };
     }
-    unsafe {
-        json::cJSON_AddBoolToObject(
-            result,
-            c"refreshing".as_ptr(),
-            c_int::from(state.worker.is_some()),
-        )
-    };
+    unsafe { json::cJSON_AddBoolToObject(result, c"refreshing".as_ptr(), c_int::from(refreshing)) };
     result
 }

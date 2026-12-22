@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 
 use super::{
     json::{self, Json},
-    package_platform::{Progress, package_platform_poll, package_platform_submit, stream_port},
+    package_platform::{Progress, package_platform_submit, poll_with, stream_port},
     package_ws::{Message, Socket, WINDOW_REQUEST},
     release::Release,
+    shadowmount_transport::Reader,
     state_lock::OrbitLock,
     transfer_curl::{Easy, response_status},
 };
@@ -256,6 +257,7 @@ pub(super) fn chunk_route(token: &CStr, id: i64) -> CString {
 
 /// A block a connection has taken to fetch.
 pub(super) struct Claim {
+    spare: Vec<u8>,
     start: i64,
     length: i64,
     /// The installer is waiting on it; shared with the pool's block.
@@ -370,10 +372,19 @@ impl Window {
         }
     }
 
+    fn next_buffer(run: &mut std::collections::VecDeque<Claim>) -> Vec<u8> {
+        let Some(claim) = run.front_mut() else {
+            return Vec::new();
+        };
+        let mut buffer = std::mem::take(&mut claim.spare);
+        buffer.reserve_exact(claim.length as usize);
+        buffer
+    }
+
     /// Take `run` as the blocks to fetch next.
     fn begin(&mut self, run: std::collections::VecDeque<Claim>) {
-        self.data = Vec::with_capacity(run.front().map_or(0, |claim| claim.length) as usize);
         self.run = run;
+        self.data = Self::next_buffer(&mut self.run);
         self.block_began = Instant::now();
     }
 
@@ -407,8 +418,7 @@ impl Window {
         let Some(claim) = self.run.pop_front() else {
             return;
         };
-        let next = self.run.front().map_or(0, |next| next.length) as usize;
-        let data = std::mem::replace(&mut self.data, Vec::with_capacity(next));
+        let data = std::mem::replace(&mut self.data, Self::next_buffer(&mut self.run));
         let now = Instant::now();
         if let Some(signals) = unsafe { self.signals.as_ref() } {
             let seconds = self.mark.0.elapsed().as_secs_f64().max(0.001);
@@ -634,6 +644,8 @@ const BLOCK_LIMIT: usize = 16;
 const RUN: usize = AHEAD;
 
 struct Block {
+    // An evicted allocation belongs to one replacement, never an extra slot.
+    spare: Vec<u8>,
     start: i64,
     length: i64,
     /// `None` while a connection is still fetching it.
@@ -681,10 +693,13 @@ pub(super) fn ahead(end: i64, total: i64, held: &[i64]) -> Vec<(i64, i64)> {
 /// The fetched block to drop for room, from `(fetched, read, used)`: the least
 /// recently used block already read, else the oldest unread one. A block still
 /// being fetched is never dropped.
-pub(super) fn evict(blocks: &[(bool, bool, u64)]) -> Option<usize> {
-    (0..blocks.len())
-        .filter(|&index| blocks[index].0)
-        .min_by_key(|&index| (!blocks[index].1, blocks[index].2))
+pub(super) fn evict(blocks: impl IntoIterator<Item = (bool, bool, u64)>) -> Option<usize> {
+    blocks
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (ready, _, _))| *ready)
+        .min_by_key(|(_, (_, read, used))| (!*read, *used))
+        .map(|(index, _)| index)
 }
 
 struct Shared {
@@ -743,6 +758,7 @@ impl Shared {
         first.waiting = None;
         let urgent = first.urgent.load(Ordering::Relaxed);
         let mut run = std::collections::VecDeque::from([Claim {
+            spare: std::mem::take(&mut first.spare),
             start,
             length,
             urgent: std::sync::Arc::clone(&first.urgent),
@@ -768,6 +784,7 @@ impl Shared {
             block.taken = true;
             block.waiting = None;
             run.push_back(Claim {
+                spare: std::mem::take(&mut block.spare),
                 start: next,
                 length: block.length,
                 urgent: std::sync::Arc::clone(&block.urgent),
@@ -778,13 +795,20 @@ impl Shared {
     }
 
     /// Put a block back in the queue for another connection.
-    fn requeue(&mut self, start: i64, length: i64, front: bool) {
+    fn requeue(&mut self, claim: Claim, front: bool) {
+        let Claim {
+            start,
+            length,
+            spare,
+            ..
+        } = claim;
         if let Some(block) = self
             .blocks
             .iter_mut()
             .find(|block| block.start == start && block.data.is_none())
         {
             block.taken = false;
+            block.spare = spare;
         }
         if front {
             self.queue.push_front((start, length));
@@ -817,18 +841,24 @@ impl Pool {
 
     /// Queue a block; urgent ones jump the queue. Makes room by dropping old blocks.
     fn want(&self, shared: &mut Shared, start: i64, length: i64, urgent: bool) {
+        let mut spare = Vec::new();
         if shared.blocks.len() >= BLOCK_LIMIT {
-            let ages: Vec<(bool, bool, u64)> = shared
+            let ages = shared
                 .blocks
                 .iter()
-                .map(|block| (block.data.is_some(), block.read, block.used))
-                .collect();
-            if let Some(index) = evict(&ages) {
-                shared.blocks.swap_remove(index);
+                .map(|block| (block.data.is_some(), block.read, block.used));
+            if let Some(index) = evict(ages) {
+                spare = shared.blocks.swap_remove(index).data.unwrap_or_default();
+                spare.clear();
+            } else if shared.blocks.iter().filter(|b| b.failed.is_none()).count() >= BLOCK_LIMIT {
+                // Every byte slot is in use. A completion wakes the reader to
+                // retry this demand. Failed entries only hold error details.
+                return;
             }
         }
         shared.clock += 1;
         shared.blocks.push(Block {
+            spare,
             start,
             length,
             data: None,
@@ -866,21 +896,22 @@ impl Pool {
     /// with `all` the first too, for other connections to fetch.
     fn give_back(&self, window: &mut Window, all: bool, front: bool) {
         let keep = usize::from(!all);
-        if all {
-            window.data.clear();
-        }
         if window.run.len() <= keep {
             return;
         }
-        let given: Vec<Claim> = window.run.drain(keep..).collect();
+        if all {
+            window.data.clear();
+            window.run[0].spare = std::mem::take(&mut window.data);
+        }
+        let given = window.run.drain(keep..);
         let mut shared = self.lock();
         if front {
-            for claim in given.iter().rev() {
-                shared.requeue(claim.start, claim.length, true);
+            for claim in given.rev() {
+                shared.requeue(claim, true);
             }
         } else {
-            for claim in &given {
-                shared.requeue(claim.start, claim.length, false);
+            for claim in given {
+                shared.requeue(claim, false);
             }
         }
         self.changed.notify_all();
@@ -934,6 +965,7 @@ impl Pool {
                     .iter_mut()
                     .find(|block| Some(block.start) == start && block.data.is_none())
                 {
+                    window.data = Vec::new();
                     block.failed = Some(reason);
                     block.gone = gone;
                 }
@@ -1609,6 +1641,7 @@ pub(super) fn serve(
         total,
         id,
         api: &api,
+        status: Reader::default(),
         source,
         phase,
         served: 0,
@@ -1638,6 +1671,7 @@ struct Run<'a> {
     total: i64,
     id: i64,
     api: &'a Api,
+    status: Reader,
     source: &'a mut dyn RangeSource,
     phase: &'static CStr,
     /// Bytes handed to the installer; it reads the package out of order.
@@ -1679,8 +1713,14 @@ impl Run<'_> {
 
     /// The connection is gone: the installer's own state decides the outcome.
     fn finish(&mut self) -> Outcome {
-        settle(self.id, self.name, &mut self.progress, true)
-            .unwrap_or_else(|| Outcome::Failed(ENDED.to_bytes().to_vec()))
+        settle(
+            &mut self.status,
+            self.id,
+            self.name,
+            &mut self.progress,
+            true,
+        )
+        .unwrap_or_else(|| Outcome::Failed(ENDED.to_bytes().to_vec()))
     }
 
     fn serve_socket(&mut self, mut socket: Socket) -> Outcome {
@@ -1751,7 +1791,13 @@ impl Run<'_> {
             }
             if last_poll.elapsed() >= POLL_EVERY {
                 last_poll = Instant::now();
-                if let Some(outcome) = settle(self.id, self.name, &mut self.progress, false) {
+                if let Some(outcome) = settle(
+                    &mut self.status,
+                    self.id,
+                    self.name,
+                    &mut self.progress,
+                    false,
+                ) {
                     return outcome;
                 }
                 if self.progress.received != 0 {
@@ -1817,7 +1863,13 @@ impl Run<'_> {
             drop(range);
             if ended || last_poll.elapsed() >= POLL_EVERY {
                 last_poll = Instant::now();
-                if let Some(outcome) = settle(self.id, self.name, &mut self.progress, ended) {
+                if let Some(outcome) = settle(
+                    &mut self.status,
+                    self.id,
+                    self.name,
+                    &mut self.progress,
+                    ended,
+                ) {
                     return outcome;
                 }
                 if self.progress.received != 0 {
@@ -1835,8 +1887,14 @@ impl Run<'_> {
 
 /// Poll the installer once. `ended`: the stream session is gone, so a running
 /// state is not expected to finish on its own.
-fn settle(id: i64, name: &CStr, progress: &mut Progress, ended: bool) -> Option<Outcome> {
-    let polled = unsafe { package_platform_poll(id, true, name.as_ptr(), progress) };
+fn settle(
+    reader: &mut Reader,
+    id: i64,
+    name: &CStr,
+    progress: &mut Progress,
+    ended: bool,
+) -> Option<Outcome> {
+    let polled = unsafe { poll_with(reader, id, true, name.as_ptr(), progress) };
     if polled != 0 {
         return ended.then(|| Outcome::Failed(ENDED.to_bytes().to_vec()));
     }
@@ -1853,7 +1911,7 @@ fn settle(id: i64, name: &CStr, progress: &mut Progress, ended: bool) -> Option<
             let mut unanswered = 0;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                if unsafe { package_platform_poll(id, true, name.as_ptr(), progress) } != 0 {
+                if unsafe { poll_with(reader, id, true, name.as_ptr(), progress) } != 0 {
                     unanswered += 1;
                     if unanswered >= FINISH_UNANSWERED {
                         break;
@@ -1999,16 +2057,16 @@ mod tests {
         // evicts the oldest fetched block only
         {
             assert_eq!(
-                evict(&[(true, true, 9), (false, false, 1), (true, true, 4)]),
+                evict([(true, true, 9), (false, false, 1), (true, true, 4)]),
                 Some(2)
             );
             assert_eq!(
-                evict(&[(true, false, 1), (true, true, 8)]),
+                evict([(true, false, 1), (true, true, 8)]),
                 Some(1),
                 "a block read already goes before one fetched ahead"
             );
             assert_eq!(
-                evict(&[(false, false, 1), (false, false, 2)]),
+                evict([(false, false, 1), (false, false, 2)]),
                 None,
                 "blocks being fetched stay"
             );
@@ -2047,6 +2105,7 @@ mod tests {
         // runs take contiguous queued blocks while idle connections have work
         {
             let block = |start: i64| Block {
+                spare: Vec::new(),
                 start,
                 length: 10,
                 data: None,
@@ -2073,6 +2132,19 @@ mod tests {
             let starts = |run: std::collections::VecDeque<Claim>| -> Vec<i64> {
                 run.iter().map(|claim| claim.start).collect()
             };
+            // A recycled slot keeps its allocation through a partial reply and retry.
+            let mut recycled = shared(1, &[0]);
+            recycled.queue.pop_front();
+            recycled.blocks[0].spare = Vec::with_capacity(10);
+            let storage = recycled.blocks[0].spare.as_ptr();
+            let mut window = Window::new(ptr::null_mut());
+            window.begin(recycled.claim(0, 10).unwrap());
+            assert_eq!(window.request(10), Some((0, 10)));
+            assert_eq!(feed(&mut window, b"first"), 5);
+            assert_eq!(window.request(10), Some((5, 10)));
+            assert_eq!(feed(&mut window, b"again"), 5);
+            assert_eq!(window.done[0].1.as_ptr(), storage);
+            assert_eq!(window.done[0].1, b"firstagain");
             // One connection left (a host refused the rest): one long request.
             let mut alone = shared(1, &[0, 10, 20, 30, 40, 50, 60]);
             alone.queue.pop_front();
@@ -2098,6 +2170,7 @@ mod tests {
 
     fn claim(start: i64, length: i64) -> Claim {
         Claim {
+            spare: Vec::new(),
             start,
             length,
             urgent: std::sync::Arc::default(),

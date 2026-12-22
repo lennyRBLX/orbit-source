@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{
-    announcements, bundle, diagnostics, favorites,
+    announcements, artwork as art, bundle, catalog_view, diagnostics, favorites,
     http::{link_endpoint, refresh_catalogue},
     http_catalog, http_favorites, http_files, http_pairing, http_queue,
     http_response::{Message, NO_MEMORY, Request, Response},
@@ -47,26 +47,6 @@ unsafe extern "C" {
         request: *const c_char,
         title: *mut c_char,
         version: *mut c_char,
-    ) -> c_int;
-    fn art_get(
-        game: *const c_char,
-        kind: *const c_char,
-        catalogue_only: bool,
-        request: *const c_char,
-        data: *mut *mut u8,
-        size: *mut usize,
-        mime: *mut c_char,
-        mime_cap: usize,
-    ) -> c_int;
-    fn art_get_urls(
-        source: *const c_char,
-        fallback: *const c_char,
-        kind: *const c_char,
-        request: *const c_char,
-        data: *mut *mut u8,
-        size: *mut usize,
-        mime: *mut c_char,
-        mime_cap: usize,
     ) -> c_int;
     fn debrid_status() -> *mut Json;
     fn debrid_action(input: *const Json, error: *mut c_char, cap: usize) -> c_int;
@@ -119,7 +99,11 @@ fn system(response: &Response) -> c_int {
     };
     if ready {
         let include_bundle = unsafe { CStr::from_ptr(activity) } == c"bundle";
-        if !append_activity(body, include_bundle) {
+        if !append_activity(
+            body,
+            include_bundle,
+            response.query_text(c"favoritesRevision"),
+        ) {
             unsafe { json::cJSON_Delete(body) };
             return response.error(503, NO_MEMORY);
         }
@@ -127,7 +111,11 @@ fn system(response: &Response) -> c_int {
     response.json(200, body)
 }
 
-fn append_activity(body: *mut Json, include_bundle: bool) -> bool {
+fn append_activity(
+    body: *mut Json,
+    include_bundle: bool,
+    favorites_revision: Option<&CStr>,
+) -> bool {
     let activity = unsafe { json::cJSON_AddObjectToObject(body, c"activity".as_ptr()) };
     if activity.is_null() {
         return false;
@@ -143,7 +131,7 @@ fn append_activity(body: *mut Json, include_bundle: bool) -> bool {
     {
         let _lock = OrbitLock::acquire();
         if !add(c"downloads", unsafe { http_queue::jobs_json_locked() })
-            || !add(c"favorites", unsafe { favorites::favorites_json_locked() })
+            || !favorites::append_locked(activity, favorites_revision)
         {
             return false;
         }
@@ -206,11 +194,36 @@ fn game_version(response: &Response) -> c_int {
     }
 }
 
+fn artwork_owner(response: &Response) -> &CStr {
+    let header = response.header(c"Authorization");
+    if header.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(header) }
+    }
+}
+
+fn artwork_status(response: &Response) -> c_int {
+    let tickets = response.query(c"tickets");
+    let mask = (!tickets.is_null())
+        .then(|| unsafe { CStr::from_ptr(tickets) })
+        .and_then(|list| art::pending_mask(list, artwork_owner(response)));
+    let Some(mask) = mask else {
+        return response.error(400, c"Expected artwork tickets.");
+    };
+    let body = unsafe { json::cJSON_CreateObject() };
+    unsafe { json::cJSON_AddNumberToObject(body, c"pending".as_ptr(), f64::from(mask)) };
+    response.json(200, body)
+}
+
 fn artwork(response: &Response, path: &CStr) -> c_int {
     let mut data = ptr::null_mut();
     let mut size = 0;
     let mut mime = [0; 16];
     let request = response.query(c"request");
+    let generation = catalog_view::generation();
+    let mut output =
+        unsafe { art::Response::new(&mut data, &mut size, mime.as_mut_ptr(), mime.len()) };
     let code = if let Some(suffix) = path.to_bytes().strip_prefix(b"/api/v1/art/") {
         let mut game = Release::empty().game_id;
         let Some(slash) = suffix.iter().position(|&byte| byte == b'/') else {
@@ -222,34 +235,34 @@ fn artwork(response: &Response, path: &CStr) -> c_int {
         set(&mut game, &suffix[..slash]);
         let kind = unsafe { path.as_ptr().add(c"/api/v1/art/".count_bytes() + slash + 1) };
         unsafe {
-            art_get(
+            art::get_game(
                 game.as_ptr(),
                 kind,
                 !response.query(c"catalogueOnly").is_null(),
                 request,
-                &mut data,
-                &mut size,
-                mime.as_mut_ptr(),
-                mime.len(),
+                &mut output,
             )
         }
     } else {
         unsafe {
-            art_get_urls(
+            art::get_urls(
                 response.query(c"src"),
                 response.query(c"fallback"),
                 response.query(c"kind"),
                 request,
-                &mut data,
-                &mut size,
-                mime.as_mut_ptr(),
-                mime.len(),
+                &mut output,
             )
         }
     };
     match code {
         200 => unsafe { response.artwork(data, size, CStr::from_ptr(mime.as_ptr())) },
-        202 => response.json(202, flag_body(c"pending")),
+        202 => {
+            let body = flag_body(c"pending");
+            if let Some(ticket) = output.ticket(artwork_owner(response), generation) {
+                unsafe { json::add_text(body, c"ticket", &ticket) };
+            }
+            response.json(202, body)
+        }
         404 => response.error(404, c"Unknown artwork."),
         503 => response.error(503, c"Artwork is busy. Try again shortly."),
         _ => response.error(code, c"This artwork could not be loaded."),
@@ -340,6 +353,7 @@ fn protected(response: &Response, path: &CStr, get: bool, request: &mut Request)
             }
         }
         (true, b"/api/v1/game-version") => game_version(response),
+        (true, b"/api/v1/artwork/status") => artwork_status(response),
         (true, _) if url == b"/api/v1/artwork" || url.starts_with(b"/api/v1/art/") => {
             artwork(response, path)
         }
@@ -411,7 +425,15 @@ fn protected(response: &Response, path: &CStr, get: bool, request: &mut Request)
             Ok(report) => response.json(200, report),
             Err((code, message)) => response.error(code, message),
         },
-        (_, b"/api/v1/library") => response.json(200, unsafe { library_snapshot(!get) }),
+        (_, b"/api/v1/library") => {
+            let body =
+                super::library_view::inventory(!get, response.query_text(c"inventoryRevision"));
+            if body.is_null() {
+                response.error(503, NO_MEMORY)
+            } else {
+                response.json(200, body)
+            }
+        }
         (_, b"/api/v1/library/storage") => {
             response.json(200, unsafe { library_storage_snapshot(!get) })
         }

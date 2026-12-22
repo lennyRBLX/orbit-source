@@ -5,23 +5,13 @@ use super::{
     debrid_resolve::{AutoDelivery, plan_auto},
     http_response::{Message, Request, Response},
     json::{self, Json},
-    queue::{history_clear_locked, job_password_locked},
+    queue::{InitialInstall, create_delivery_locked, history_clear_locked, job_password_locked},
     state_lock::OrbitLock,
 };
 
 unsafe extern "C" {
     pub(super) fn jobs_json_locked() -> *mut Json;
-    fn job_create_delivery_locked(
-        release: *const c_char,
-        drive: *const c_char,
-        delivery: *const c_char,
-        error: *mut c_char,
-        capacity: usize,
-        created: *mut *mut c_void,
-    ) -> c_int;
     fn job_find(id: *const c_char) -> *mut c_void;
-    fn orbit_job_set_stream_install_locked(job: *mut c_void);
-    fn orbit_job_clear_stream_install_locked(job: *mut c_void);
     fn release_find_into_locked(
         id: *const c_char,
         out: *mut super::release::Release,
@@ -69,10 +59,10 @@ fn streamable(release: &super::release::Release) -> bool {
 }
 
 fn create(response: &Response, input: &Request) -> c_int {
-    let (stream, keep) = match input.text(c"install").to_bytes() {
-        b"" => (false, false),
-        b"download" => (false, true),
-        b"stream" => (true, false),
+    let stream = match input.text(c"install").to_bytes() {
+        b"" => None,
+        b"download" => Some(false),
+        b"stream" => Some(true),
         _ => {
             return response.error(
                 400,
@@ -80,7 +70,7 @@ fn create(response: &Response, input: &Request) -> c_int {
             );
         }
     };
-    if stream && !unsafe { package_platform_available(true) } {
+    if stream == Some(true) && !unsafe { package_platform_available(true) } {
         return response.error(
             409,
             /* i18n */ c"Enable the local API on a ShadowMountPlus version that supports installing from a link.",
@@ -99,7 +89,7 @@ fn create(response: &Response, input: &Request) -> c_int {
     let mut message = Message::new();
     let (status, output) = {
         let _state = OrbitLock::acquire();
-        if stream {
+        if stream == Some(true) {
             let mut scratch = super::release::Release::empty();
             let release = unsafe {
                 release_find_into_locked(input.text(c"releaseId").as_ptr(), &mut scratch)
@@ -113,10 +103,14 @@ fn create(response: &Response, input: &Request) -> c_int {
         }
         let mut job = ptr::null_mut();
         let attempt = |delivery: &CStr, message: &mut Message, job: &mut *mut c_void| unsafe {
-            job_create_delivery_locked(
+            create_delivery_locked(
                 input.text(c"releaseId").as_ptr(),
                 input.text(c"storageId").as_ptr(),
                 delivery.as_ptr(),
+                InitialInstall {
+                    stream,
+                    after: None,
+                },
                 message.0.as_mut_ptr(),
                 message.0.len(),
                 job,
@@ -136,11 +130,6 @@ fn create(response: &Response, input: &Request) -> c_int {
                 status = torbox;
                 plan.choice = AutoDelivery::Cached;
             }
-        }
-        if status == 201 && stream {
-            unsafe { orbit_job_set_stream_install_locked(job) };
-        } else if status == 201 && keep {
-            unsafe { orbit_job_clear_stream_install_locked(job) };
         }
         let output = if status == 201 {
             let object = unsafe { json::cJSON_CreateObject() };

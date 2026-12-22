@@ -109,6 +109,35 @@ fn release_dates_and_regions_filter_per_platform() {
 
 #[test]
 fn delivery_mirror_and_queue_identity_follow_the_chosen_option() {
+    // An interrupted transfer and an extraction count toward queue bytes,
+    // while only downloads contribute to speed and the equal-weight mean.
+    {
+        let result = support::evaluate(
+            r#"
+            import { summarizeDownloads } from "./src/jobs.ts";
+            const jobs = [
+              {status:"downloading", received:80, total:100, speed:90},
+              {status:"downloading", received:360, total:900, speed:100},
+              {status:"downloading", received:10, total:0, speed:20},
+              {status:"extracting", received:300, total:200, speed:9, extracted:1, extractTotal:10},
+              {status:"retrying", received:10, total:100, speed:999},
+              {status:"paused", received:40, total:100, speed:20},
+              {status:"error", received:2, total:10, speed:20},
+            ];
+            console.log(JSON.stringify([
+              summarizeDownloads(jobs, true), summarizeDownloads(jobs, false), summarizeDownloads([], true),
+            ]));
+            "#,
+        );
+        assert_eq!(
+            result,
+            json!([
+                {"count":5,"downloading":3,"speed":210,"fraction":0.5,"mean":0.4},
+                {"count":5,"downloading":3,"speed":210,"fraction":0.5,"mean":0},
+                {"count":0,"downloading":0,"speed":0,"fraction":0,"mean":0},
+            ]),
+        );
+    }
     // preferred mirror and size follow delivery
     {
         let data = json!([

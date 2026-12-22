@@ -2,13 +2,13 @@
 use std::ffi::{CStr, CString, c_char};
 use std::os::fd::RawFd;
 use std::ptr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
 
 use super::{
     json::{self, Json},
-    public_feed, state_file,
+    public_feed,
 };
 
 const FUNDING_URL: &CStr =
@@ -53,10 +53,20 @@ unsafe extern "C" {
     fn orbit_state_dir() -> RawFd;
 }
 
-#[derive(Debug, PartialEq, Eq)]
 struct Link {
     label: CString,
     url: CString,
+    qr: Arc<OnceLock<Vec<CString>>>,
+}
+
+impl Link {
+    fn new(label: CString, url: CString) -> Self {
+        Self {
+            label,
+            url,
+            qr: Arc::default(),
+        }
+    }
 }
 
 fn yaml_space(byte: u8) -> bool {
@@ -94,10 +104,7 @@ fn without_comment(line: &str) -> &str {
 }
 
 fn crypto_link() -> Link {
-    Link {
-        label: c"Support with crypto".to_owned(),
-        url: CRYPTO_URL.to_owned(),
-    }
+    Link::new(c"Support with crypto".to_owned(), CRYPTO_URL.to_owned())
 }
 
 fn custom_link(url: &str) -> Option<Link> {
@@ -128,10 +135,7 @@ fn custom_link(url: &str) -> Option<Link> {
     if url.as_c_str() == CRYPTO_URL {
         return Some(crypto_link());
     }
-    Some(Link {
-        label: CString::new(host).ok()?,
-        url,
-    })
+    Some(Link::new(CString::new(host).ok()?, url))
 }
 
 fn parse_option(key: &str, raw: &str) -> Option<Link> {
@@ -160,10 +164,10 @@ fn parse_option(key: &str, raw: &str) -> Option<Link> {
         return None;
     }
     let &(_, label, base) = PROVIDERS.iter().find(|(provider, _, _)| *provider == key)?;
-    Some(Link {
-        label: CString::new(label).ok()?,
-        url: CString::new(format!("{base}{value}")).ok()?,
-    })
+    Some(Link::new(
+        CString::new(label).ok()?,
+        CString::new(format!("{base}{value}")).ok()?,
+    ))
 }
 
 fn parse(raw: &[u8]) -> Option<Vec<Link>> {
@@ -222,7 +226,7 @@ fn parse(raw: &[u8]) -> Option<Vec<Link>> {
     (!links.is_empty()).then_some(links)
 }
 
-fn add_qr(object: *mut Json, url: &CStr) {
+fn qr_rows(url: &CStr) -> Vec<CString> {
     let segments = match url.to_str() {
         Ok(url) => QrSegment::make_segments(url),
         Err(_) => vec![QrSegment::make_bytes(url.to_bytes())],
@@ -235,19 +239,31 @@ fn add_qr(object: *mut Json, url: &CStr) {
         None,
         true,
     ) else {
-        return;
+        return Vec::new();
     };
-    let rows = unsafe { json::cJSON_AddArrayToObject(object, c"qr".as_ptr()) };
-    if rows.is_null() {
-        return;
-    }
     let size = code.size();
+    let mut encoded = Vec::with_capacity(size as usize);
     let mut row = [0_u8; QR_WIDTH + 1];
     for y in 0..size {
         for x in 0..size {
             row[x as usize] = if code.get_module(x, y) { b'1' } else { b'0' };
         }
-        let string = unsafe { json::cJSON_CreateString(row.as_ptr().cast()) };
+        encoded.push(CString::new(&row[..size as usize]).expect("binary QR row"));
+    }
+    encoded
+}
+
+fn add_qr(object: *mut Json, link: &Link) {
+    let encoded = link.qr.get_or_init(|| qr_rows(&link.url));
+    if encoded.is_empty() {
+        return;
+    }
+    let rows = unsafe { json::cJSON_AddArrayToObject(object, c"qr".as_ptr()) };
+    if rows.is_null() {
+        return;
+    }
+    for row in encoded {
+        let string = unsafe { json::cJSON_CreateString(row.as_ptr()) };
         if unsafe { json::cJSON_AddItemToArray(rows, string) } == 0 {
             unsafe { json::cJSON_Delete(string) };
             break;
@@ -263,7 +279,7 @@ fn links_json(links: &[Link]) -> *mut Json {
             json::add_text(item, c"label", &link.label);
             json::add_text(item, c"url", &link.url);
         }
-        add_qr(item, &link.url);
+        add_qr(item, link);
         if unsafe { json::cJSON_AddItemToArray(array, item) } == 0 {
             unsafe { json::cJSON_Delete(item) };
             break;
@@ -282,45 +298,110 @@ unsafe extern "C" fn support_parse(yaml: *const c_char) -> *mut Json {
     links_json(&parse(bytes).unwrap_or_default())
 }
 
-struct State {
-    links: Option<Vec<Link>>,
-    checked: Option<libc::time_t>,
+static STATE: public_feed::Refresh<Vec<Link>> = public_feed::Refresh::new();
+
+fn updated(bytes: &[u8], previous: &[Link]) -> Option<Vec<Link>> {
+    let mut links = parse(bytes)?;
+    for link in &mut links {
+        if let Some(old) = previous.iter().find(|old| old.url == link.url) {
+            link.qr = Arc::clone(&old.qr);
+        }
+    }
+    Some(links)
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    links: None,
-    checked: None,
-});
+fn refresh(directory: RawFd, mut previous: Arc<Vec<Link>>, first: bool) -> Option<Vec<Link>> {
+    // Serve a fallback immediately, then make the persisted links available
+    // even if the first remote request is slow or fails.
+    if first
+        && let Some(bytes) = public_feed::read_cache(directory, CACHE_NAME, MAX_YAML)
+        && let Some(links) = updated(&bytes, &previous)
+    {
+        previous = STATE.publish(links);
+    }
+    let (status, bytes) = public_feed::fetch(FUNDING_URL, c"ORBIT_TEST_SUPPORT_URL", MAX_YAML);
+    if status != 200 {
+        return None;
+    }
+    let links = updated(&bytes, &previous)?;
+    STATE.persist(directory, CACHE_NAME, CACHE_TEMP, &bytes);
+    Some(links)
+}
+
+pub(super) fn stop() {
+    STATE.stop();
+}
 
 pub(super) fn status() -> *mut Json {
     let directory = unsafe { orbit_state_dir() };
     let now = unsafe { libc::time(ptr::null_mut()) };
-    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    if state.links.is_none() {
-        state.links = Some(
-            public_feed::read_cache(directory, CACHE_NAME, MAX_YAML)
-                .and_then(|raw| parse(&raw))
-                .unwrap_or_else(|| vec![crypto_link()]),
-        );
-    }
-    if state
-        .checked
-        .is_none_or(|checked| now < checked || now.saturating_sub(checked) >= REFRESH)
-    {
-        state.checked = Some(now);
-        let (status, bytes) = public_feed::fetch(FUNDING_URL, c"ORBIT_TEST_SUPPORT_URL", MAX_YAML);
-        if status == 200
-            && let Some(links) = parse(&bytes)
-        {
-            let _ = state_file::replace_and_sync(directory, CACHE_NAME, CACHE_TEMP, &bytes);
-            state.links = Some(links);
-        }
-    }
-
+    let (links, refreshing) = STATE.poll(
+        "Orbit support",
+        now,
+        REFRESH,
+        || vec![crypto_link()],
+        move |previous, first| refresh(directory, previous, first),
+    );
     let result = unsafe { json::cJSON_CreateObject() };
-    let links = links_json(state.links.as_deref().unwrap_or_default());
+    unsafe { json::cJSON_AddBoolToObject(result, c"refreshing".as_ptr(), refreshing.into()) };
+    let links = links_json(&links);
     if unsafe { json::cJSON_AddItemToObject(result, c"links".as_ptr(), links) } == 0 {
         unsafe { json::cJSON_Delete(links) };
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn support_refresh_serves_cached_links_and_reuses_unchanged_qr_rows() {
+        static CACHE: public_feed::Refresh<Vec<Link>> = public_feed::Refresh::new();
+        let (send, receive) = mpsc::channel();
+        let (before, refreshing) = CACHE.poll(
+            "support fixture",
+            10,
+            REFRESH,
+            || parse(b"github: user1").unwrap(),
+            move |previous, _| {
+                let bytes = receive.recv().unwrap();
+                updated(bytes, &previous)
+            },
+        );
+        assert!(refreshing);
+        let rows = before[0].qr.get_or_init(|| qr_rows(&before[0].url));
+        assert!(!rows.is_empty());
+        let (during, refreshing) = CACHE.poll("support fixture", 11, REFRESH, Vec::new, |_, _| {
+            panic!("duplicate refresh")
+        });
+        assert!(refreshing && Arc::ptr_eq(&before, &during));
+        send.send(&b"patreon: user2\ngithub: user1"[..]).unwrap();
+        CACHE.stop();
+        let (after, refreshing) = CACHE.poll("support fixture", 12, REFRESH, Vec::new, |_, _| {
+            panic!("refresh before deadline")
+        });
+        assert!(!refreshing);
+        assert!(Arc::ptr_eq(&before[0].qr, &after[1].qr));
+        assert!(!Arc::ptr_eq(&before[0].qr, &after[0].qr));
+
+        // An invalid refresh leaves the last usable links intact.
+        CACHE.poll(
+            "support fixture",
+            10 + REFRESH,
+            REFRESH,
+            Vec::new,
+            |previous, _| updated(b"custom: http://invalid", &previous),
+        );
+        CACHE.stop();
+        let (retained, _) = CACHE.poll(
+            "support fixture",
+            11 + REFRESH,
+            REFRESH,
+            Vec::new,
+            |_, _| panic!("refresh before deadline"),
+        );
+        assert!(Arc::ptr_eq(&after, &retained));
+    }
 }

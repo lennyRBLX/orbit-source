@@ -3,7 +3,7 @@
 // game, Library, Downloads, Browse controls, notices and App settings; only the
 // arrangement and the look differ.
 import { addonTypes } from "../AddonInfo";
-import { useCallback, useEffect, useMemo, useState, type ReactNode, type UIEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode, type UIEvent } from "react";
 import type { useOrbit } from "../useOrbit";
 import { bytes, type Game } from "../types";
 import { CATALOG_STEP } from "../catalog/collect";
@@ -15,7 +15,7 @@ import { GameTitle } from "../GameTitle";
 import { PadSymbol } from "../PadSymbol";
 import { gamePlatformLabel, gamePlatformLabels } from "../platform";
 import { formatDate, formatNumber, t, tn } from "../i18n";
-import { running } from "../jobs";
+import type { DownloadSummary } from "../jobs";
 import { Glyph, type GlyphName } from "./Glyph";
 import { CinemaCollections, CinemaRows, CinemaStage, type CinemaFrame, type CinemaSection } from "./CinemaParts";
 import { Ring } from "./Ring";
@@ -44,7 +44,7 @@ export interface ShellProps {
   setFocusedId: (id: string) => void;
   newlyAdded: Game[];
   latestGames: Game[];
-  discoverGames: Game[];
+  discoverOrder: () => Game[];
   allGames: Game[];
   filtered: Game[];
   browseGames: Game[];
@@ -57,7 +57,7 @@ export interface ShellProps {
   // button follows the game's state, as its page does).
   openDownload: (jobId: string) => void;
   openLibrary: (game: { titleId: string; path: string; title: string }) => void;
-  active: number;
+  queue: DownloadSummary;
   paired: (action: () => void) => () => void;
   openSettings: () => void;
   // The settings page when it's open (it replaces the section's content).
@@ -97,18 +97,6 @@ const sections: { tab: Tab | "Settings"; label: string; glyph: GlyphName }[] = [
   { tab: "Downloads", label: /* i18n */ "Downloads", glyph: "down" },
   { tab: "Settings", label: /* i18n */ "Settings", glyph: "gear" },
 ];
-
-// Live numbers for the one place each interface shows downloads.
-function useDownloadSummary(orbit: ShellProps["orbit"]) {
-  return useMemo(() => {
-    const active = orbit.jobs.filter(running);
-    const moving = active.filter((j) => j.status === "downloading");
-    const total = active.reduce((n, j) => n + (j.total || 0), 0);
-    const received = active.reduce((n, j) => n + Math.min(j.received || 0, j.total || 0), 0);
-    const speed = moving.reduce((n, j) => n + (j.speed || 0), 0);
-    return { count: active.length, downloading: moving.length, fraction: total ? received / total : 0, speed };
-  }, [orbit.jobs]);
-}
 
 function speedLabel(bytesPerSecond: number) {
   const mb = bytesPerSecond / 1024 ** 2;
@@ -353,6 +341,22 @@ function Hints({ props }: { props: ShellProps }) {
   );
 }
 
+const emptyGames: Game[] = [];
+function activePanel(props: ShellProps) {
+  if (props.settings || props.game || !props.orbit.games.length) return null;
+  return props.tab === "Discover" ? "home" : isBrowse(props) ? "browse" : null;
+}
+
+// Keep the committed list and scroll containers mounted while details
+// cover them. On return, reconcile the live catalogue before restoring focus.
+const CataloguePanel = memo(function CataloguePanel({ children }: {
+  children: ReactNode;
+  hidden: boolean;
+  paired: boolean;
+}) {
+  return children;
+}, (before, after) => after.hidden && before.paired === after.paired);
+
 // The page body every interface shares once its own header is drawn.
 function Body({ props, home, browse }: { props: ShellProps; home: ReactNode; browse: ReactNode }) {
   const n = props.nodes;
@@ -366,7 +370,9 @@ function Body({ props, home, browse }: { props: ShellProps; home: ReactNode; bro
           {props.game && n.details}
           {catalogue && !props.orbit.games.length && !props.game ? n.discoverEmpty : catalogue ? (
             <div className="catalogue-page" hidden={!!props.game}>
-              {props.tab === "Discover" ? home : browse}
+              <CataloguePanel key={props.tab} hidden={!!props.game} paired={!!props.orbit.system?.paired}>
+                {props.tab === "Discover" ? home : browse}
+              </CataloguePanel>
             </div>
           ) : !props.game && (props.tab === "Library" ? n.library : n.downloads)}
         </>}
@@ -386,23 +392,25 @@ function sectionTitle(props: ShellProps) {
 /* ------------------------------------------------------------------ */
 
 function PanoramaShell(props: ShellProps) {
-  const dl = useDownloadSummary(props.orbit);
-  const allList = useGrowing(props.discoverGames, "all");
+  const dl = props.queue;
+  const panel = activePanel(props);
+  const discoverGames = panel === "home" ? props.discoverOrder() : emptyGames;
+  const allList = useGrowing(discoverGames, "all");
   // The group whose tile has the focus: the one last focused, else the first
   // holding the game (a game can be in New on Orbit and Latest releases).
   const [focusGroup, setFocusGroup] = useState("");
-  const groups: [string, Game[]][] = [
+  const groups: [string, Game[]][] = panel === "home" ? [
     ["added", props.newlyAdded],
     ["latest", props.latestGames.slice(0, 9)],
     ["all", allList.visible],
-  ];
+  ] : [];
   const holds = (key: string) => groups.some(([k, list]) => k === key && list.some((g) => g.id === props.focused?.id));
   const focusRow = holds(focusGroup) ? focusGroup : groups.find(([k]) => holds(k))?.[0] || "";
   const focusIn = (group: string) => (id: string) => {
     setFocusGroup(group);
     props.setFocusedId(id);
   };
-  const home = props.focused ? (
+  const home = panel === "home" && props.focused ? (
     <div className="pn-page" data-scroll="x" onScroll={growSideways(allList.more)}>
       {props.newlyAdded.length > 0 && (
         <section className="pn-group pn-feature" aria-labelledby="pn-new">
@@ -419,7 +427,7 @@ function PanoramaShell(props: ShellProps) {
       )}
       <section className="pn-group pn-all" aria-labelledby="pn-all">
         <h2 id="pn-all">
-          {t("All games")} <span>{tn(props.discoverGames.length, "{count} game", "{count} games")}</span>
+          {t("All games")} <span>{tn(discoverGames.length, "{count} game", "{count} games")}</span>
         </h2>
         <Tiles
           props={props}
@@ -435,7 +443,7 @@ function PanoramaShell(props: ShellProps) {
       </section>
     </div>
   ) : null;
-  const browse = (
+  const browse = panel === "browse" && (
     <section className="pn-browse browse">
       <div className="pn-browse-bar">
         <div className="page-heading">{props.nodes.browseSearch}</div>
@@ -534,20 +542,22 @@ function cinemaFrames(props: ShellProps, games: Game[]): CinemaFrame[] {
 }
 
 function CinemaShell(props: ShellProps) {
-  const dl = useDownloadSummary(props.orbit);
+  const dl = props.queue;
   const [searching, setSearching] = useState(false);
   useEffect(() => {
     if (!isBrowse(props)) setSearching(false);
   }, [props.tab]);
   // Discover's rows, one below the other as the default has them: New on
   // Orbit and Latest releases, then All games.
-  const allList = useGrowing(props.discoverGames, "all");
-  const homeLists: { key: string; label: string; games: Game[]; grid?: boolean }[] = [
+  const panel = activePanel(props);
+  const discoverGames = panel === "home" ? props.discoverOrder() : emptyGames;
+  const allList = useGrowing(discoverGames, "all");
+  const homeLists: { key: string; label: string; games: Game[]; grid?: boolean }[] = panel === "home" ? [
     { key: "new", label: /* i18n */ "New on Orbit", games: props.newlyAdded },
     { key: "latest", label: /* i18n */ "Latest releases", games: props.latestGames },
     { key: "all", label: /* i18n */ "All games", games: allList.visible, grid: true },
-  ].filter((l) => l.games.length > 0);
-  const homeSections: CinemaSection[] = (props.tab === "Discover" ? homeLists : []).map((l) => ({
+  ].filter((l) => l.games.length > 0) : [];
+  const homeSections: CinemaSection[] = homeLists.map((l) => ({
     key: l.key,
     label: t(l.label),
     frames: cinemaFrames(props, l.games),
@@ -565,7 +575,9 @@ function CinemaShell(props: ShellProps) {
       : homeLists[0] && { section: homeLists[0].key, key: homeLists[0].games[0].id };
   const homeGame = homeCurrent && homeLists.find((l) => l.key === homeCurrent.section)?.games.find((g) => g.id === homeCurrent.key);
   // The stage shows the focused result, else the first.
-  const browseGame = props.browseGames.find((g) => g.id === props.focused?.id) || props.browseGames[0];
+  const browseGame = panel === "browse"
+    ? props.browseGames.find(g => g.id === props.focused?.id) || props.browseGames[0]
+    : undefined;
   const favourites = props.filters.collection === "favorites";
   const { platform, franchise, format, tags, hideInstalled, region, size, addonType } = props.filters;
   const narrowed = !!(platform || franchise || format.length || tags.length || hideInstalled || region || size || addonType);
@@ -596,7 +608,7 @@ function CinemaShell(props: ShellProps) {
     </div>
   );
   const browseLabel = narrowed ? t("Filtered") : favourites ? t("Favourites") : collectionLabel(props);
-  const browse = isBrowse(props) && (
+  const browse = panel === "browse" && (
     <section className="cn-page cn-rowspage cn-browse browse">
       <div className="cn-pagehead">
         <CinemaCollections
@@ -776,12 +788,21 @@ function crossbarGameRow(props: ShellProps, game: Game, prefix: string, dated = 
 }
 
 function CrossbarShell(props: ShellProps) {
-  const dl = useDownloadSummary(props.orbit);
+  const dl = props.queue;
   // Discover as the default has it: New on Orbit, then Latest releases and All
   // games, which open as folders.
   const [folder, setFolder] = useState<"latest" | "all" | null>(null);
-  const [current, setCurrent] = useState<string | undefined>();
-  const folderGames = folder === "latest" ? props.latestGames : folder === "all" ? props.discoverGames : [];
+  const panel = activePanel(props);
+  const [selection, setSelection] = useState<Partial<Record<Tab, string>>>({});
+  const current = selection[props.tab];
+  const setCurrent = useCallback((key?: string) => {
+    setSelection(previous => previous[props.tab] === key ? previous : { ...previous, [props.tab]: key });
+  }, [props.tab]);
+  const discoverCount = useMemo(() => panel === "home"
+    ? props.orbit.games.reduce((count, game) => count + Number(!!game.releases.length), 0)
+    : 0, [panel, props.orbit.games]);
+  const folderGames = panel !== "home" ? emptyGames
+    : folder === "latest" ? props.latestGames : folder === "all" ? props.discoverOrder() : emptyGames;
   const folderList = useGrowing(folderGames, folder || "");
   const folderRow = (id: "latest" | "all", label: string, sub: string): XbRow => ({
     key: `folder-${id}`,
@@ -803,7 +824,8 @@ function CrossbarShell(props: ShellProps) {
     ),
   });
   let rows: XbRow[];
-  if (isBrowse(props)) {
+  if (!panel) rows = [];
+  else if (panel === "browse") {
     rows = props.browseGames.map((g) => crossbarGameRow(props, g, "b:"));
   } else if (folder) {
     rows = folderList.visible.map((g) => crossbarGameRow(props, g, `${folder}:`, folder === "latest"));
@@ -814,15 +836,15 @@ function CrossbarShell(props: ShellProps) {
       ...(props.latestGames.length
         ? [folderRow("latest", t("Latest releases"), `${tn(props.latestGames.length, "{count} game", "{count} games")} · ${t("Newest first")}`)]
         : []),
-      folderRow("all", t("All games"), tn(props.discoverGames.length, "{count} game", "{count} games")),
+      folderRow("all", t("All games"), tn(discoverCount, "{count} game", "{count} games")),
     ];
   }
-  const currentRow = rows.find((r) => r.key === current) || rows.find((r) => !r.label);
+  const currentRow = panel && (rows.find((r) => r.key === current) || rows.find((r) => !r.label));
   const previewId = currentRow?.key.includes(":") ? currentRow.key.slice(currentRow.key.indexOf(":") + 1) : undefined;
   // On a folder row the preview keeps the last game looked at, as on the PS5 app.
   const [lastPreview, setLastPreview] = useState<string>();
-  const previewGame =
-    isBrowse(props)
+  const previewGame = !panel ? undefined :
+    panel === "browse"
       ? props.browseGames.find((g) => g.id === previewId) ?? props.browseGames[0]
       : props.allGames.find((g) => g.id === (previewId ?? lastPreview)) ??
         (folder ? folderList.visible[0] : props.newlyAdded[0] || props.latestGames[0]);
@@ -833,15 +855,15 @@ function CrossbarShell(props: ShellProps) {
   // Moving down near the end of the list mounts the next batch.
   const reachList = folderList.reach;
   const reachBrowse = props.reachBrowse;
-  const browseIndex = isBrowse(props) ? props.browseGames.findIndex((game) => game.id === previewId) : -1;
+  const browseIndex = panel === "browse" ? props.browseGames.findIndex((game) => game.id === previewId) : -1;
   useEffect(() => {
     if (browseIndex >= 0) reachBrowse(browseIndex);
-    else if (props.tab === "Discover") reachList(previewId);
-  }, [previewId, browseIndex, reachBrowse, reachList, props.tab]);
+    else if (panel === "home") reachList(previewId);
+  }, [previewId, browseIndex, reachBrowse, reachList, panel]);
   useEffect(() => {
     if (previewId) setLastPreview(previewId);
   }, [previewId]);
-  const list = (
+  const list = panel && (
     <div className="xb-split" id={isBrowse(props) ? "browse-results" : undefined}>
       <div className="xb-column">
         {folder && props.tab === "Discover" && (
@@ -851,7 +873,7 @@ function CrossbarShell(props: ShellProps) {
         )}
         <CrossbarList
           rows={rows}
-          current={currentRow?.key}
+          current={current}
           setCurrent={setCurrent}
           back={() => {
             if (!folder || props.tab !== "Discover") return false;
@@ -865,7 +887,7 @@ function CrossbarShell(props: ShellProps) {
       {previewGame && <CrossbarPreview props={props} game={previewGame} />}
     </div>
   );
-  const browse = (
+  const browse = panel === "browse" && (
     <section className="xb-browse browse">
       <div className="xb-browse-bar">
         {props.nodes.browseControls}

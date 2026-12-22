@@ -123,6 +123,31 @@ fn rar5_quick_open_uses_original_headers() -> Result<()> {
             .all(|r| r.end <= payload.start || r.start >= payload.end)
     );
 
+    // Adjacent hits cover the prefix. Split at the cached island when
+    // requests allow it, and never spend the traversal reserve.
+    let (mut fixture, file_pos, _) = rar5_quick_open();
+    let mut fp = Archive::new(&mut fixture, size, limits());
+    let start = file_pos as u64;
+    for offset in [0, 2, 6] {
+        fp.read(start + offset, 2, false)?;
+    }
+    let header = [start..start + 10];
+    let split = [start + 4..start + 6, start + 8..start + 10];
+    fp.limits.bytes = fp.progress.bytes + 65536 + 4;
+    fp.limits.requests = fp.progress.requests + 8 + 2;
+    assert_eq!(super::quick_open::plan(&fp, &header)?.unwrap(), split);
+    fp.limits.requests -= 1;
+    assert!(super::quick_open::plan(&fp, &header)?.is_none());
+    fp.limits.bytes += 2;
+    assert_eq!(
+        super::quick_open::plan(&fp, &header)?.unwrap(),
+        [start + 4..start + 10]
+    );
+    fp.limits.requests += 1;
+    fp.prefetch(&split)?;
+    assert!(super::quick_open::plan(&fp, &header)?.unwrap().is_empty());
+    assert_eq!(&fixture.reads[3..], &split);
+
     let (mut fixture, file_pos, _) = rar5_quick_open();
     fixture.data[file_pos] ^= 1;
     let size = fixture.data.len() as u64;

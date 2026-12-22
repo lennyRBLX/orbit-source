@@ -354,7 +354,6 @@ impl Check<'_> {
 
     fn find_name(&mut self, dir: RawFd, part: &[u8]) -> io::Result<Match> {
         let mut names = fs::Directory::open(dir)?;
-        let mut exact = None;
         let mut folded = None;
         let mut matches = 0;
         while let Some(name) = names.next()? {
@@ -368,15 +367,13 @@ impl Check<'_> {
             }
             let name = name.to_bytes();
             if name == part {
-                exact = Some(name.to_vec());
+                return Ok(Match::Found(name.to_vec()));
             } else if name.eq_ignore_ascii_case(part) {
                 matches += 1;
                 folded = Some(name.to_vec());
             }
         }
-        Ok(if let Some(exact) = exact {
-            Match::Found(exact)
-        } else if matches > 1 {
+        Ok(if matches > 1 {
             Match::Ambiguous
         } else if let Some(folded) = folded {
             Match::Found(folded)

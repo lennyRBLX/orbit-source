@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, setToken } from "./api";
-import { groupGames } from "./catalog/categorize";
+import { type CatalogueIdentity, catalogueKey, catalogueViews, loadViews, type Views } from "./catalog/views";
+import { FavoriteCache, requestFavorites, type FavoriteReply } from "./favorites";
 import { t } from "./i18n";
 import { useSnapshot } from "./useSnapshot";
 import { useVisiblePolling } from "./useVisiblePolling";
@@ -8,25 +9,17 @@ import type {
   Bundle,
   BrowserSession,
   Game,
-  Release,
   Job,
   Storage,
   System,
 } from "./types";
 
-type Activity = {
+type Activity = FavoriteReply & {
   downloads: Job[];
   storage: Storage[];
-  favorites: string[];
   browser: BrowserSession;
   bundle?: Bundle;
 };
-
-type CatalogueIdentity = Pick<System, "version" | "instanceId" | "catalogueRevision" | "firmware">;
-
-function catalogueKey(system: CatalogueIdentity) {
-  return JSON.stringify([system.version, system.instanceId, system.catalogueRevision, system.firmware]);
-}
 
 export function useOrbit(quietView: boolean) {
   const [addons, setAddons] = useSnapshot<Game[]>([]);
@@ -47,49 +40,44 @@ export function useOrbit(quietView: boolean) {
   const [system, setSystem] = useSnapshot<System | null>(null),
     [error, setError] = useSnapshot("");
   const [catalogueSystem, setCatalogueSystem] = useSnapshot<CatalogueIdentity | null>(null);
+  const [favoriteCache] = useState(() => new FavoriteCache());
   const alive = useRef(true),
     polling = useRef<Promise<void> | null>(null),
     catalogueRequest = useRef<{ key: string; controller: AbortController; promise: Promise<void> } | null>(null),
     catalogueTarget = useRef(""),
-    loadedCatalogue = useRef({ key: "", remote: undefined as System["remoteGeneration"] }),
+    loadedCatalogue = useRef<Views>({ key: "", target: "" }),
     catalogueAttempt = useRef({ key: "", next: 0, failures: 0 }),
     localSessionLoaded = useRef(false),
     failures = useRef(0),
     loadedVersion = useRef(""),
     latestVersion = useRef("");
   const loadCatalogue = useCallback((sys: System) => {
-    const key = catalogueKey(sys);
-    catalogueTarget.current = key;
+    const next = catalogueViews(sys);
+    const { key, target } = next;
+    catalogueTarget.current = target;
     const inFlight = catalogueRequest.current;
-    if (inFlight?.key !== key) inFlight?.controller.abort();
+    if (inFlight?.key !== target) inFlight?.controller.abort();
     const loaded = loadedCatalogue.current;
-    if (loaded.key === key && loaded.remote === sys.remoteGeneration) return;
-    if (inFlight?.key === key) return inFlight.promise;
+    if (loaded.target === target) return;
+    if (inFlight?.key === target && !inFlight.controller.signal.aborted) return inFlight.promise;
     const attempt = catalogueAttempt.current;
     if (attempt.key === key && Date.now() < attempt.next) return;
     const controller = new AbortController();
-    const options = { timeoutMs: 60000, signal: controller.signal };
     const request = (async () => {
       try {
-        const [catalogue, extra] = await Promise.all([
-          api<Release[]>("/catalog", undefined, options),
-          api<Release[]>("/addons", undefined, options).catch(error => {
-            if (error instanceof ApiError && error.status === 404) return [];
-            throw error;
-          }),
-        ]);
-        if (!alive.current || controller.signal.aborted || catalogueTarget.current !== key) return;
-        setGames(groupGames(catalogue));
-        setAddons(groupGames(extra));
+        const views = await loadViews(next, loaded, controller.signal);
+        if (!alive.current || controller.signal.aborted || catalogueTarget.current !== target) return;
+        if (views.games) setGames(views.games);
+        if (views.addons) setAddons(views.addons);
         if (loaded.key !== key) {
           const { version, instanceId, catalogueRevision, firmware } = sys;
           setCatalogueSystem({ version, instanceId, catalogueRevision, firmware });
         }
-        loadedCatalogue.current = { key, remote: sys.remoteGeneration };
+        loadedCatalogue.current = next;
         // Coalesce provider changes. A new published catalogue loads immediately.
         catalogueAttempt.current = { key, next: Date.now() + 10_000, failures: 0 };
       } catch (error) {
-        if (!alive.current || controller.signal.aborted || catalogueTarget.current !== key) return;
+        if (!alive.current || controller.signal.aborted || catalogueTarget.current !== target) return;
         const failures = attempt.key === key ? attempt.failures + 1 : 1;
         catalogueAttempt.current = { key, next: Date.now() + Math.min(30_000, 2000 * 2 ** (failures - 1)), failures };
         if (!loaded.key) throw error;
@@ -98,7 +86,7 @@ export function useOrbit(quietView: boolean) {
         if (catalogueRequest.current?.controller === controller) catalogueRequest.current = null;
       }
     })();
-    catalogueRequest.current = { key, controller, promise: request };
+    catalogueRequest.current = { key: target, controller, promise: request };
     return request;
   }, [setAddons, setCatalogueSystem, setGames]);
   const refresh = useCallback(() => {
@@ -106,12 +94,14 @@ export function useOrbit(quietView: boolean) {
     const request = (async () => {
       try {
         const needsBundle = !bundleLoaded.current || bundleActive.current || bundleWatchers.current > 0;
+        const favoritePoll = favoriteCache.poll();
         const { activity, ...sys } = await api<System & { activity?: Activity }>(
-          needsBundle ? "/system?activity=bundle" : "/system?activity=1",
+          (needsBundle ? "/system?activity=bundle" : "/system?activity=1") + favoritePoll.query,
         );
         if (!alive.current) return;
         if (sys.startupComplete === false || sys.catalogueStartup === "loading" ||
             sys.catalogueStartup === "failed") {
+          favoriteCache.reset();
           catalogueTarget.current = "";
           catalogueRequest.current?.controller.abort();
           setReady(false);
@@ -153,17 +143,17 @@ export function useOrbit(quietView: boolean) {
         setReady(true);
         if (sys.paired) {
           const [queue, drives, savedFavorites, providerBrowser] = activity
-            ? [activity.downloads, activity.storage, activity.favorites, activity.browser] as const
+            ? [activity.downloads, activity.storage, activity, activity.browser] as const
             : await Promise.all([
               api<Job[]>("/downloads"),
               api<Storage[]>("/storage"),
-              api<string[]>("/favorites"),
+              requestFavorites(),
               api<BrowserSession>("/browser"),
             ]);
           if (alive.current) {
             setJobs(queue);
             setStorage(drives);
-            setFavorites(savedFavorites);
+            favoritePoll.apply(sys.instanceId, savedFavorites, setFavorites);
             setBrowser(providerBrowser);
           }
           if (alive.current && sys.bundleProtocol === 1 && (needsBundle || bundleWatchers.current > 0)) {
@@ -175,6 +165,7 @@ export function useOrbit(quietView: boolean) {
         } else {
           setJobs([]);
           setStorage([]);
+          favoriteCache.reset();
           setFavorites([]);
           setBrowser(null);
           setBundle(null);
@@ -196,14 +187,15 @@ export function useOrbit(quietView: boolean) {
     })();
     polling.current = request;
     return request;
-  }, [loadCatalogue, setBrowser, setBundle, setCatalogueFailure, setCatalogueRetryError, setError, setFavorites, setJobs, setReady, setStorage, setSystem]);
+  }, [favoriteCache, loadCatalogue, setBrowser, setBundle, setCatalogueFailure, setCatalogueRetryError, setError, setFavorites, setJobs, setReady, setStorage, setSystem]);
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
+      favoriteCache.reset();
       catalogueRequest.current?.controller.abort();
     };
-  }, []);
+  }, [favoriteCache]);
   const quiet = ready && quietView && system?.power?.state !== "countdown" && !browser?.active &&
     bundle?.state !== "running" && bundle?.state !== "page";
   useVisiblePolling(refresh, quiet ? 4000 : 2000);
@@ -211,6 +203,7 @@ export function useOrbit(quietView: boolean) {
   // everything over a weak connection. Only a newer Orbit needs its new page.
   const reconnect = async () => {
     await polling.current;
+    favoriteCache.reset();
     await refresh();
     if (alive.current && loadedVersion.current && latestVersion.current !== loadedVersion.current)
       location.reload();
@@ -231,6 +224,7 @@ export function useOrbit(quietView: boolean) {
   const pair = async (code: string) => {
     const result = await api<{ token: string }>("/pair", { code });
     setToken(result.token);
+    favoriteCache.reset();
     await polling.current;
     await refresh();
   };
@@ -312,11 +306,10 @@ export function useOrbit(quietView: boolean) {
   };
   // The last favourite added or removed, for the notice every look shows.
   const [favoriteNotice, setFavoriteNotice] = useState<{ added: boolean; at: number } | null>(null);
-  const favorite = async (gameId: string, value: boolean) => {
-    await api<string[]>("/favorites", { gameId, favorite: value });
-    setFavoriteNotice({ added: value, at: Date.now() });
-    await polling.current;
-    await refresh();
+  const favorite = async (gameId: string, value: boolean, aliases?: string[]) => {
+    if (await favoriteCache.change(aliases ?? [gameId], value, setFavorites) && alive.current) {
+      setFavoriteNotice({ added: value, at: Date.now() });
+    }
   };
   return {
     games, addons,

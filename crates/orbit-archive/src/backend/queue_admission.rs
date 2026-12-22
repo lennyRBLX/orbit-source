@@ -184,6 +184,7 @@ unsafe extern "C" {
     fn orbit_queue_set_route(job: *mut c_void, missing: bool, browser: bool);
     fn orbit_queue_init_draft(job: *mut c_void, init: *const DraftInit);
     fn orbit_queue_draft_stream(job: *mut c_void);
+    fn orbit_bundle_set_install(job: *mut c_void, after: *const c_char);
     fn orbit_queue_install_draft(
         draft: *mut c_void,
         slot: usize,
@@ -284,7 +285,16 @@ impl Drop for Draft {
     }
 }
 
+/// Applied to the unpublished draft. A predecessor of Some(c"") starts
+/// an auto-install chain even when there is no earlier job.
+#[derive(Default, Clone, Copy)]
+pub(in crate::backend) struct InitialInstall<'a> {
+    pub(in crate::backend) stream: Option<bool>,
+    pub(in crate::backend) after: Option<&'a CStr>,
+}
+
 struct Creation<'a> {
+    install: InitialInstall<'a>,
     release: &'a Release,
     recovery: Option<&'a Release>,
     pin: *const c_void,
@@ -299,6 +309,7 @@ struct Creation<'a> {
 impl<'a> Creation<'a> {
     fn new(release: &'a Release, storage: *const c_char) -> Self {
         Self {
+            install: InitialInstall::default(),
             release,
             recovery: None,
             pin: ptr::null(),
@@ -493,8 +504,14 @@ impl<'a> Creation<'a> {
         unsafe { orbit_queue_init_draft(job, &init) };
         // Single PKG files for the internal drive install straight from their
         // link: the installer's app.pkg is the only copy.
-        if crate::backend::package_stream::default_for(release, id, !self.replacement.is_null()) {
+        let stream = self.install.stream.unwrap_or_else(|| {
+            crate::backend::package_stream::default_for(release, id, !self.replacement.is_null())
+        });
+        if stream {
             unsafe { orbit_queue_draft_stream(job) };
+        }
+        if let Some(after) = self.install.after {
+            unsafe { orbit_bundle_set_install(job, after.as_ptr()) };
         }
         self.check_destination(job, &drive, reply)?;
         Ok((slot, torbox))
@@ -528,6 +545,7 @@ impl<'a> Creation<'a> {
         if !result.is_null() {
             unsafe { result.write(new_job) };
         }
+        crate::backend::package_receipts::history_changed();
         unsafe { publish_locked(new_job, c"queued") };
         201
     }
@@ -538,6 +556,28 @@ unsafe extern "C" fn job_create_delivery_locked(
     id: *const c_char,
     storage: *const c_char,
     delivery: *const c_char,
+    error: *mut c_char,
+    capacity: usize,
+    result: *mut *mut c_void,
+) -> c_int {
+    unsafe {
+        create_delivery_locked(
+            id,
+            storage,
+            delivery,
+            InitialInstall::default(),
+            error,
+            capacity,
+            result,
+        )
+    }
+}
+
+pub(in crate::backend) unsafe fn create_delivery_locked(
+    id: *const c_char,
+    storage: *const c_char,
+    delivery: *const c_char,
+    install: InitialInstall<'_>,
     error: *mut c_char,
     capacity: usize,
     result: *mut *mut c_void,
@@ -566,6 +606,7 @@ unsafe extern "C" fn job_create_delivery_locked(
         return reply.fail(404, c"Unknown curated release.");
     };
     Creation {
+        install,
         torbox,
         ..Creation::new(release, storage)
     }
@@ -752,12 +793,39 @@ unsafe extern "C" fn job_create_link_locked(
     capacity: usize,
     result: *mut *mut c_void,
 ) -> c_int {
+    unsafe {
+        create_link_locked(
+            release,
+            pin,
+            etag,
+            modified,
+            torbox,
+            InitialInstall::default(),
+            error,
+            capacity,
+            result,
+        )
+    }
+}
+
+pub(in crate::backend) unsafe fn create_link_locked(
+    release: *const Release,
+    pin: *const c_void,
+    etag: *const c_char,
+    modified: *const c_char,
+    torbox: bool,
+    install: InitialInstall<'_>,
+    error: *mut c_char,
+    capacity: usize,
+    result: *mut *mut c_void,
+) -> c_int {
     let reply = Reply { error, capacity };
     if !unsafe { link_release_valid(release) } {
         const MESSAGE: &CStr = /* i18n */ c"This link didn't give Orbit a file it can save.";
         return reply.fail(400, MESSAGE);
     }
     Creation {
+        install,
         etag,
         modified,
         torbox,

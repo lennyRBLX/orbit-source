@@ -1,5 +1,6 @@
 //! Collect and enrich PSPKG choices for the selected browser session.
 use std::{
+    collections::HashMap,
     ffi::{CStr, CString, c_char, c_int},
     ptr, slice,
     sync::atomic::AtomicBool,
@@ -474,7 +475,27 @@ fn route(
 const RESOLVE_BATCH: usize = 12;
 
 /// What the verified download.php exchange decided for one choice.
-type Verified = Option<(Option<&'static CStr>, [c_char; 2048])>;
+struct Verified {
+    index: usize,
+    reason: Option<&'static CStr>,
+    address: Option<Box<[u8]>>,
+}
+
+impl Drop for Verified {
+    fn drop(&mut self) {
+        if let Some(address) = &mut self.address {
+            scrub(address);
+        }
+    }
+}
+
+struct RouteBuffer([c_char; 2048]);
+
+impl Drop for RouteBuffer {
+    fn drop(&mut self) {
+        scrub(unsafe { slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.0.len()) });
+    }
+}
 
 fn verified_reason(result: Result<&'static CStr, Unresolved>) -> Option<&'static CStr> {
     match result {
@@ -495,11 +516,25 @@ fn resolve_routes(
     user: c_int,
     cancel: Option<&AtomicBool>,
 ) -> Vec<Verified> {
-    let mut verified: Vec<Verified> = vec![None; links.len()];
     let wanted: Vec<usize> = (0..links.len())
         .filter(|&index| {
             let link = &links[index];
             link.intermediate && !link.external_page && link.reason[0] == 0
+        })
+        .collect();
+    let Some(&first) = wanted.first() else {
+        return Vec::new();
+    };
+    let mut verified = Vec::with_capacity(wanted.len());
+    let mut scratch: Vec<_> = (0..wanted.len().min(RESOLVE_BATCH))
+        .map(|_| RouteBuffer([0; 2048]))
+        .collect();
+    let mut routes: Vec<_> = scratch
+        .iter_mut()
+        .map(|buffer| Route {
+            link: &links[first],
+            output: &mut buffer.0,
+            result: None,
         })
         .collect();
     let page = text(&release.browser_url);
@@ -509,68 +544,101 @@ fn resolve_routes(
             break;
         }
         if expired {
-            for &index in batch {
-                verified[index] = Some((Some(c"verify-required"), [0; 2048]));
-            }
+            verified.extend(batch.iter().map(|&index| Verified {
+                index,
+                reason: Some(c"verify-required"),
+                address: None,
+            }));
             continue;
         }
-        let mut outputs = vec![[0 as c_char; 2048]; batch.len()];
-        let mut routes: Vec<Route<'_>> = batch
-            .iter()
-            .zip(outputs.iter_mut())
-            .map(|(&index, output)| Route {
-                link: &links[index],
-                output: &mut output[..],
-                result: None,
-            })
-            .collect();
-        unsafe { verified_batch(page, &mut routes, cookies.ptr(), user, cancel) };
-        let results: Vec<_> = routes.iter().map(|route| route.result).collect();
-        drop(routes);
+        let routes = &mut routes[..batch.len()];
+        for (&index, route) in batch.iter().zip(routes.iter_mut()) {
+            route.link = &links[index];
+            route.result = None;
+            route.output[0] = 0;
+        }
+        unsafe { verified_batch(page, routes, cookies.ptr(), user, cancel) };
         // Every route sent back to the listing: the verification has expired.
-        expired = !results.is_empty()
-            && results
-                .iter()
-                .all(|result| matches!(result, Some(Err(Unresolved::Browser))));
-        for ((&index, result), output) in batch.iter().zip(results).zip(outputs) {
-            verified[index] = result.map(|result| (verified_reason(result), output));
+        expired = routes
+            .iter()
+            .all(|route| matches!(route.result, Some(Err(Unresolved::Browser))));
+        for (&index, route) in batch.iter().zip(routes) {
+            if let Some(result) = route.result {
+                let output = text(route.output);
+                verified.push(Verified {
+                    index,
+                    reason: verified_reason(result),
+                    address: (!output.is_empty()).then(|| output.to_bytes().into()),
+                });
+            }
         }
     }
     verified
 }
 
+/// Per-collection only. The public probe always uses an empty release, so
+/// multiple editions may share its result while retaining separate choices.
+#[derive(Default)]
+struct PublicPages(HashMap<Vec<u8>, FileMetadata>);
+
+impl PublicPages {
+    fn metadata(
+        &mut self,
+        url: &CStr,
+        cancel: Option<&AtomicBool>,
+        out: &mut FileMetadata,
+    ) -> bool {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return false;
+        }
+        if let Some(file) = self.0.get(url.to_bytes()) {
+            *out = *file;
+            return true;
+        }
+        let ok = unsafe { remote_pspkg_provider_metadata(url.as_ptr(), cancel, out) };
+        if ok && out.status == Status::Found && !out.archive_requires_login {
+            self.0.insert(url.to_bytes().to_vec(), *out);
+        }
+        ok
+    }
+}
+
+impl Drop for PublicPages {
+    fn drop(&mut self) {
+        for (mut url, _) in self.0.drain() {
+            scrub(&mut url);
+        }
+    }
+}
+
 fn enrich(
+    pages: &mut PublicPages,
     release: &Release,
     link: &mut PspkgLink,
     index: usize,
-    verified: Verified,
+    verified: Option<Verified>,
     cancel: Option<&AtomicBool>,
 ) {
-    let mut resolved = [0; 2048];
+    let mut scratch = RouteBuffer([0; 2048]);
+    let resolved = &mut scratch.0;
     let mut metadata = FileMetadata::EMPTY;
     let mut reason = if link.external_page {
         Some(c"external-page")
-    } else if let Some((reason, route)) = verified {
-        resolved = route;
-        reason
+    } else if let Some(result) = &verified {
+        if let Some(address) = &result.address {
+            set(resolved, address);
+        }
+        result.reason
     } else {
         None
     };
     match reason {
         Some(value) if value.is_empty() => {
-            if browser_provider(text(&resolved).to_bytes()).is_empty() {
-                let file = resolved;
+            if browser_provider(text(resolved).to_bytes()).is_empty() {
+                let file = RouteBuffer(*resolved);
                 resolved[0] = 0;
-                reason = Some(route(
-                    text(&file),
-                    false,
-                    cancel,
-                    &mut resolved,
-                    &mut metadata,
-                ));
-            } else if !unsafe {
-                remote_pspkg_provider_metadata(resolved.as_ptr(), cancel, &mut metadata)
-            } {
+                reason = Some(route(text(&file.0), false, cancel, resolved, &mut metadata));
+            } else if !pages.metadata(text(resolved), cancel, &mut metadata) {
                 reason = Some(provider_reason(metadata.status));
             }
         }
@@ -579,7 +647,7 @@ fn enrich(
                 text(&link.url),
                 link.intermediate,
                 cancel,
-                &mut resolved,
+                resolved,
                 &mut metadata,
             ));
         }
@@ -588,7 +656,7 @@ fn enrich(
     let reason = reason.unwrap_or(c"");
     if reason == c"external-page" {
         if resolved[0] != 0 {
-            set(&mut link.url, text(&resolved).to_bytes());
+            set(&mut link.url, text(resolved).to_bytes());
         }
         link.external_page = true;
         link.intermediate = false;
@@ -604,7 +672,7 @@ fn enrich(
     }
 
     set(&mut link.reason, reason.to_bytes());
-    let url = text(&resolved);
+    let url = text(resolved);
     if url.is_empty()
         && reason == c"verify-required"
         && link.intermediate
@@ -697,8 +765,10 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
         ok = ok && preview(&found.links);
         let verified = match cookies.as_ref().filter(|_| ok && active()) {
             Some(cookies) => resolve_routes(&release.0, &found.links, cookies, user, cancel),
-            None => vec![None; found.links.len()],
+            None => Vec::new(),
         };
+        let mut verified = verified.into_iter().peekable();
+        let mut pages = PublicPages::default();
         for (index, link) in found.links.iter_mut().enumerate() {
             if !ok || !active() {
                 break;
@@ -706,7 +776,8 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
             if link.reason[0] != 0 {
                 continue;
             }
-            enrich(&release.0, link, index, verified[index], cancel);
+            let result = verified.next_if(|result| result.index == index);
+            enrich(&mut pages, &release.0, link, index, result, cancel);
             let _lock = OrbitLock::acquire();
             if !Work::locked().cancelled {
                 let mut count = 0;
@@ -716,6 +787,8 @@ pub(super) fn fetch(work: Work, lock: OrbitLock) {
                 }
             }
         }
+        drop(pages);
+        drop(verified);
         drop(cookies);
         if ok && active() {
             unsafe {

@@ -17,16 +17,56 @@ export function pickOption<T extends Release>(releases: T[], last?: Choice): T {
 
 // The add-ons for a game option: those with options for the same title ID
 // (PPSA or CUSA) on the same platform.
-export function addonOptions(addons: Game[], release: Pick<Release, "titleId" | "platform">, catalogue = false) {
+type AddonChoice = { addon: Game; releases: Release[] };
+type Title = Pick<Release, "titleId" | "platform">;
+
+// Keep anchors and direct options interleaved in catalogue order. Only
+// expanded anchors need their actual platform and title checked again.
+export function addonCandidates(addons: Game[], release: Title, includeAnchors = true) {
   const platform = gamePlatform(release);
-  return addons
-    .map((addon) => ({
-      addon,
-      releases: addon.releases.filter((r) => gamePlatform(r) === platform && (catalogue
-        ? r.catalogueOnly && !!r.downloadCount && (r.titleIds ?? [r.titleId]).some(id => sameTitle(id, release.titleId))
-        : !r.catalogueOnly && sameTitle(r.titleId, release.titleId))),
-    }))
-    .filter((entry) => entry.releases.length > 0);
+  const candidates: AddonChoice[] = [];
+  const ids = new Set<string>();
+  let anchorCount = 0;
+  for (const addon of addons) {
+    let releases: Release[] | undefined;
+    let hasAnchor = false;
+    for (const r of addon.releases) {
+      if (gamePlatform(r) !== platform) continue;
+      if (r.catalogueOnly) {
+        if (!includeAnchors || !r.downloadCount || !(r.titleIds ?? [r.titleId]).some(id => sameTitle(id, release.titleId))) continue;
+        ids.add(r.id);
+        hasAnchor = true;
+      } else if (!sameTitle(r.titleId, release.titleId)) continue;
+      (releases ??= []).push(r);
+    }
+    if (releases) candidates.push({ addon, releases });
+    if (hasAnchor) anchorCount++;
+  }
+  return { candidates, anchorCount, ids: [...ids].join(",") };
+}
+
+export function addonOptions(addons: Game[], release: Title, catalogue = false) {
+  const { candidates } = addonCandidates(addons, release, catalogue);
+  if (!catalogue) return candidates;
+  return candidates.map(({ addon, releases }) => ({ addon, releases: releases.filter(r => r.catalogueOnly) }))
+    .filter(entry => entry.releases.length);
+}
+
+export function expandCandidates(candidates: AddonChoice[], release: Title, expanded?: Map<string, Release[]>) {
+  const platform = gamePlatform(release);
+  const choices: AddonChoice[] = [];
+  for (const { addon, releases } of candidates) {
+    const options: Release[] = [];
+    for (const r of releases) {
+      if (!r.catalogueOnly) options.push(r);
+      else for (const actual of expanded?.get(r.id) ?? []) {
+        if (!actual.catalogueOnly && gamePlatform(actual) === platform && sameTitle(actual.titleId, release.titleId))
+          options.push(actual);
+      }
+    }
+    if (options.length) choices.push({ addon, releases: options });
+  }
+  return choices;
 }
 
 // The Library copy that counts as this game installed.
@@ -59,10 +99,15 @@ export function checklistRows({
   last?: Choice;
 }): ChecklistRow[] {
   if (release.addonId || !release.titleId) return [];
+  return checklistFromOptions(release, addonOptions(addons, release), library, last);
+}
+
+export function checklistFromOptions(release: Release, options: AddonChoice[], library: LibraryGame[], last?: Choice) {
+  if (release.addonId || !release.titleId) return [];
   const rows: ChecklistRow[] = [
     { key: "game", kind: "game", release, title: "", installed: !!installedCopy(library, release) },
   ];
-  for (const { addon, releases } of addonOptions(addons, release))
+  for (const { addon, releases } of options)
     rows.push({ key: `dlc:${addon.id}`, kind: "dlc", release: pickOption(releases, last), title: addon.title, installed: false });
   return rows;
 }
@@ -138,10 +183,10 @@ export function rowProgress(item: Pick<BundleItem, "state"> | undefined): RowPro
 }
 
 // The bundle these rows started (or one running with any of them).
-export function bundleFor(bundle: Bundle | null, releaseIds: string[], startedId = "") {
+export function bundleFor(bundle: Bundle | null, releaseIds: string[] | ReadonlyMap<string, ChecklistRow>, startedId = "") {
   if (!bundle || !bundle.items.length) return null;
   if (startedId && bundle.id === startedId) return bundle;
-  return bundleRunning(bundle) && bundle.items.some((i) => releaseIds.includes(i.releaseId)) ? bundle : null;
+  return bundleRunning(bundle) && bundle.items.some((i) => Array.isArray(releaseIds) ? releaseIds.includes(i.releaseId) : releaseIds.has(i.releaseId)) ? bundle : null;
 }
 
 export const addedCount = (bundle: Bundle) => bundle.items.filter((i) => i.state === "added").length;

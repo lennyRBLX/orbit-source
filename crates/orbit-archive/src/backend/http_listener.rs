@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::announcements;
+use super::{announcements, support};
 
 unsafe extern "C" {
     fn orbit_http_bind_local() -> bool;
@@ -340,4 +340,5 @@ extern "C" fn api_stop() {
     let _ = worker_handle.join();
     unsafe { catalog_view_clear() };
     announcements::stop();
+    support::stop();
 }

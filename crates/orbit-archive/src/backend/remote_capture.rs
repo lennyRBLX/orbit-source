@@ -24,6 +24,7 @@ const SOCKET_BAD: c_int = -1;
 #[derive(Default)]
 pub(super) struct Capture {
     pub(super) body: *mut c_char,
+    capacity: usize,
     pub(super) used: usize,
     pub(super) sample: Sample,
     pub(super) page: bool,
@@ -156,8 +157,42 @@ enum Header<'a> {
 }
 
 impl Capture {
+    fn release_buffer(&mut self) {
+        if !self.body.is_null() {
+            // A redirect or growth can retire a sensitive page before the
+            // response owner runs its final cleanup. Never let realloc move it.
+            unsafe {
+                super::private_state::scrub(slice::from_raw_parts_mut(self.body.cast(), self.used));
+                libc::free(self.body.cast());
+            }
+            self.body = ptr::null_mut();
+            self.capacity = 0;
+        }
+    }
+
+    fn reserve(&mut self, size: usize) -> bool {
+        if size > PAGE_LIMIT {
+            return false;
+        }
+        if self.capacity >= size && !self.body.is_null() {
+            return true;
+        }
+        let capacity = size.max(4096).next_power_of_two().min(PAGE_LIMIT);
+        let next = unsafe { libc::malloc(capacity + 1) }.cast::<c_char>();
+        if next.is_null() {
+            return false;
+        }
+        if !self.body.is_null() {
+            unsafe { ptr::copy_nonoverlapping(self.body, next, self.used) };
+            self.release_buffer();
+        }
+        self.body = next;
+        self.capacity = capacity;
+        true
+    }
+
     fn status_line(&mut self, line: &[u8]) {
-        unsafe { libc::free(self.body.cast()) };
+        self.release_buffer();
         let code = line
             .iter()
             .position(|&byte| byte == b' ')
@@ -218,11 +253,8 @@ impl Capture {
         let limit = if collect { PAGE_LIMIT } else { SAMPLE_LIMIT };
         let take = data.len().min(limit.saturating_sub(self.used));
         if collect {
-            if self.body.is_null() {
-                self.body = unsafe { libc::malloc(PAGE_LIMIT + 1) }.cast();
-                if self.body.is_null() {
-                    return false;
-                }
+            if !self.reserve(self.used + take) {
+                return false;
             }
             unsafe {
                 let dest = self.body.cast::<u8>().add(self.used);
@@ -373,7 +405,14 @@ mod tests {
                 capture.header(&request, b"cf-mitigated: challenge\r\n"),
                 Header::Accept
             );
-            assert!(capture.data(&request, &vec![b'x'; PAGE_LIMIT]));
+            // Fragmented pages grow without losing the sample or terminator.
+            assert!(capture.data(&request, b"<html>"));
+            assert!(capture.capacity < PAGE_LIMIT);
+            assert!(capture.data(&request, &vec![b'x'; PAGE_LIMIT - 6]));
+            assert_eq!(
+                unsafe { slice::from_raw_parts(capture.body.cast::<u8>(), 6) },
+                b"<html>"
+            );
             assert!(!capture.data(&request, b"extra"));
             assert_eq!(capture.used, PAGE_LIMIT);
             assert_eq!(unsafe { *capture.body.add(PAGE_LIMIT) }, 0);

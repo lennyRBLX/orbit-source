@@ -1,5 +1,6 @@
 // Get everything adds one release at a time. A provider page can pause the
 // sequence until its file is queued, and installInOrder chains the added jobs.
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -9,7 +10,7 @@ use std::time::Duration;
 use super::{
     extract::copy_text,
     json::{self, Json},
-    queue::job_action_locked,
+    queue::{InitialInstall, create_delivery_locked, job_action_locked},
     release::Release,
     state_lock::OrbitLock,
 };
@@ -46,14 +47,6 @@ unsafe extern "C" {
     fn job_resumable_cancel_locked(job: *const c_void) -> bool;
     fn job_space_needed(release: *const Release) -> u64;
     fn job_space_fits_locked(drive: *const c_void, bytes: u64) -> bool;
-    fn job_create_delivery_locked(
-        release: *const c_char,
-        storage: *const c_char,
-        delivery: *const c_char,
-        error: *mut c_char,
-        capacity: usize,
-        job: *mut *mut c_void,
-    ) -> c_int;
     fn packages_auto_install(id: *const c_char, after: *const c_char);
     fn state_save_locked() -> c_int;
     fn browser_status() -> *mut Json;
@@ -96,21 +89,24 @@ impl Drop for Drive {
 }
 
 // Job views are valid while the caller holds orbit.mutex.
-fn matching_jobs<'a>(
-    release: &'a CStr,
-    storage: &'a CStr,
-) -> impl Iterator<Item = (*mut c_void, JobView)> + 'a {
+fn storage_jobs(storage: &CStr) -> impl Iterator<Item = (*mut c_void, JobView)> + '_ {
     (0..unsafe { orbit_queue_action_count() }).filter_map(move |index| {
         let job = unsafe { orbit_queue_action_at(index) };
         let view = unsafe { orbit_bundle_job_view(job) };
         let matches = !view.history_removing
             && unsafe {
-                !CStr::from_ptr(view.id).is_empty()
-                    && CStr::from_ptr(view.release_id) == release
-                    && CStr::from_ptr(view.storage_id) == storage
+                !CStr::from_ptr(view.id).is_empty() && CStr::from_ptr(view.storage_id) == storage
             };
         matches.then_some((job, view))
     })
+}
+
+fn matching_jobs<'a>(
+    release: &'a CStr,
+    storage: &'a CStr,
+) -> impl Iterator<Item = (*mut c_void, JobView)> + 'a {
+    storage_jobs(storage)
+        .filter(move |(_, view)| unsafe { CStr::from_ptr(view.release_id) == release })
 }
 
 fn release_locked(id: &CStr) -> Option<Release> {
@@ -231,20 +227,28 @@ impl Bundle {
         }
     }
 
-    fn add(&mut self, job: *mut c_void) {
-        let after = if self.install_in_order {
+    fn predecessor(&self) -> &CStr {
+        if self.install_in_order {
             self.last_job.as_c_str()
         } else {
             c""
-        };
-        let id = unsafe { CStr::from_ptr(orbit_bundle_job_view(job).id) }.to_owned();
+        }
+    }
+
+    // Browser handoffs and reused jobs are already durable.
+    fn add(&mut self, job: *mut c_void) {
         unsafe {
-            orbit_bundle_set_install(job, after.as_ptr());
+            orbit_bundle_set_install(job, self.predecessor().as_ptr());
             // Save failure is shown by /system stateHealthy.
             state_save_locked();
-            packages_auto_install(id.as_ptr(), after.as_ptr());
-            orbit_state_wake_workers_locked();
         }
+        self.record(job);
+        unsafe { orbit_state_wake_workers_locked() };
+    }
+
+    fn record(&mut self, job: *mut c_void) {
+        let id = unsafe { CStr::from_ptr(orbit_bundle_job_view(job).id) }.to_owned();
+        unsafe { packages_auto_install(id.as_ptr(), self.predecessor().as_ptr()) };
         self.last_job = id.clone();
         let item = &mut self.items[self.next];
         item.job_id = id;
@@ -322,18 +326,23 @@ impl Bundle {
             return Step::OpenPage(self.browser_request());
         }
         let mut job = ptr::null_mut();
+        let delivery = item.delivery.arg();
         let code = unsafe {
-            job_create_delivery_locked(
+            create_delivery_locked(
                 release.id().as_ptr(),
                 self.storage.as_ptr(),
-                item.delivery.arg(),
+                delivery,
+                InitialInstall {
+                    stream: None,
+                    after: Some(self.predecessor()),
+                },
                 error.as_mut_ptr(),
                 error.len(),
                 &mut job,
             )
         };
         if code == 201 && !job.is_null() {
-            self.add(job);
+            self.record(job);
         } else {
             self.fail(super::release::text(&error));
         }
@@ -589,6 +598,17 @@ fn prepare(input: *const Json) -> Result<Bundle, Error> {
     let storage = unsafe { json::text(input, c"storageId") };
     let drive = NonNull::new(unsafe { orbit_bundle_drive_locked(storage.as_ptr()) }).map(Drive);
     let mut plan: Vec<Item> = Vec::with_capacity(count);
+    // These borrowed keys never outlive the admission lock. next_item rechecks
+    // live state (including resumable cancellations) before reusing a job.
+    let reusable = (count > 1 && drive.is_some()).then(|| {
+        storage_jobs(storage)
+            .filter_map(|(_, view)| unsafe {
+                let id = CStr::from_ptr(view.release_id);
+                (!id.is_empty() && CStr::from_ptr(view.status) != c"cancelled").then_some(id)
+            })
+            .collect::<HashSet<_>>()
+    });
+    let mut seen = HashSet::with_capacity(if count > 1 { count } else { 0 });
     let mut required = 0_u64;
     for row in unsafe { json::children(items) } {
         let delivery_error = (400, c"Choose direct or torbox delivery.");
@@ -599,10 +619,7 @@ fn prepare(input: *const Json) -> Result<Bundle, Error> {
         let delivery = unsafe { optional_string(field(row, c"delivery")) }
             .and_then(Delivery::parse)
             .ok_or(delivery_error)?;
-        if plan
-            .iter()
-            .any(|planned| planned.release_id.as_c_str() == id)
-        {
+        if count > 1 && !seen.insert(id) {
             return Err((400, c"Choose each item once."));
         }
         let release = release_locked(id)
@@ -611,9 +628,13 @@ fn prepare(input: *const Json) -> Result<Bundle, Error> {
         if !unsafe { source_enabled_locked(ptr::from_ref(&release).cast()) } {
             return Err((409, c"This download option is no longer available."));
         }
-        let reused = drive.is_some()
-            && matching_jobs(release.id(), storage)
-                .any(|(_, view)| (unsafe { CStr::from_ptr(view.status) }) != c"cancelled");
+        let reused = if let Some(index) = &reusable {
+            index.contains(release.id())
+        } else {
+            drive.is_some()
+                && matching_jobs(release.id(), storage)
+                    .any(|(_, view)| (unsafe { CStr::from_ptr(view.status) }) != c"cancelled")
+        };
         if !reused {
             required = required.saturating_add(unsafe { job_space_needed(&release) });
         }

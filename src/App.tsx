@@ -13,7 +13,7 @@ import { GameRail, type RailMemory } from "./GameRail";
 import { placeOf, restorePlace, type Place } from "./returnPlace";
 import { Details } from "./Details";
 import { Downloads } from "./Downloads";
-import { running } from "./jobs";
+import { summarizeDownloads } from "./jobs";
 import { Library } from "./Library";
 import { useLibrary } from "./useLibrary";
 import { ArtworkScope, BoundTileArtwork, LibraryIcons } from "./Artwork";
@@ -50,9 +50,20 @@ import { FavoriteNotice } from "./FavoriteNotice";
 import { InterfaceShell } from "./interfaces/Shell";
 import { SettingsPage, type SettingsSection } from "./interfaces/SettingsPage";
 import { Glyph } from "./interfaces/Glyph";
+const noGames: Game[] = [];
+const discoverFilters = { ...defaultFilters, sort: "size-desc" };
 const emptyIds: ReadonlySet<string> = new Set();
 const noLibraryGames: LibraryGame[] = [];
 const defaultAddonFilters = { ...defaultFilters, sort: "added" };
+
+// Keep only the last ordering for these inputs. Inactive tabs invalidate
+// stale results without sorting the replacement catalogue until first use.
+function useOrdering(games: Game[], criteria: BrowseFilters, favorites = emptyIds, installed = emptyIds) {
+  return useMemo(() => {
+    let sorted: Game[] | undefined;
+    return () => sorted ??= browseGames(games, criteria, favorites, installed);
+  }, [games, criteria, favorites, installed]);
+}
 
 // Keep the sorted result set reusable while only the text in the search box changes.
 function useBrowseFilters(initial: BrowseFilters) {
@@ -174,6 +185,7 @@ export default function App() {
     !!orbit.system?.paired,
     tab === "Library" || storageOpen || settingsPage === "storage",
     quietView,
+    orbit.system?.instanceId,
   );
   const { games: displayGames, byId: gameAliases } = useMemo(() => groupBrowseGames(orbit.games), [orbit.games]);
   const inventory = orbit.system?.paired ? library.snapshot?.games : undefined;
@@ -271,11 +283,8 @@ export default function App() {
   const favorites = useMemo(() => new Set(orbit.favorites.map(id => gameAliases.get(id)?.id ?? id)),
     [orbit.favorites, gameAliases]);
   async function setFavorite(id: string, value: boolean) {
-    if (!value) {
-      for (const saved of orbit.favorites) {
-        if ((gameAliases.get(saved)?.id ?? saved) === id) await orbit.favorite(saved, false);
-      }
-    } else await orbit.favorite(id, value);
+    const aliases = value ? undefined : orbit.favorites.filter(saved => (gameAliases.get(saved)?.id ?? saved) === id);
+    await orbit.favorite(id, value, aliases);
   }
   function filter<K extends Exclude<keyof BrowseFilters, "query">>(
     key: K,
@@ -317,11 +326,10 @@ export default function App() {
   }, [displayGames, libraryGames]);
   const selectedFavorites = criteria.collection === "favorites" ? favorites : emptyIds;
   const hiddenGames = criteria.hideInstalled ? installedGames : emptyIds;
-  const sortedGames = useMemo(
-    () => browseGames(catalogueGames, criteria, selectedFavorites, hiddenGames),
-    [catalogueGames, criteria, selectedFavorites, hiddenGames],
-  );
-  const filtered = useMemo(() => searchGames(sortedGames, query), [sortedGames, query]);
+  const browsePage = tab === "Browse" || addonsPage;
+  const browseOrder = useOrdering(catalogueGames, criteria, selectedFavorites, hiddenGames);
+  const filtered = useMemo(() => browsePage ? searchGames(browseOrder(), query) : noGames,
+    [browsePage, browseOrder, query]);
   // Counts appear only in the expanded listbox. Each menu requests its own facet.
   const choices = useMemo(() => {
     const count = (key: CountedFilter, values: string[]) => () => choiceCounts(catalogueGames, filters, favorites, installedGames, key, values);
@@ -339,7 +347,6 @@ export default function App() {
       addonType: count("addonType", ["", ...Object.keys(addonTypes)]),
     };
   }, [catalogueGames, filters, favorites, installedGames, franchises, formatValues, gameTags, gameGenres]);
-  const browsePage = tab === "Browse" || addonsPage;
   const browsing = !!orbit.system && !detailsOpen && !settingsPage && browsePage;
   const browseReset = useMemo(() => ({}), [filters, tab, iface]);
   const browseViewport = iface === "cinema" ? "#browse-results .cn-rows"
@@ -370,22 +377,16 @@ export default function App() {
       if (box) { box.scrollTop = 0; box.scrollLeft = 0; }
     } else if (iface === "store") window.scrollTo(0, 0);
   }, [browseReset, browseViewport, tab, addonsPage, iface]);
-  const discoverGames = useMemo(
-    () =>
-      browseGames(
-        displayGames,
-        { ...defaultFilters, sort: "size-desc" },
-        new Set(),
-      ),
-    [displayGames],
-  );
+  const discoverOrder = useOrdering(displayGames, discoverFilters);
   const showDiscoverGrid = iface === "store" && tab === "Discover";
+  const discoverGames = showDiscoverGrid ? discoverOrder() : noGames;
   const discoverList = useInfiniteList(showDiscoverGrid ? discoverGames.length : 0, CATALOG_STEP);
   const discoverVisible = useMemo(() => discoverGames.slice(0, discoverList.visible), [discoverGames, discoverList.visible]);
   const { latestGames, newlyAdded } = useMemo(
     () => discoverRows(displayGames, new Date().toISOString().slice(0, 10)), [displayGames],
   );
-  const active = orbit.jobs.filter(running).length;
+  const showQueueMean = iface === "crossbar" && tab === "Downloads" && !game && !settingsPage;
+  const queue = useMemo(() => summarizeDownloads(orbit.jobs, showQueueMean), [orbit.jobs, showQueueMean]);
   // Start with the first rail so the hero and highlighted tile agree.
   const focusGames = addonsPage ? orbit.addons : displayGames;
   const focusedGame = useMemo(() => focusedId ? focusGames.find((g) => g.id === focusedId) : undefined, [focusGames, focusedId]);
@@ -416,7 +417,10 @@ export default function App() {
     if (game || !returnTo.current) return;
     const tile = document.querySelector<HTMLElement>(returnTo.current);
     if (tile && returnAt.current) restorePlace(tile, returnAt.current);
-    tile?.focus({ preventScroll: true });
+    const target = tile || document.querySelector<HTMLElement>(
+      ".catalogue-page .xb-row.on .xb-row-main, .catalogue-page .cn-frame.on, .catalogue-page .game-tile",
+    );
+    target?.focus({ preventScroll: true });
     returnTo.current = "";
     returnAt.current = null;
   }, [detailsOpen]);
@@ -436,13 +440,17 @@ export default function App() {
     setTab(next);
     setDownloadTarget(null);
     setLibraryTarget(null);
-    if (next === "Browse" || next === "Add-ons")
+    if (next === "Browse" || next === "Add-ons") {
+      const previous = document.activeElement;
       requestAnimationFrame(() => {
+        // Keep an input or a tile the user already focused while Browse mounted.
+        if (document.activeElement !== previous && document.activeElement !== document.body) return;
         const first = document.querySelector<HTMLElement>(
           ".browse-grid .game-tile",
         );
         (first || search.current)?.focus({ preventScroll: true });
       });
+    }
   }
   function openLibrary(target: Omit<LibraryTarget, "request">) {
     go("Library");
@@ -810,6 +818,7 @@ export default function App() {
   ) : (
     <Downloads
       jobs={orbit.jobs}
+      queue={queue}
       power={orbit.system?.power}
       games={allGames}
       drives={orbit.storage}
@@ -947,7 +956,7 @@ export default function App() {
           setFocusedId={setFocusedId}
           newlyAdded={newlyAdded}
           latestGames={latestGames}
-          discoverGames={discoverGames}
+          discoverOrder={discoverOrder}
           filtered={filtered}
           browseGames={visibleGames}
           reachBrowse={reachBrowse}
@@ -957,7 +966,7 @@ export default function App() {
           collectionStates={collectionStates}
           openDownload={openDownload}
           openLibrary={(g) => openLibrary({ titleId: g.titleId, path: g.path, title: g.title })}
-          active={active}
+          queue={queue}
           paired={paired}
           openSettings={paired(() => setSettingsPage("downloads"))}
           settings={autoOpen ? null : settingsNode}
@@ -1016,8 +1025,8 @@ export default function App() {
                     onClick={() => go(name)}
                   >
                     {t(name)}
-                    {name === "Downloads" && active > 0 && (
-                      <span className="queue-count">{active}</span>
+                    {name === "Downloads" && queue.count > 0 && (
+                      <span className="queue-count">{queue.count}</span>
                     )}
                   </button>
                 ),
@@ -1073,7 +1082,7 @@ export default function App() {
                       setHeroFavoriteBusy(true);
                       setHeroFavoriteError("");
                       try {
-                        await orbit.favorite(
+                        await setFavorite(
                           focused.id,
                           !favorites.has(focused.id),
                         );

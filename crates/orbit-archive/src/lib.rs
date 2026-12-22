@@ -32,8 +32,8 @@ pub const SEVEN_SIGNATURE: &[u8] = b"7z\xbc\xaf\x27\x1c";
     derive(serde::Serialize),
     serde(rename_all = "camelCase")
 )]
-pub struct Entry {
-    pub path: String,
+pub struct Entry<P = String> {
+    pub path: P,
     pub size_bytes: u64,
     pub directory: bool,
     pub special: bool,

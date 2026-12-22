@@ -12,6 +12,7 @@ use super::{
 
 #[path = "queue_admission.rs"]
 mod admission;
+pub(super) use admission::{InitialInstall, create_delivery_locked, create_link_locked};
 
 fn partial_of(partial: &[u8], filename: &[u8]) -> bool {
     partial.len() == filename.len() + 5
@@ -348,6 +349,7 @@ unsafe fn forget_job(job: *mut c_void) -> bool {
     };
     unsafe { orbit_job_replace_slot_locked(job, std::ptr::null()) };
     if unsafe { state_save_locked() } == 0 {
+        super::package_receipts::history_changed();
         return true;
     }
     unsafe { orbit_job_replace_slot_locked(job, snapshot.as_ptr()) };
@@ -439,6 +441,9 @@ pub(super) unsafe extern "C" fn history_clear_locked(
         unsafe { orbit_job_replace_slot_locked(*slot, std::ptr::null()) };
     }
     if unsafe { state_save_locked() } == 0 {
+        if !backups.is_empty() {
+            super::package_receipts::history_changed();
+        }
         return 200;
     }
     for (slot, snapshot) in backups {

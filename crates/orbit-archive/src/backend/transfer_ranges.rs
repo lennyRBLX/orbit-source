@@ -7,6 +7,7 @@ use super::{
     state_lock::OrbitLock,
     transfer_http::Response,
     transfer_validation::{CURL_PARTIAL, CURL_RECEIVE},
+    viking_session::DownloadCookies,
 };
 
 type Transfer = c_void;
@@ -194,6 +195,7 @@ impl Parallel {
     }
 
     fn restart_due(&mut self) -> Result<bool, Code> {
+        let mut cookies = DownloadCookies::default();
         let mut waiting = false;
         for connection in &mut self.connections {
             if connection.retry_at == 0 {
@@ -204,6 +206,13 @@ impl Parallel {
                 continue;
             }
             if !connection.remove(self.multi) {
+                return Err(FAILED_INIT);
+            }
+            if !super::transfer_curl::refresh_range_cookies(
+                connection.part,
+                connection.handle,
+                &mut cookies,
+            ) {
                 return Err(FAILED_INIT);
             }
             unsafe {
@@ -400,7 +409,8 @@ struct Batch<'a> {
     owner: *mut Transfer,
     parts: Vec<std::cell::UnsafeCell<super::transfer_state::Transfer>>,
     handles: Vec<Option<Easy>>,
-    added: Vec<bool>,
+    cookies: DownloadCookies,
+    scratch: Vec<Connection>,
     metrics: bool,
 }
 
@@ -412,13 +422,14 @@ impl<'a> Batch<'a> {
         metrics: bool,
     ) -> Result<Self, Code> {
         let mut handles = Vec::new();
-        let mut added = Vec::new();
+        let mut scratch = Vec::new();
         handles
             .try_reserve_exact(count)
             .map_err(|_| OUT_OF_MEMORY)?;
-        added.try_reserve_exact(count).map_err(|_| OUT_OF_MEMORY)?;
+        scratch
+            .try_reserve_exact(count)
+            .map_err(|_| OUT_OF_MEMORY)?;
         handles.resize_with(count, || None);
-        added.resize(count, false);
         let mut parts = Vec::new();
         parts.try_reserve_exact(count).map_err(|_| OUT_OF_MEMORY)?;
         parts.resize_with(count, Default::default);
@@ -427,7 +438,8 @@ impl<'a> Batch<'a> {
             owner,
             parts,
             handles,
-            added,
+            cookies: DownloadCookies::default(),
+            scratch,
             metrics,
         })
     }
@@ -448,7 +460,7 @@ impl<'a> Batch<'a> {
         let part = self.part(index);
         unsafe { orbit_transfer_part_init(part, self.owner, segment, offset, limit, buffer) };
         if offset != limit {
-            let easy = Easy::new(part).ok_or(FAILED_INIT)?;
+            let easy = Easy::for_batch(part, &mut self.cookies).ok_or(FAILED_INIT)?;
             easy.range(offset, limit, conditions);
             self.handles[index] = Some(easy);
         }
@@ -461,16 +473,16 @@ impl<'a> Batch<'a> {
         connections: c_uint,
         conditions: *mut HeaderList,
     ) -> Result<(), Code> {
+        self.cookies = DownloadCookies::default();
         let attempts = {
             let _lock = OrbitLock::acquire();
             unsafe { orbit_transfer_range_policy(self.owner) }.attempts
         };
         let response = unsafe { orbit_transfer_range_state(self.owner) }.response;
-        let mut parallel = Parallel {
-            owner: self.owner,
-            response,
-            multi: self.multi.ptr(),
-            connections: self.handles[..count]
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        scratch.extend(
+            self.handles[..count]
                 .iter()
                 .enumerate()
                 .map(|(index, easy)| Connection {
@@ -479,17 +491,20 @@ impl<'a> Batch<'a> {
                     attempts,
                     retry_at: 0,
                     added: false,
-                })
-                .collect(),
+                }),
+        );
+        let mut parallel = Parallel {
+            owner: self.owner,
+            response,
+            multi: self.multi.ptr(),
+            connections: scratch,
             slots: connections as usize,
             conditions,
             next: 0,
             occupied: 0,
         };
         let code = parallel.run();
-        for (slot, connection) in self.added.iter_mut().zip(&parallel.connections) {
-            *slot = connection.added;
-        }
+        self.scratch = parallel.connections;
         if code == OK { Ok(()) } else { Err(code) }
     }
 
@@ -500,6 +515,12 @@ impl<'a> Batch<'a> {
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+impl Batch<'_> {
+    fn reset(&mut self) {
         for index in 0..self.handles.len() {
             if let Some(easy) = self.handles[index].take() {
                 if self.metrics {
@@ -512,11 +533,12 @@ impl Drop for Batch<'_> {
                         )
                     };
                 }
-                if self.added[index] {
+                if self.scratch.get(index).is_some_and(|conn| conn.added) {
                     unsafe { curl_multi_remove_handle(self.multi.ptr(), easy.ptr()) };
                 }
             }
         }
+        self.scratch.clear();
     }
 }
 
@@ -582,13 +604,13 @@ fn usb_ranges(
         .try_reserve_exact(capacity)
         .map_err(|_| OUT_OF_MEMORY)?;
     buffer.resize(capacity, 0_u8);
+    let mut batch = Batch::new(multi, owner, layout.connections as usize, false)?;
     for segment in 0..layout.count {
         let (mut cursor, limit) = layout.bounds(segment);
         while cursor < limit {
             if unsafe { orbit_transfer_controlled(owner) } {
                 return Err(ABORTED);
             }
-            let mut batch = Batch::new(multi, owner, layout.connections as usize, false)?;
             let mut count = 0;
             while count < layout.connections as usize && cursor < limit {
                 let end = limit.min(cursor + chunk as i64);
@@ -598,6 +620,7 @@ fn usb_ranges(
                 count += 1;
             }
             batch.run(count, layout.connections, conditions)?;
+            batch.reset();
             let started = unsafe { orbit_transfer_clock() };
             for index in 0..count {
                 let left = index * chunk;
